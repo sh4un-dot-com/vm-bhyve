@@ -92,6 +92,9 @@ eq(mod.valid_snap("2026-12-20-12:30:00"), True, "generated snapshot name")
 eq(mod.vnc_target("0.0.0.0:5901"), "vnc://127.0.0.1:5901", "local display")
 eq(mod.vnc_target("[::1]:5902"), "vnc://[::1]:5902", "IPv6 display")
 eq(mod.vnc_target("host:70000"), "", "invalid port")
+eq(mod.parse_table('[{"NAME":"myguest","IP":"192.0.2.10"}]'), [{"NAME": "myguest", "IP": "192.0.2.10"}], "JSON table")
+eq(mod.guest_addresses("-,192.0.2.10,2001:db8::1,invalid"), ["192.0.2.10", "2001:db8::1"], "address list")
+eq(mod.remote_url("rdp", "2001:db8::1"), "rdp://[2001:db8::1]", "IPv6 RDP")
 long_name = "a-profile-whose-name-exceeds-the-human-column-width"
 eq(mod.parse_table(f"PROFILE\tDESCRIPTION\n{long_name}\tA\\tB\\\\C\\nD\n"),
    [{"PROFILE": long_name, "DESCRIPTION": "A\tB\\C\nD"}], "escaped long profile")
@@ -142,6 +145,17 @@ eq(helper.validate("control", ["configure", "myguest"]), False, "helper rejects 
 eq(helper.validate("control", ["os", "install", "-k", "/tmp/key.pub", "debian-arm64", "armbox"]), True, "cloud deploy")
 eq(helper.validate("control", ["profile", "apply", "../escape"]), False, "profile path escape")
 eq(helper.validate("control", ["rollback", "-r", "myguest@2026-12-20-12:30:00"]), True, "snapshot timestamp")
+eq(helper.validate("read", ["profile", "plan", "-J", "gaming"]), True, "profile preview")
+eq(helper.validate("read", ["device", "wizard", "create", "gaming", "myguest", "1/0/0"]), False, "wizard mutation protected")
+eq(helper.validate("control", ["device", "wizard", "create", "gaming", "myguest", "1/0/0", "2/0/0"]), True, "wizard apply")
+eq(helper.validate("control", ["os", "deploy", "-c", "4", "-m", "8G", "-k", "/tmp/key.pub", "-n", "ip=192.0.2.10/24", "debian", "devbox"]), True, "cloud deploy options")
+eq(helper.validate("control", ["os", "deploy", "-k", "/tmp/key.pub", "-u", "/etc/master.passwd", "debian", "devbox"]), False, "unsafe arbitrary file rejected")
+eq(helper.validate("read", ["snapshot", "retain", "myguest", "7"]), True, "retention preview")
+eq(helper.validate("read", ["snapshot", "retain", "-f", "myguest", "7"]), False, "retention mutation protected")
+eq(helper.validate("control", ["backup", "send", "-i", "base", "myguest@next", "backup@nas", "tank/guests/myguest"]), True, "incremental backup")
+eq(helper.validate("control", ["backup", "send", "myguest@next", "-F", "tank/guests"]), False, "SSH option injection rejected")
+eq(helper.validate("read", ["jail", "console", "web"]), False, "jail console protected")
+eq(helper.validate("control", ["jail", "start", "web"]), True, "jail lifecycle")
 
 menu = open(os.path.join(UI, "vm-bhyve.desktop"), encoding="utf-8").read()
 tray = open(os.path.join(UI, "vm-bhyve-tray.desktop"), encoding="utf-8").read()
@@ -178,9 +192,9 @@ Path(fake).write_text(
     "case \"$1\" in\n"
     "list)\n"
     "  printf '%s\\n' "
-    "'NAME\tDATASTORE\tLOADER\tCPU\tMEMORY\tVNC\tAUTO\tSTATE\tTAGS\tZFS\tSUSPEND' "
-    "'cachyos\tdefault\tuefi\t4\t8G\t-\tNo\tStopped\tgames\tYes\tYes' "
-    "'myguest\tdefault\tuefi\t2\t2G\t127.0.0.1:5901\tYes\tRunning\tdev\tYes\tYes'\n"
+    "'NAME\tDATASTORE\tLOADER\tCPU\tMEMORY\tVNC\tAUTO\tSTATE\tTAGS\tZFS\tSUSPEND\tIP\tIP_SOURCE\tSSH_USER\tMOONLIGHT_APP' "
+    "'cachyos\tdefault\tuefi\t4\t8G\t-\tNo\tStopped\tgames\tYes\tYes\t-\t-\t-\tDesktop' "
+    "'myguest\tdefault\tuefi\t2\t2G\t127.0.0.1:5901\tYes\tRunning\tdev\tYes\tYes\t192.0.2.10\tconfigured\tdebian\tSteam'\n"
     "  ;;\n"
     "profile)\n"
     "  if [ \"$2\" = status ]; then echo desktop; exit 0; fi\n"
@@ -189,6 +203,9 @@ Path(fake).write_text(
     "os)\n"
     "  printf '%s\\n' 'NAME\tTEMPLATE\tDISK\tKIND\tDESCRIPTION' 'freebsd\tfreebsd\t32G\tiso\tFreeBSD RELEASE installer'\n"
     "  ;;\n"
+    "snapshot) printf '%s\\n' '[{\"SNAPSHOT\":\"cachyos@base\",\"CREATED\":\"1797770000\",\"USED\":\"1024\",\"REFERENCED\":\"2048\",\"CLONES\":\"-\",\"HOLDS\":\"0\",\"KEEP\":\"7\"}]' ;;\n"
+    "jail) printf '%s\\n' '[{\"NAME\":\"web\",\"STATE\":\"Running\",\"BACKEND\":\"Bastille\",\"JID\":\"1\"}]' ;;\n"
+    "doctor) printf '%s\\n' '[{\"CHECK\":\"Firmware\",\"STATUS\":\"OK\",\"DETAILS\":\"available\"}]' ;;\n"
     "fail) printf 'simulated failure\\n' >&2; exit 1 ;;\n"
     "esac\n"
     "exit 0\n",
@@ -204,7 +221,7 @@ window = plasma_window.MainWindow()
 eq(window.windowTitle(), "vm-bhyve", "title")
 if window.tray is None:
     fail("tray icon")
-eq(window.nav.count(), 5, "nav pages")
+eq(window.nav.count(), 8, "nav pages")
 if window.search is None:
     fail("search")
 if "sh4un" in plasma_window.ABOUT_HTML:
@@ -250,6 +267,14 @@ eq(window._controls["start"]["button"].isEnabled(), False, "running start")
 eq(window._controls["stop"]["button"].isEnabled(), True, "running stop")
 eq(window._controls["destroy"]["action"].isEnabled(), False, "running guest protected")
 eq(window._controls["display"]["action"].isEnabled(), True, "running guest display")
+eq(window._controls["ssh"]["action"].isEnabled(), True, "guest SSH available")
+from unittest.mock import patch
+with patch.object(plasma_window.shutil, "which", return_value="/usr/local/bin/moonlight"), patch.object(plasma_window.subprocess, "Popen") as launch:
+    window.connect_guest("stream")
+    launch.assert_called_once_with(["/usr/local/bin/moonlight", "stream", "192.0.2.10", "Steam"])
+with patch.object(window, "_terminal") as terminal:
+    window.connect_guest("ssh")
+    terminal.assert_called_once_with(["ssh", "-l", "debian", "--", "192.0.2.10"])
 window.search.setText("cachy")
 eq(window.guests.isRowHidden(0), False, "filter keeps cachyos")
 eq(window.guests.isRowHidden(1), True, "filter hides myguest")
@@ -259,6 +284,31 @@ window.search.clear()
 window.guests.selectRow(0)
 app.processEvents()
 eq(window._controls["destroy"]["action"].isEnabled(), True, "stopped guest can be destroyed")
+
+window.nav.setCurrentRow(4)
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline and (window._busy or window._queue or window.snapshots.rowCount() != 1):
+    app.processEvents()
+    time.sleep(0.01)
+eq(window.snapshots.rowCount(), 1, "snapshot manager data")
+window.snapshots.selectRow(0)
+eq(window.snapshot_restore.isEnabled(), True, "stopped guest snapshot restore")
+window.nav.setCurrentRow(5)
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline and (window._busy or window._queue or window.jails.rowCount() != 1):
+    app.processEvents()
+    time.sleep(0.01)
+eq(window.jails.rowCount(), 1, "jail manager data")
+window.jails.selectRow(0)
+eq(window.jail_buttons["stop"].isEnabled(), True, "running jail stop")
+eq(window.jail_buttons["start"].isEnabled(), False, "running jail protected")
+window.nav.setCurrentRow(6)
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline and (window._busy or window._queue or window.diagnostics.rowCount() != 1):
+    app.processEvents()
+    time.sleep(0.01)
+eq(window.diagnostics.rowCount(), 1, "doctor report data")
+window.nav.setCurrentRow(0)
 
 # Keep explicitly requested operations while coalescing a burst of reads.
 window._run(mod.command_argv(["start", "cachyos"]), mutation=True)

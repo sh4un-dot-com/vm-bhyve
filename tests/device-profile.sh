@@ -23,6 +23,7 @@ help::show() { echo "help: $*" >&2; return 1; }
 . ./lib/vm-device
 # shellcheck disable=SC1091
 . ./lib/vm-profile
+. ./lib/vm-wizard
 
 fail() {
     echo "FAIL: $*" >&2
@@ -336,6 +337,28 @@ profile::apply multi >/dev/null
 eq "$(device::owner_get 1/0/0)" "cachyos" "GPU owner"
 eq "$(device::owner_get 2/0/0)" "usbbox" "USB owner"
 eq "$(device::file_get "$(device::handoff_file 2/0/0)" guest)" "usbbox" "USB handoff target"
+
+# Preview and generate a new profile without touching devices or guests.
+mkdir -p "${vm_dir}/newguest"
+printf 'loader=uefi\ncpu=4\nmemory=8G\n' > "${vm_dir}/newguest/newguest.conf"
+actions_before=$(cat "${ROOT}/actions.log")
+devices_before=$(cat "${ROOT}/devctl.log")
+wizard::list -T > "${ROOT}/wizard-list"
+grep -q 'host console GPU' "${ROOT}/wizard-list" || fail "wizard did not identify console conflict"
+wizard::plan newgaming newguest 1/0/0 2/0/0 > "${ROOT}/wizard-plan"
+grep -q 'stop="cachyos usbbox"' "${ROOT}/wizard-plan" || fail "wizard missed conflicting owners"
+grep -q 'passthru1="1/0/1"' "${ROOT}/wizard-plan" || fail "wizard omitted GPU audio function"
+[ ! -e "${vm_dir}/.config/profiles/newgaming.conf" ] || fail "preview wrote a profile"
+profile::guard wizard::create newgaming newguest 1/0/0 2/0/0 >/dev/null
+grep -q 'handoff="1/0/0 1/0/1 2/0/0"' "${vm_dir}/.config/profiles/newgaming.conf" || fail "wizard profile incomplete"
+profile::plan -T newgaming > "${ROOT}/generated-plan"
+grep -q $'Validation\tnewgaming\tReady' "${ROOT}/generated-plan" || fail "generated profile did not pass preflight"
+grep -q '8G memory' "${ROOT}/generated-plan" || fail "plan omitted resources"
+eq "$(cat "${ROOT}/actions.log")" "${actions_before}" "preview and wizard did not change guests"
+eq "$(cat "${ROOT}/devctl.log")" "${devices_before}" "preview and wizard did not change PCI bindings"
+if ( wizard::plan unsafe newguest 0/2/0 ) >/dev/null 2>&1; then fail "wizard accepted host console GPU"; fi
+profile::plan -T bad-console > "${ROOT}/blocked-plan"
+grep -q $'Validation\tbad-console\tBlocked' "${ROOT}/blocked-plan" || fail "invalid dry run was marked ready"
 
 # A lock file alone must never satisfy startup readiness.
 rm -f "${ROOT}/vmm/fedora"

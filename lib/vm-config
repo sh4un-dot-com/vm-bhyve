@@ -102,7 +102,7 @@ config::remove(){
 # @modifies VM_CORE_CONFIG VM_CONFIG_USER
 #
 config::core::load(){
-    VM_CONFIG_USER="console;compress;decompress;suspend;"
+    VM_CONFIG_USER="console;compress;decompress;suspend;ip_leases;"
 
     # check config file exists
     # this is mainly for upgrades to make sure switch/datastore config are migrated
@@ -112,6 +112,10 @@ config::core::load(){
         cat "${vm_dir}/.config/datastore" >> "${vm_dir}/.config/system.conf" 2>/dev/null
     fi
 
+    config::core::load_readonly
+}
+
+config::core::load_readonly(){
     VM_CORE_CONFIG=$(grep '^[a-z]' "${vm_dir}/.config/system.conf" 2>/dev/null | awk -F# '{print $1}' | sed -e 's@ *$@@' | tr -d '"')
 }
 

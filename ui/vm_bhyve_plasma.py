@@ -9,6 +9,7 @@ make install places a menu entry and a tray autostart file for KDE.
 """
 
 import ipaddress
+import json
 import os
 import re
 import sys
@@ -28,6 +29,14 @@ def unescape_field(value):
 
 def parse_table(text):
     """Read the CLI's escaped TSV format, with legacy table support."""
+    if text.lstrip().startswith("["):
+        rows = json.loads(text)
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or any(not isinstance(value, str) for value in row.values())
+            for row in rows
+        ):
+            raise ValueError("Malformed vm JSON table")
+        return rows
     lines = text.splitlines()
     if not lines:
         return []
@@ -127,6 +136,11 @@ _GUEST_ACTIONS = (
     "poweroff",
     "console",
     "display",
+    "ssh",
+    "rdp",
+    "guest_vnc",
+    "stream",
+    "pair",
     "info",
     "snapshot",
     "rollback",
@@ -134,7 +148,7 @@ _GUEST_ACTIONS = (
 )
 
 
-def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False):
+def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False, ip=False):
     """Actions are enabled only for eligible guest states and capabilities."""
     flags = {name: False for name in _GUEST_ACTIONS}
     if not selected:
@@ -152,13 +166,39 @@ def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False):
             "poweroff": running or kind in ("bootloader", "orphaned", "stopping"),
             "console": running or kind == "bootloader",
             "display": bool(vnc) and running,
+            "ssh": bool(ip) and running,
+            "rdp": bool(ip) and running,
+            "guest_vnc": bool(ip) and running,
+            "stream": bool(ip) and running,
+            "pair": bool(ip) and running,
             "info": True,
             "snapshot": zfs and (running or idle),
-            "rollback": zfs and idle,
+            "rollback": zfs and kind == "stopped",
             "destroy": idle,
         }
     )
     return flags
+
+
+def guest_addresses(value):
+    addresses = []
+    for address in (value or "").split(","):
+        address = address.strip()
+        if "%" in address and not re.fullmatch(r"[A-Za-z0-9:]+%[A-Za-z0-9_.-]+", address):
+            continue
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if not ip.is_unspecified and not ip.is_multicast and str(ip) not in addresses:
+            addresses.append(str(ip))
+    return addresses
+
+
+def remote_url(protocol, address, port=None):
+    ip = ipaddress.ip_address(address)
+    host = f"[{str(ip).replace('%', '%25')}]" if ip.version == 6 else str(ip)
+    return f"{protocol}://{host}{':' + str(port) if port else ''}"
 
 
 def vnc_target(endpoint):
@@ -197,14 +237,18 @@ def columns_for(rows, preferred):
 def read_command(args):
     if not args:
         return False
-    if args[0] in ("version", "list", "info"):
+    if args[0] in ("version", "list", "info", "doctor", "inventory"):
         return True
     if len(args) < 2:
         return False
+    if tuple(args[:2]) == ("device", "wizard"):
+        return len(args) < 3 or args[2] != "create"
     return args[1] in {
-        "profile": ("status", "list", "show", "check"),
+        "profile": ("status", "list", "show", "check", "plan"),
         "device": ("list", "groups", "check"),
         "os": ("list", "show", "versions"),
+        "snapshot": ("list", "retain") if "-f" not in args else ("list",),
+        "jail": ("list", "info"),
     }.get(args[0], ())
 
 

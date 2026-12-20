@@ -36,6 +36,9 @@ install-core: vm-lockfd
 	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
 	    sed -e 's|/usr/local/lib/vm-bhyve|$(PREFIX)/lib/vm-bhyve|g' $(PROG) > "$$tmp" && \
 	    $(INSTALL) -m 544 "$$tmp" "$(BINDIR)/$(PROG)"
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    sed 's|/usr/local/sbin/vm|$(PREFIX)/sbin/vm|g' src/vm-bhyve-inventory > "$$tmp" && \
+	    $(INSTALL) -m 555 "$$tmp" "$(BINDIR)/vm-bhyve-inventory"
 	$(INSTALL) lib/* "$(LIBDIR)/"
 	$(INSTALL) -m 555 vm-lockfd "$(LIBDIR)/vm-lockfd"
 	$(INSTALL) os/* "$(LIBDIR)/os/"
@@ -98,14 +101,18 @@ clean:
 
 test: test-shell test-ui
 
-test-shell:
+test-shell: vm-lockfd
 	@set -e; case $$(uname -s) in FreeBSD|MidnightBSD) shell=sh ;; *) shell=bash ;; esac; \
-	for script in vm lib/* rc.d/* ui/vm-bhyve-plasma; do "$$shell" -n "$$script"; done; \
+	for script in vm lib/* rc.d/* ui/vm-bhyve-plasma src/vm-bhyve-inventory; do "$$shell" -n "$$script"; done; \
+	export LIB="$$(pwd)"; \
 	for script in tests/*.sh; do \
-	    case "$$script" in tests/native.sh) "$$shell" "$$script" ;; *) bash "$$script" ;; esac; \
+	    case "$$script" in tests/freebsd-integration.sh) continue ;; tests/native.sh) "$$shell" "$$script" ;; *) bash "$$script" ;; esac; \
 	done
+
+test-freebsd:
+	sh tests/freebsd-integration.sh
 
 test-ui:
 	PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offscreen $(PYTHON_TEST) tests/plasma-ui.py
 
-.PHONY: install install-core install-ui clean vmdir test test-shell test-ui
+.PHONY: install install-core install-ui clean vmdir test test-shell test-ui test-freebsd

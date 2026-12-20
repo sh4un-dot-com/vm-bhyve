@@ -19,6 +19,7 @@ help::show() { echo "help: $*" >&2; return 1; }
 . ./lib/vm-cmd
 # shellcheck disable=SC1091
 . ./lib/vm-os
+. ./lib/vm-core
 
 fail() {
     echo "FAIL: $*" >&2
@@ -48,7 +49,7 @@ list_err=$(os::list 2>&1 >/dev/null || true)
 [ -z "${list_err}" ] || fail "list touched the network: ${list_err}"
 
 names=$(os::list | awk 'NR>1 {print $1}' | tr '\n' ' ')
-eq "${names}" "freebsd openbsd netbsd dragonfly midnightbsd debian ubuntu cachyos arch fedora bazzite bazzite-nvidia tails windows11 opensuse opensuse-leap " "catalog order"
+eq "${names}" "freebsd openbsd netbsd dragonfly midnightbsd debian ubuntu cachyos arch fedora bazzite bazzite-nvidia tails windows11 opensuse opensuse-leap debian-cloud freebsd-cloud ubuntu-cloud " "catalog order"
 
 disk_of() {
     os::list | awk -v n="$1" '$1==n {print $3}'
@@ -399,8 +400,9 @@ case "${OS_URL}" in
     *.iso) fail "windows url should be the download page" ;;
 esac
 
+all_versions=$(os::versions 2>"${ROOT}/versions.err")
 ver_of() {
-    os::versions | awk -v n="$1" '$1==n {print $2}'
+    printf '%s\n' "${all_versions}" | awk -v n="$1" '$1==n {print $2}'
 }
 eq "$(ver_of freebsd)" "15.2" "versions freebsd"
 eq "$(ver_of openbsd)" "8.0" "versions openbsd"
@@ -527,7 +529,7 @@ cmp -s "${ROOT}/demo-body" "${vm_dir}/.iso/unchecked.iso" || fail "cached partia
 # A compatible arm64 image uses a disk template and the verified image
 # store, while x86-only installers are rejected.
 VM_HOST_ARCH=arm64
-eq "$(os::list | awk 'NR>1 {print $1}')" "debian-arm64" "arm64 catalog"
+eq "$(os::list | awk 'NR>1 {print $1}' | tr '\n' ' ')" "debian-arm64 freebsd-cloud-arm64 ubuntu-arm64 " "arm64 catalog"
 if os::fetch arch >"${ROOT}/arm.out" 2>&1; then
     fail "x86 installer accepted on arm64"
 fi
@@ -542,6 +544,41 @@ os::install -k "${ROOT}/key.pub" debian-arm64 armguest >"${ROOT}/arm.out"
 grep -q 'create -t linux-arm64.*-i .*debian-13-generic-arm64.qcow2 armguest' "${ROOT}/actions.log" || fail "arm64 disk template"
 grep -q '^start armguest$' "${ROOT}/actions.log" || fail "arm64 guest was not started"
 VM_HOST_ARCH=amd64
+
+# The Debian checksum manifest can identify a versioned file. Use that
+# exact file and accept deployment overrides, including a deferred start.
+os::load debian-cloud
+debian_file=debian-13-generic-amd64-20261209-2687.qcow2
+fix "${OS_SUM_URL}" << EOF
+${arm_sha}  ${debian_file}
+EOF
+fix "${OS_ISO_URL%/*}/${debian_file}" < "${ROOT}/demo-body"
+os::deploy -c 4 -m 8G -s 48G -d fast -n 'ip=192.0.2.10/24;gateway4=192.0.2.1' -N -k "${ROOT}/key.pub" debian devbox >"${ROOT}/deploy.out"
+grep -q "create -t linux -s 48G -c 4 -m 8G -i .*${debian_file} devbox" "${ROOT}/actions.log" || fail "deployment overrides lost"
+grep -q 'network ip=192.0.2.10/24;gateway4=192.0.2.1' "${ROOT}/actions.log" || fail "network config lost"
+grep -q '^datastore fast$' "${ROOT}/actions.log" || fail "datastore override lost"
+if grep -q '^start devbox$' "${ROOT}/actions.log"; then fail "deferred deployment was started"; fi
+if ( os::deploy -k "${ROOT}/key.pub" -n 'ip=192.0.2.10/99' debian badnet ) >/dev/null 2>&1; then fail "invalid deployment network accepted"; fi
+
+# FreeBSD release discovery selects BASIC-CLOUDINIT and verifies the xz
+# archive before passing a decompressed private image to creation.
+os::load freebsd-cloud
+fix "${OS_INDEX_URL}" << EOF
+<a href="15.1-RELEASE/">15.1-RELEASE/</a>
+<a href="15.2-BETA1/">15.2-BETA1/</a>
+EOF
+freebsd_file=FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2.xz
+freebsd_base="${OS_INDEX_URL%/}/15.1-RELEASE/amd64/Latest"
+xz -c "${ROOT}/demo-body" > "${ROOT}/cloud.xz"
+freebsd_sha=$(os::hash_file sha256 "${ROOT}/cloud.xz")
+fix "${freebsd_base}/CHECKSUM.SHA256" << EOF
+SHA256 (${freebsd_file}) = ${freebsd_sha}
+EOF
+fix "${freebsd_base}/${freebsd_file}" < "${ROOT}/cloud.xz"
+os::deploy -k "${ROOT}/key.pub" freebsd bsdcloud >"${ROOT}/bsd.out"
+grep -q 'create -t freebsd-cloud.*-i .*\.cloud-image\..* bsdcloud' "${ROOT}/actions.log" || fail "compressed image not decompressed for deployment"
+grep -q '^start bsdcloud$' "${ROOT}/actions.log" || fail "FreeBSD deployment did not start"
+if find "${vm_dir}/.img" -name '.cloud-image.*' | grep -q .; then fail "temporary decompressed image leaked"; fi
 
 os::menu >"${ROOT}/menu.out" 2>"${ROOT}/menu.err" </dev/null
 case "$(cat "${ROOT}/menu.out")" in

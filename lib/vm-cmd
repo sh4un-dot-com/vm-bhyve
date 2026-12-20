@@ -5,7 +5,7 @@
 CMD_VALID_LIST="init,switch,datastore,image,get,set,list,create,destroy,rename,install,start,stop,restart"
 CMD_VALID_LIST="${CMD_VALID_LIST},add,reset,poweroff,startall,stopall,console,iso,img,configure,passthru,_run"
 CMD_VALID_LIST="${CMD_VALID_LIST},info,clone,snapshot,rollback,migrate,version,usage,edit"
-CMD_VALID_LIST="${CMD_VALID_LIST},device,profile,os"
+CMD_VALID_LIST="${CMD_VALID_LIST},device,profile,os,doctor,inventory,jail,backup"
 CMD_VALID_LIST="${CMD_VALID_LIST},suspend,suspendall,discard,help,tags"
 
 # cmd: vm ...
@@ -27,6 +27,8 @@ cmd::parse_info(){
 
     case "${_cmd}" in
         version) util::version && exit ;;
+        doctor) shift; doctor::run "$@"; exit $? ;;
+        jail) shift; jail::dispatch "$@"; exit $? ;;
         usage)   util::usage ;;
         # "vm help <subcommand>" displays help about any subcommand
         help)
@@ -85,9 +87,11 @@ cmd::parse(){
         _run)      vm::run "$@" ;;
         info)      info::guest "$@" ;;
         clone)     profile::guard zfs::clone "$@" ;;
-        snapshot)  profile::guard zfs::snapshot "$@" ;;
+        snapshot)  zfs::snapshot_dispatch "$@" ;;
         rollback)  profile::guard zfs::rollback "$@" ;;
         migrate)   migration::run "$@" ;;
+        backup)    profile::guard backup::dispatch "$@" ;;
+        inventory) network::inventory "$@" ;;
         tags)      cmd::parse_tags "$@" ;;
         *)         util::err "unknown command '${_user_cmd}'. please run 'vm usage' or view the manpage for help" ;;
     esac

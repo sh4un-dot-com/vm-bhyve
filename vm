@@ -33,5 +33,10 @@ fi
 . "${LIB}/vm-device"
 . "${LIB}/vm-profile"
 . "${LIB}/vm-os"
+. "${LIB}/vm-network-info"
+. "${LIB}/vm-doctor"
+. "${LIB}/vm-jail"
+. "${LIB}/vm-wizard"
+. "${LIB}/vm-backup"
 
 . "${LIB}/vm-base"

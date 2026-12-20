@@ -1089,9 +1089,10 @@ device::dispatch(){
 
     shift
     case "${_cmd}" in
-        list) device::list "$@" ;;
-        groups) device::groups "$@" ;;
+        list) if [ "$1" = -J ]; then util::json_output device::list -T; else device::list "$@"; fi ;;
+        groups) if [ "$1" = -J ]; then util::json_output device::groups -T; else device::groups "$@"; fi ;;
         check) device::check_guest "$@" ;;
+        wizard) wizard::dispatch "$@" ;;
         help) help::show "device" ;;
         *) help::show "device" 1 ;;
     esac

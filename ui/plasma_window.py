@@ -4,10 +4,12 @@
 
 import codecs
 import grp
+import json
 import os
 import shutil
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSize, Qt, QProcess, QTimer
@@ -27,10 +29,12 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -44,6 +48,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QSpinBox,
     QStackedWidget,
     QStatusBar,
     QStyle,
@@ -59,9 +64,11 @@ from vm_bhyve_plasma import (
     columns_for,
     command_argv,
     guest_actions,
+    guest_addresses,
     interactive_argv,
     parse_table,
     row_visible,
+    remote_url,
     state_kind,
     valid_name,
     valid_identifier,
@@ -105,6 +112,8 @@ STATE_COLORS = {
 
 GUEST_COLUMNS = [
     "NAME",
+    "STATE",
+    "IP",
     "DATASTORE",
     "LOADER",
     "CPU",
@@ -114,7 +123,6 @@ GUEST_COLUMNS = [
     "%CPU",
     "RSZ",
     "UPTIME",
-    "STATE",
     "TAGS",
     "ZFS",
     "SUSPEND",
@@ -123,6 +131,10 @@ PROFILE_COLUMNS = ["PROFILE", "DESCRIPTION"]
 CATALOG_COLUMNS = ["NAME", "TEMPLATE", "DISK", "CPU", "MEMORY", "KIND", "ARCH", "DESCRIPTION"]
 DEVICE_COLUMNS = ["DEVICE", "BSF", "PPT", "GROUP", "OWNER", "DESCRIPTION"]
 GROUP_COLUMNS = ["GROUP", "MEMBERS"]
+SNAPSHOT_COLUMNS = ["SNAPSHOT", "CREATED", "USED", "REFERENCED", "CLONES", "HOLDS", "KEEP"]
+JAIL_COLUMNS = ["NAME", "STATE", "BACKEND", "JID", "IPV4", "IPV6", "PATH"]
+DOCTOR_COLUMNS = ["CHECK", "STATUS", "DETAILS"]
+PAGE_TITLES = ["Guests", "Profiles", "Catalog", "Devices", "Snapshots", "Jails", "Diagnostics", "About"]
 QUICK_PROFILES = ["desktop", "work", "dev", "gaming", "clean"]
 
 
@@ -257,6 +269,9 @@ class MainWindow(QMainWindow):
         self._last_catalog_name = ""
         self._device_mode = "list"
         self._controls = {}
+        self._guest_rows = []
+        self._guest_states = None
+        self._jail_states = None
         self._proc.readyReadStandardOutput.connect(self._read_out)
         self._proc.readyReadStandardError.connect(self._read_err)
         self._proc.finished.connect(self._finished)
@@ -271,6 +286,9 @@ class MainWindow(QMainWindow):
         self.profiles = self._table()
         self.catalog = self._table()
         self.devices = self._table()
+        self.snapshots = self._table()
+        self.jails = self._table()
+        self.diagnostics = self._table()
         self.guest_name = QLineEdit()
         self.guest_name.setPlaceholderText("guest name, or leave blank to use the catalog name")
         self.profile_label = QLabel("no profile is active")
@@ -303,6 +321,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._profiles_tab())
         self.stack.addWidget(self._catalog_tab())
         self.stack.addWidget(self._devices_tab())
+        self.stack.addWidget(self._snapshots_tab())
+        self.stack.addWidget(self._jails_tab())
+        self.stack.addWidget(self._diagnostics_tab())
         self.stack.addWidget(self._about_tab())
 
         self.nav = QListWidget()
@@ -316,6 +337,9 @@ class MainWindow(QMainWindow):
             ("Profiles", "preferences-system", QStyle.StandardPixmap.SP_FileDialogListView),
             ("Catalog", "system-software-install", QStyle.StandardPixmap.SP_DriveCDIcon),
             ("Devices", "cpu", QStyle.StandardPixmap.SP_DriveHDIcon),
+            ("Snapshots", "document-save", QStyle.StandardPixmap.SP_DriveHDIcon),
+            ("Jails", "network-server", QStyle.StandardPixmap.SP_ComputerIcon),
+            ("Diagnostics", "dialog-information", QStyle.StandardPixmap.SP_MessageBoxInformation),
             ("About", "help-about", QStyle.StandardPixmap.SP_MessageBoxInformation),
         )
         for label, icon_name, fallback in nav_items:
@@ -369,6 +393,8 @@ class MainWindow(QMainWindow):
         self.guests.customContextMenuRequested.connect(self._guest_menu)
         self.profiles.itemSelectionChanged.connect(self._row_selected)
         self.catalog.itemSelectionChanged.connect(self._catalog_picked)
+        self.snapshots.itemSelectionChanged.connect(self._sync_guest_actions)
+        self.jails.itemSelectionChanged.connect(self._sync_guest_actions)
         self._sync_guest_actions()
         self.nav.setCurrentRow(0)
         if initial_refresh:
@@ -414,6 +440,11 @@ class MainWindow(QMainWindow):
             ("suspend", "Suspend", self.suspend_guest),
             ("console", "Serial", self.console_guest),
             ("display", "Display", self.display_guest),
+            ("ssh", "SSH", lambda: self.connect_guest("ssh")),
+            ("rdp", "Remote desktop (RDP)", lambda: self.connect_guest("rdp")),
+            ("guest_vnc", "Guest VNC", lambda: self.connect_guest("vnc")),
+            ("stream", "Stream with Moonlight", lambda: self.connect_guest("stream")),
+            ("pair", "Pair Moonlight", lambda: self.connect_guest("pair")),
             ("info", "Info", self.info_guest),
             ("snapshot", "Snapshot", self.snapshot_guest),
             ("reset", "Reset", self.reset_guest),
@@ -428,6 +459,11 @@ class MainWindow(QMainWindow):
             "suspend": "Save the guest state",
             "console": "Open the guest serial console in a terminal",
             "display": "Open the graphical console using KRDC or TigerVNC",
+            "ssh": "Open an SSH session using the guest's discovered address",
+            "rdp": "Connect to the guest's remote desktop with KRDC",
+            "guest_vnc": "Connect to a VNC server inside the guest",
+            "stream": "Stream a Sunshine application with Moonlight",
+            "pair": "Pair Moonlight with the guest's Sunshine server",
             "info": "Show vm info for the guest",
             "snapshot": "ZFS snapshot. A running guest is snapshotted with -f",
             "reset": "Force reset the guest",
@@ -463,6 +499,15 @@ class MainWindow(QMainWindow):
         for key in ("reset", "poweroff", "rollback", "destroy"):
             more_menu.addAction(self._controls[key]["action"])
         self.more.setMenu(more_menu)
+        self.connect_menu = QToolButton()
+        self.connect_menu.setText("Connect")
+        self.connect_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        connections = QMenu(self.connect_menu)
+        for key in ("ssh", "rdp", "guest_vnc", "pair", "stream"):
+            connections.addAction(self._controls[key]["action"])
+        self.connect_menu.setMenu(connections)
+        more_menu.addSeparator()
+        more_menu.addAction("Export Ansible inventory", self.export_inventory)
         layout.addLayout(
             self._row(
                 self._button("Refresh", self.refresh_guests),
@@ -473,6 +518,7 @@ class MainWindow(QMainWindow):
                 self._guest_button("suspend"),
                 self._guest_button("console"),
                 self._guest_button("display"),
+                self.connect_menu,
                 self._guest_button("info"),
                 self._guest_button("snapshot"),
                 self.more,
@@ -500,6 +546,7 @@ class MainWindow(QMainWindow):
                 self._button("Refresh", self.refresh_profiles),
                 self._button("Show", self.show_profile),
                 self._button("Check", self.check_profile),
+                self._button("Preview", self.plan_profile),
                 self._button("Apply", self.apply_profile, mutation=True),
             )
         )
@@ -517,6 +564,7 @@ class MainWindow(QMainWindow):
                 self._button("Versions", self.show_versions),
                 self._button("Fetch", self.fetch_os, mutation=True),
                 self._button("Install", self.install_os, mutation=True),
+                self._button("Deploy cloud VM", self.deploy_os, mutation=True),
             )
         )
         name_row = QHBoxLayout()
@@ -553,9 +601,50 @@ class MainWindow(QMainWindow):
                 self._button("Refresh", self.refresh_devices),
                 self.dev_list_btn,
                 self.dev_groups_btn,
+                self._button("GPU wizard", self.gpu_wizard),
             )
         )
         layout.addWidget(self.devices, 1)
+        return page
+
+    def _snapshots_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.snapshot_create = self._button("Create", self.create_snapshot, mutation=True)
+        self.snapshot_restore = self._button("Restore", self.restore_snapshot, mutation=True)
+        self.snapshot_clone = self._button("Linked clone", self.clone_snapshot, mutation=True)
+        self.snapshot_delete = self._button("Delete", self.delete_snapshot, mutation=True)
+        self.snapshot_backup = self._button("Back up", self.backup_snapshot, mutation=True)
+        layout.addLayout(self._row(self._button("Refresh", self.refresh_snapshots), self.snapshot_create,
+                                   self.snapshot_restore, self.snapshot_clone, self.snapshot_delete, self.snapshot_backup))
+        layout.addLayout(self._row(self._button("Automatic snapshot", self.automatic_snapshot, mutation=True),
+                                   self._button("Retention policy", self.retention_policy, mutation=True),
+                                   self._button("Prune preview", self.prune_snapshots)))
+        layout.addWidget(self.snapshots, 1)
+        return page
+
+    def _jails_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.jail_buttons = {}
+        buttons = [self._button("Refresh", self.refresh_jails)]
+        for action in ("start", "stop", "restart", "console", "info"):
+            button = self._button(action.capitalize(), lambda name=action: self.jail_action(name),
+                                  mutation=action in ("start", "stop", "restart"))
+            self.jail_buttons[action] = button
+            buttons.append(button)
+        layout.addLayout(self._row(*buttons))
+        layout.addWidget(self.jails, 1)
+        return page
+
+    def _diagnostics_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(self._row(self._button("Run host diagnostics", self.refresh_diagnostics)))
+        layout.addWidget(self.diagnostics, 1)
         return page
 
     def _about_tab(self):
@@ -677,13 +766,16 @@ class MainWindow(QMainWindow):
         if index < 0:
             return
         self.stack.setCurrentIndex(index)
-        titles = ["Guests", "Profiles", "Catalog", "Devices", "About"]
-        self.page_title.setText(titles[index])
-        self.search.setEnabled(index != 4)
-        self.detail_split.setVisible(index != 4)
+        self.page_title.setText(PAGE_TITLES[index])
+        self.search.setEnabled(PAGE_TITLES[index] != "About")
+        self.detail_split.setVisible(PAGE_TITLES[index] != "About")
+        self.detail_title.setText("Details")
+        self.detail.clear()
         self._apply_search()
         if index == 3 and self.devices.rowCount() == 0:
             self.refresh_devices()
+        if index in (4, 5, 6):
+            self.refresh_current()
         if index == 0:
             self._sync_guest_actions()
 
@@ -694,7 +786,7 @@ class MainWindow(QMainWindow):
         self._sync_guest_actions()
 
     def _current_table(self):
-        tables = [self.guests, self.profiles, self.catalog, self.devices, None]
+        tables = [self.guests, self.profiles, self.catalog, self.devices, self.snapshots, self.jails, self.diagnostics, None]
         index = self.stack.currentIndex()
         if index < 0 or index >= len(tables):
             return None
@@ -735,7 +827,7 @@ class MainWindow(QMainWindow):
             return
         self.guests.selectRow(index.row())
         menu = QMenu(self)
-        for key in ("start", "stop", "restart", "suspend", "console", "display", "info", "snapshot"):
+        for key in ("start", "stop", "restart", "suspend", "console", "display", "ssh", "rdp", "guest_vnc", "pair", "stream", "info", "snapshot"):
             menu.addAction(self._controls[key]["action"])
         menu.addSeparator()
         for key in ("reset", "poweroff", "rollback", "destroy"):
@@ -751,11 +843,12 @@ class MainWindow(QMainWindow):
             zfs=selected_text(self.guests, "ZFS") != "No",
             suspend=selected_text(self.guests, "SUSPEND") != "No",
             vnc=vnc_target(selected_text(self.guests, "VNC")),
+            ip=guest_addresses(selected_text(self.guests, "IP")),
         )
         pending = self._mutation_pending()
         if pending:
             for key in flags:
-                if key not in ("info", "console", "display"):
+                if key not in ("info", "console", "display", "ssh", "rdp", "guest_vnc", "stream", "pair"):
                     flags[key] = False
         for key, enabled in flags.items():
             entry = self._controls.get(key)
@@ -766,8 +859,20 @@ class MainWindow(QMainWindow):
             if button is not None:
                 button.setEnabled(enabled)
         self.more.setEnabled(selected)
+        self.connect_menu.setEnabled(flags["ssh"])
         for control in self._mutation_controls:
             control.setEnabled(not pending)
+        target = selected_text(self.snapshots, "SNAPSHOT")
+        snap_guest, separator, snap = target.partition("@")
+        snapshot_selected = bool(separator and valid_name(snap_guest) and valid_snap(snap))
+        for button in (self.snapshot_clone, self.snapshot_delete, self.snapshot_backup):
+            button.setEnabled(snapshot_selected and not pending)
+        self.snapshot_restore.setEnabled(snapshot_selected and not pending and self._guest_state(snap_guest) == "stopped")
+        jail = selected_text(self.jails, "NAME")
+        jail_running = selected_text(self.jails, "STATE") == "Running"
+        for action, button in self.jail_buttons.items():
+            allowed = jail_running if action != "start" else not jail_running
+            button.setEnabled(valid_identifier(jail) and allowed and (not pending or action in ("console", "info")))
 
     def _tray_activated(self, reason):
         if reason in (
@@ -839,6 +944,76 @@ class MainWindow(QMainWindow):
             return
         self._status.setText(f"Opened graphical console for {name}")
 
+    def connect_guest(self, protocol):
+        name = self._need_guest()
+        action = {"vnc": "guest_vnc", "stream": "stream", "pair": "pair"}.get(protocol, protocol)
+        if not name or not self._controls[action]["action"].isEnabled():
+            return
+        addresses = guest_addresses(selected_text(self.guests, "IP"))
+        if not addresses:
+            self._status.setText("No guest address discovered yet")
+            return
+        address = addresses[0]
+        if len(addresses) > 1:
+            address, ok = QInputDialog.getItem(self, "Guest address", f"Connect to {name}", addresses, 0, False)
+            if not ok:
+                return
+        try:
+            if protocol == "ssh":
+                user = selected_text(self.guests, "SSH_USER")
+                args = ["ssh"]
+                if user and user != "-":
+                    if not valid_identifier(user):
+                        self._status.setText("Invalid SSH user in guest configuration")
+                        return
+                    args += ["-l", user]
+                self._terminal([*args, "--", address])
+                return
+            if protocol in ("rdp", "vnc"):
+                if not shutil.which("krdc"):
+                    self._status.setText("Install KRDC for remote desktop connections")
+                    return
+                subprocess.Popen(["krdc", remote_url(protocol, address, 5900 if protocol == "vnc" else None)])
+            else:
+                moonlight = shutil.which("moonlight") or shutil.which("moonlight-qt")
+                if not moonlight:
+                    self._status.setText("Install the Moonlight Qt client to connect to Sunshine")
+                    return
+                args = [moonlight, protocol, address]
+                if protocol == "stream":
+                    app = selected_text(self.guests, "MOONLIGHT_APP") or "Desktop"
+                    if app.startswith("-"):
+                        self._status.setText("Invalid Moonlight application name")
+                        return
+                    args.append(app)
+                subprocess.Popen(args)
+        except (OSError, ValueError) as error:
+            self._status.setText(str(error))
+            return
+        self._status.setText(f"Opened {protocol} connection for {name}")
+
+    def export_inventory(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export Ansible inventory", str(Path.home() / "vm-bhyve-inventory.json"), "JSON (*.json)")
+        if not path:
+            return
+
+        def save(out):
+            inventory = json.loads(out)
+            # Ansible can read this as a YAML/JSON inventory source. Move
+            # hostvars from the dynamic inventory protocol into all.hosts.
+            hostvars = inventory.get("_meta", {}).get("hostvars", {})
+            groups = {
+                group: {"hosts": {host: hostvars.get(host, {}) for host in data.get("hosts", [])}}
+                for group, data in inventory.items() if group != "_meta"
+            }
+            try:
+                Path(path).write_text(json.dumps(groups, indent=2) + "\n", encoding="utf-8")
+            except OSError as error:
+                raise ValueError(str(error)) from error
+            self._show_detail("Ansible inventory", f"Saved {len(hostvars)} guests to {path}")
+
+        self._run(command_argv(["inventory", "--list"]), save)
+
     def _terminal(self, argv):
         try:
             if shutil.which("konsole"):
@@ -869,6 +1044,9 @@ class MainWindow(QMainWindow):
             self.refresh_profiles,
             self.refresh_catalog,
             self.refresh_devices,
+            self.refresh_snapshots,
+            self.refresh_jails,
+            self.refresh_diagnostics,
             lambda: None,
         ]
         if 0 <= index < len(actions):
@@ -880,9 +1058,11 @@ class MainWindow(QMainWindow):
         self.refresh_catalog()
         if self.stack.currentIndex() == 3:
             self.refresh_devices()
+        elif self.stack.currentIndex() in (4, 5, 6):
+            self.refresh_current()
 
     def refresh_guests(self, quiet=False):
-        args = ["list", "-T"]
+        args = ["list", "-J", "-a"]
         if self.runtime.isChecked():
             args.append("-v")
         self._run(command_argv(args), self._got_guests, key="guests", quiet=quiet)
@@ -890,10 +1070,10 @@ class MainWindow(QMainWindow):
     def refresh_profiles(self, quiet=False):
         self._run(command_argv(["profile", "status"]), self._got_profile_status, key="profile-status", quiet=quiet)
         if not quiet:
-            self._run(command_argv(["profile", "list", "-T"]), self._got_profiles, key="profiles")
+            self._run(command_argv(["profile", "list", "-J"]), self._got_profiles, key="profiles")
 
     def refresh_catalog(self):
-        self._run(command_argv(["os", "list", "-T"]), self._got_catalog, key="catalog")
+        self._run(command_argv(["os", "list", "-J"]), self._got_catalog, key="catalog")
 
     def refresh_devices(self):
         mode = self._device_mode
@@ -901,14 +1081,25 @@ class MainWindow(QMainWindow):
         def got_devices(out):
             if self._device_mode == mode:
                 callback(out)
-        self._run(command_argv(["device", mode, "-T"]), got_devices, key="devices")
+        self._run(command_argv(["device", mode, "-J"]), got_devices, key="devices")
+
+    def refresh_snapshots(self, quiet=False):
+        self._run(command_argv(["snapshot", "list", "-J"]), self._got_snapshots, key="snapshots", quiet=quiet)
+
+    def refresh_jails(self, quiet=False):
+        self._run(command_argv(["jail", "list", "-J"]), self._got_jails, key="jails", quiet=quiet)
+
+    def refresh_diagnostics(self):
+        self._run(command_argv(["doctor", "-J"]), self._got_diagnostics, key="diagnostics")
 
     def _poll(self):
         # Never accumulate automatic reads behind downloads or transitions.
-        if self._busy or self._queue or not self._poll_allowed:
+        if self._busy or self._queue or self._completing or not self._poll_allowed:
             return
         self.refresh_guests(quiet=True)
         self.refresh_profiles(quiet=True)
+        if self.stack.currentIndex() == 5:
+            self.refresh_jails(quiet=True)
 
     def _set_device_mode(self, mode):
         self.dev_list_btn.setChecked(mode == "list")
@@ -1062,6 +1253,204 @@ class MainWindow(QMainWindow):
                 lambda out, guest=name: self._show_detail(guest, out),
             )
 
+    def _guest_state(self, name):
+        return next((state_kind(row.get("STATE", "")) for row in self._guest_rows if row.get("NAME") == name), "other")
+
+    def _choose_zfs_guest(self, stopped=False):
+        guests = [row["NAME"] for row in self._guest_rows if row.get("ZFS") == "Yes"
+                  and (not stopped or state_kind(row.get("STATE", "")) == "stopped")]
+        if not guests:
+            self._status.setText("No eligible ZFS guests")
+            return ""
+        selected = selected_text(self.snapshots, "SNAPSHOT").partition("@")[0]
+        guest, ok = QInputDialog.getItem(self, "ZFS guest", "Guest", guests, guests.index(selected) if selected in guests else 0, False)
+        return guest if ok else ""
+
+    def _snapshot_target(self):
+        target = selected_text(self.snapshots, "SNAPSHOT")
+        guest, separator, snap = target.partition("@")
+        if not separator or not valid_name(guest) or not valid_snap(snap):
+            self._status.setText("Select a snapshot first")
+            return ""
+        return target
+
+    def create_snapshot(self):
+        guest = self._choose_zfs_guest()
+        if not guest:
+            return
+        name, ok = QInputDialog.getText(self, "Create snapshot", "Snapshot name (blank uses the current time)")
+        if not ok:
+            return
+        name = name.strip()
+        if name and not valid_snap(name):
+            self._status.setText("Invalid snapshot name")
+            return
+        args = ["snapshot", "create"]
+        if self._guest_state(guest) == "running":
+            if not self._confirm("Live snapshot", f"Create a crash-consistent snapshot of running guest {guest}?", danger=True):
+                return
+            args.append("-f")
+        self._run(command_argv([*args, f"{guest}@{name}" if name else guest]), mutation=True)
+
+    def restore_snapshot(self):
+        target = self._snapshot_target()
+        if not target or not self.snapshot_restore.isEnabled():
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Restore snapshot")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(f"Restore {target}? Changes made since this snapshot will be lost."))
+        newer = QCheckBox("Remove newer snapshots as well")
+        layout.addWidget(newer)
+        buttons = self._dialog_buttons(dialog, layout)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Restore")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            args = ["rollback", *(["-r"] if newer.isChecked() else []), target]
+            self._run(command_argv(args), mutation=True)
+
+    def clone_snapshot(self):
+        target = self._snapshot_target()
+        if not target:
+            return
+        guest, ok = QInputDialog.getText(self, "Linked clone", "New guest name", text=target.partition("@")[0] + "-clone")
+        if not ok or not valid_name(guest.strip()):
+            return
+        self._run(command_argv(["clone", target, guest.strip()]), mutation=True)
+
+    def delete_snapshot(self):
+        target = self._snapshot_target()
+        if target and self._confirm("Delete snapshot", f"Permanently remove {target}?", danger=True):
+            self._run(command_argv(["snapshot", "delete", target]), mutation=True)
+
+    def automatic_snapshot(self):
+        guest = self._choose_zfs_guest(stopped=True)
+        if guest and self._confirm("Automatic snapshot", f"Create an automatic snapshot for {guest} and apply its retention policy?"):
+            self._run(command_argv(["snapshot", "auto", guest]), mutation=True)
+
+    def retention_policy(self):
+        guest = self._choose_zfs_guest()
+        if not guest:
+            return
+        keep, ok = QInputDialog.getInt(self, "Snapshot retention", "Automatic snapshots to keep", 7, 1, 1000)
+        if ok:
+            self._run(command_argv(["snapshot", "policy", guest, str(keep)]), mutation=True)
+
+    def prune_snapshots(self):
+        guest = self._choose_zfs_guest()
+        if not guest:
+            return
+        keep, ok = QInputDialog.getInt(self, "Prune automatic snapshots", "Number to keep", 7, 1, 1000)
+        if not ok:
+            return
+        def preview(out):
+            self._show_detail("Retention preview", out)
+            if "Would remove " in out and self._review("Apply retention", out, "Remove listed snapshots"):
+                self._run(command_argv(["snapshot", "retain", "-f", guest, str(keep)]), mutation=True)
+        self._run(command_argv(["snapshot", "retain", guest, str(keep)]), preview)
+
+    def backup_snapshot(self):
+        target = self._snapshot_target()
+        if not target:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Back up {target}")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        host = QLineEdit()
+        host.setPlaceholderText("backup-user@nas")
+        dataset = QLineEdit()
+        dataset.setPlaceholderText("tank/backups/guest")
+        base = QLineEdit()
+        base.setPlaceholderText("Optional existing snapshot name")
+        form.addRow("SSH host", host)
+        form.addRow("Remote dataset", dataset)
+        form.addRow("Incremental base", base)
+        layout.addLayout(form)
+        buttons = self._dialog_buttons(dialog, layout)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Back up")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if not host.text().strip() or not dataset.text().strip() or (base.text().strip() and not valid_snap(base.text().strip())):
+            self._status.setText("Enter a backup host, remote dataset and valid incremental base")
+            return
+        args = ["backup", "send"]
+        if base.text().strip():
+            args += ["-i", base.text().strip()]
+        self._run(command_argv([*args, target, host.text().strip(), dataset.text().strip()]), mutation=True)
+
+    def jail_action(self, action):
+        name = selected_text(self.jails, "NAME")
+        if not valid_identifier(name) or not self.jail_buttons[action].isEnabled():
+            return
+        if action == "console":
+            self._terminal(interactive_argv(["jail", "console", name]))
+        elif action == "info":
+            self._run(command_argv(["jail", "info", name]), lambda out: self._show_detail(name, out))
+        else:
+            if action in ("stop", "restart") and not self._confirm("Jail lifecycle", f"{action.capitalize()} jail {name}?"):
+                return
+            self._run(command_argv(["jail", action, name]), lambda _out: self.refresh_jails(quiet=True), mutation=True)
+
+    def gpu_wizard(self):
+        if self._mutation_pending():
+            self._status.setText("Wait for the current operation to finish")
+            return
+        self._run(command_argv(["device", "wizard", "-J"]), self._wizard_dialog)
+
+    def _wizard_dialog(self, out):
+        candidates = parse_table(out)
+        gpus = [row for row in candidates if row.get("TYPE") == "GPU" and row.get("CONFLICTS", "-") == "-"]
+        usb = [row for row in candidates if row.get("TYPE") == "USB" and row.get("CONFLICTS", "-") == "-"]
+        guests = [row["NAME"] for row in self._guest_rows if state_kind(row.get("STATE", "")) == "stopped"]
+        if not gpus or not guests:
+            self._show_detail("GPU wizard", "A stopped guest and an eligible GPU group are required.\n\n" + out)
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("GPU passthrough wizard")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        guest = QComboBox()
+        guest.addItems(guests)
+        profile = QLineEdit("gaming-" + guest.currentText())
+        gpu = QComboBox()
+        controller = QComboBox()
+        for box in (gpu, controller):
+            box.setMinimumContentsLength(24)
+            box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        controller.addItem("No USB controller", "")
+        for row in gpus:
+            gpu.addItem(f"{row['BSF']} — {row.get('DESCRIPTION', '')} ({row.get('MEMBERS', '')})", row["BSF"])
+        for row in usb:
+            controller.addItem(f"{row['BSF']} — {row.get('DESCRIPTION', '')} ({row.get('MEMBERS', '')})", row["BSF"])
+        form.addRow("Guest", guest)
+        form.addRow("New profile", profile)
+        form.addRow("GPU", gpu)
+        form.addRow("USB controller", controller)
+        layout.addLayout(form)
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setPlainText("\n".join(f"{row['TYPE']} {row['BSF']}: {row.get('DESCRIPTION','')}\nGroup: {row.get('MEMBERS','')} | Owners: {row.get('OWNERS','-')} | Conflicts: {row.get('CONFLICTS','-')}" for row in candidates))
+        details.setMinimumHeight(160)
+        layout.addWidget(details)
+        self._dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        name = profile.text().strip()
+        if not valid_identifier(name):
+            self._status.setText("Invalid profile name")
+            return
+        values = [name, guest.currentText(), gpu.currentData()]
+        if controller.currentData():
+            values.append(controller.currentData())
+
+        def preview(text):
+            self._show_detail("GPU profile preview", text)
+            if self._review("Create GPU profile", text, "Create profile"):
+                self._run(command_argv(["device", "wizard", "create", *values]), lambda _out: self.refresh_profiles(), mutation=True)
+
+        self._run(command_argv(["device", "wizard", "plan", *values]), preview)
+
     def show_profile(self):
         name = self._need_profile()
         if name:
@@ -1078,6 +1467,25 @@ class MainWindow(QMainWindow):
                 lambda out, profile=name: self._show_detail(profile + " check", out),
             )
 
+    def _profile_plan(self, name, apply=False):
+        def preview(out):
+            rows = parse_table(out)
+            body = "\n\n".join(f"{row['ACTION']} {row['TARGET']} ({row['STATE']})\n{row['DETAILS']}" for row in rows)
+            self._show_detail(name + " plan", body)
+            if not apply:
+                return
+            if any(row.get("STATE") == "Blocked" for row in rows):
+                self._status.setText("Profile preflight failed")
+                return
+            if self._review(f"Apply profile {name}", body, "Apply profile"):
+                self._run(command_argv(["profile", "apply", name]), self._then_refresh_profiles, mutation=True)
+        self._run(command_argv(["profile", "plan", "-J", name]), preview)
+
+    def plan_profile(self):
+        name = self._need_profile()
+        if name:
+            self._profile_plan(name)
+
     def apply_profile(self):
         name = self._need_profile()
         if name:
@@ -1087,13 +1495,7 @@ class MainWindow(QMainWindow):
         if not valid_identifier(name):
             self._status.setText("Select a profile first")
             return
-        if not self._confirm(
-            "Apply profile",
-            f"Apply profile {name}? This stops the current guests, moves the "
-            "PCI devices named in the profile, and starts the next guest.",
-        ):
-            return
-        self._run(command_argv(["profile", "apply", name]), self._then_refresh_profiles, mutation=True)
+        self._profile_plan(name, apply=True)
 
     def show_os(self):
         name = self._need_os()
@@ -1127,23 +1529,98 @@ class MainWindow(QMainWindow):
             self._status.setText("Guest names must begin and end with a letter or digit (2–231 characters)")
             return
         kind = selected_text(self.catalog, "KIND")
+        if kind == "disk":
+            self.deploy_os()
+            return
         args = ["os", "install"]
         prompt = f"Create {guest} from {name} and boot the installer?"
         existing = any(self.guests.item(row, 0).text() == guest for row in range(self.guests.rowCount()))
-        if kind == "disk":
-            if existing:
-                self._status.setText("Choose a new guest name for a cloud image")
-                return
-            key, _ = QFileDialog.getOpenFileName(self, "Choose public SSH key", str(Path.home() / ".ssh"), "Public keys (*.pub);;All files (*)")
-            if not key:
-                return
-            args += ["-k", key]
-            prompt = f"Create {guest} from {name} with the selected public SSH key and start it?"
-        elif existing:
+        if existing:
             prompt = f"Boot {guest} from the {name} installer? Its existing virtual disks will be present."
         if not self._confirm("Install", prompt, danger=existing):
             return
         self._run(command_argv([*args, name, guest]), self._then_refresh_guests, mutation=True)
+
+    def deploy_os(self):
+        name = self._need_os()
+        if not name:
+            return
+        cloud = next((row for row in getattr(self, "_catalog_rows", []) if row.get("KIND") == "disk"
+                      and row.get("NAME") in (name, name + "-cloud", name + "-arm64", name + "-cloud-arm64")), None)
+        if cloud is None:
+            self._status.setText("Select a catalog cloud image for deployment")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Deploy {cloud['NAME']}")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        guest = QLineEdit(self.guest_name.text().strip() or name)
+        cpu = QSpinBox()
+        cpu.setRange(1, 256)
+        cpu.setValue(int(cloud.get("CPU", "2")) if cloud.get("CPU", "2").isdigit() else 2)
+        memory = QLineEdit(cloud.get("MEMORY", "4G"))
+        disk = QLineEdit(cloud.get("DISK", "32G"))
+        datastore = QLineEdit("default")
+        key = QLineEdit()
+        default_key = Path.home() / ".ssh/id_ed25519.pub"
+        if default_key.is_file():
+            key.setText(str(default_key))
+        key.setPlaceholderText("Select an OpenSSH public key")
+        key_row = QHBoxLayout()
+        key_row.addWidget(key, 1)
+        def choose_key():
+            path, _ = QFileDialog.getOpenFileName(dialog, "Public SSH key", str(Path.home() / ".ssh"), "Public keys (*.pub);;All files (*)")
+            if path:
+                key.setText(path)
+        key_row.addWidget(self._button("Browse", choose_key))
+        network = QLineEdit()
+        network.setPlaceholderText("DHCP (or ip=192.0.2.10/24;gateway4=192.0.2.1)")
+        start = QCheckBox("Start guest after deployment")
+        start.setChecked(True)
+        for label, widget in (("Guest", guest), ("vCPUs", cpu), ("Memory", memory), ("Disk", disk), ("Datastore", datastore)):
+            form.addRow(label, widget)
+        form.addRow("SSH public key", key_row)
+        form.addRow("Network configuration", network)
+        layout.addLayout(form)
+        layout.addWidget(start)
+        self._dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        guest_name = guest.text().strip()
+        if not valid_name(guest_name) or any(row.get("NAME") == guest_name for row in self._guest_rows):
+            self._status.setText("Choose a valid, unused guest name")
+            return
+        path = Path(key.text().strip()).expanduser()
+        if not path.is_file():
+            self._status.setText("Choose a readable public SSH key")
+            return
+        args = ["os", "deploy", "-c", str(cpu.value()), "-m", memory.text().strip(), "-s", disk.text().strip(),
+                "-d", datastore.text().strip() or "default", "-k", str(path.absolute())]
+        if network.text().strip():
+            args += ["-n", network.text().strip()]
+        if not start.isChecked():
+            args.append("-N")
+        self._run(command_argv([*args, cloud["NAME"], guest_name]), self._then_refresh_guests, mutation=True)
+
+    def _dialog_buttons(self, dialog, layout):
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return buttons
+
+    def _review(self, title, text, action):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(640, 440)
+        layout = QVBoxLayout(dialog)
+        detail = QPlainTextEdit(text)
+        detail.setReadOnly(True)
+        layout.addWidget(detail, 1)
+        buttons = self._dialog_buttons(dialog, layout)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(action)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        return dialog.exec() == QDialog.DialogCode.Accepted
 
     def _confirm(self, title, text, danger=False):
         box = QMessageBox(self)
@@ -1220,7 +1697,7 @@ class MainWindow(QMainWindow):
         self._current = " ".join(job.argv)
         self._status.setText(self._busy_text())
         if not job.quiet:
-            self.log.appendPlainText("$ " + self._current)
+            self.log.appendPlainText("$ " + self._current + "\n")
         self._proc.start(job.argv[0], job.argv[1:])
         self._proc.closeWriteChannel()
         self._sync_guest_actions()
@@ -1306,9 +1783,18 @@ class MainWindow(QMainWindow):
                 self.refresh_profiles(quiet=True)
                 if self.stack.currentIndex() == 3:
                     self.refresh_devices()
-            if QSystemTrayIcon.isSystemTrayAvailable() and not self.isVisible():
-                icon = QSystemTrayIcon.MessageIcon.Information if success else QSystemTrayIcon.MessageIcon.Warning
-                self.tray.showMessage("vm-bhyve", "VM operation complete" if success else self._last_status, icon)
+                elif self.stack.currentIndex() == 4:
+                    self.refresh_snapshots(quiet=True)
+                elif self.stack.currentIndex() == 5:
+                    self.refresh_jails(quiet=True)
+            if not success:
+                self._notify("VM operation failed", self._last_status, warning=True)
+            elif "fetch" in job.argv:
+                self._notify("Image download complete", job.argv[-1])
+            elif "deploy" in job.argv or "install" in job.argv:
+                self._notify("Guest provisioned", job.argv[-1])
+            elif not self.isVisible() and not any(action in job.argv for action in ("start", "stop", "restart")):
+                self._notify("Operation complete", self._current)
         if not self._busy:
             self._status.setText(self._last_status)
         self._completing = False
@@ -1316,7 +1802,7 @@ class MainWindow(QMainWindow):
 
     def _fill(self, table, rows, columns, select_column=None, select_value=None):
         fill_table(table, rows, columns, select_column, select_value)
-        if table is self.guests:
+        if table in (self.guests, self.jails):
             self.paint_states(table)
         if table is self._current_table():
             filter_table(table, self.search.text())
@@ -1324,6 +1810,10 @@ class MainWindow(QMainWindow):
 
     def _got_guests(self, out):
         rows = parse_table(out)
+        self._guest_rows = rows
+        states = {row.get("NAME", ""): state_kind(row.get("STATE", "")) for row in rows}
+        self._notify_changes(self._guest_states, states, "Guest")
+        self._guest_states = states
         self._fill(
             self.guests,
             rows,
@@ -1331,9 +1821,31 @@ class MainWindow(QMainWindow):
             "NAME",
             selected_text(self.guests, "NAME"),
         )
+        for column in range(self.guests.columnCount()):
+            label = self.guests.horizontalHeaderItem(column).text()
+            self.guests.setColumnHidden(column, label in ("SSH_USER", "MOONLIGHT_APP"))
         running = sum(1 for row in rows if state_kind(row.get("STATE", "")) == "running")
         self._summary.setText(f"{running} running · {len(rows)} guests")
         self._sync_guest_actions()
+
+    def _notify(self, title, body, warning=False):
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            icon = QSystemTrayIcon.MessageIcon.Warning if warning else QSystemTrayIcon.MessageIcon.Information
+            self.tray.showMessage(title, body, icon)
+
+    def _notify_changes(self, previous, current, resource):
+        if previous is None:
+            return
+        for name, state in current.items():
+            before = previous.get(name)
+            if before == state:
+                continue
+            if state == "running":
+                self._notify(f"{resource} started", name)
+            elif state == "stopped":
+                self._notify(f"{resource} stopped", name)
+            elif state in ("stale", "orphaned"):
+                self._notify(f"{resource} needs attention", name, warning=True)
 
     def _got_profile_status(self, out):
         text = out.strip() or "no profile is active"
@@ -1371,6 +1883,7 @@ class MainWindow(QMainWindow):
 
     def _got_catalog(self, out):
         rows = parse_table(out)
+        self._catalog_rows = rows
         self._fill(self.catalog, rows, columns_for(rows, CATALOG_COLUMNS), "NAME", selected_text(self.catalog, "NAME"))
 
     def _got_devices(self, out):
@@ -1380,6 +1893,26 @@ class MainWindow(QMainWindow):
     def _got_device_groups(self, out):
         rows = parse_table(out)
         self._fill(self.devices, rows, columns_for(rows, GROUP_COLUMNS))
+
+    def _got_snapshots(self, out):
+        rows = parse_table(out)
+        for row in rows:
+            try:
+                row["CREATED"] = datetime.fromtimestamp(int(row["CREATED"])).strftime("%Y-%m-%d %H:%M:%S")
+            except (KeyError, ValueError, OverflowError, OSError):
+                pass
+        self._fill(self.snapshots, rows, columns_for(rows, SNAPSHOT_COLUMNS), "SNAPSHOT", selected_text(self.snapshots, "SNAPSHOT"))
+
+    def _got_jails(self, out):
+        rows = parse_table(out)
+        states = {row.get("NAME", ""): state_kind(row.get("STATE", "")) for row in rows}
+        self._notify_changes(self._jail_states, states, "Jail")
+        self._jail_states = states
+        self._fill(self.jails, rows, columns_for(rows, JAIL_COLUMNS), "NAME", selected_text(self.jails, "NAME"))
+
+    def _got_diagnostics(self, out):
+        rows = parse_table(out)
+        self._fill(self.diagnostics, rows, columns_for(rows, DOCTOR_COLUMNS))
 
     def _then_refresh_guests(self, _out):
         self.refresh_guests(quiet=True)

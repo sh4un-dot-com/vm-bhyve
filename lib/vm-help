@@ -52,6 +52,42 @@ Usage:
 
 _hs_init=""
 
+_hs_doctor="
+Usage:
+    vm doctor [-T | -J]
+
+Report host readiness, kernel modules, firmware, IOMMU, networking,
+storage, optional tools, and guest configuration. Runs before vm init.
+"
+
+_hs_inventory="
+Usage:
+    vm inventory [--list | --host <guest>]
+
+Ansible dynamic inventory JSON from configured and discovered addresses.
+The installed vm-bhyve-inventory script implements the same interface.
+"
+
+_hs_jail="
+Usage:
+    vm jail list [-T | -J]
+    vm jail start|stop|restart <name>
+    vm jail info|console <name>
+
+Manage native and Bastille jails using their own lifecycle commands.
+"
+
+_hs_backup="
+Usage:
+    vm backup create [-i <base-snapshot>] <guest> <user@host> <dataset>
+    vm backup send [-i <base-snapshot>] <guest@snapshot> <user@host> <dataset>
+
+Create a stopped guest snapshot or send an existing snapshot over SSH.
+The destination must be a child dataset. For incremental sends, the
+local and remote base snapshots must share a GUID. The backup snapshot
+is retained for subsequent sends. SSH must be configured for batch mode.
+"
+
 #------------------------------------------------------------------------------
 
 _hs_switch="
@@ -121,25 +157,30 @@ Usage:
 _hs_device="
 Usage:
     vm device
-    vm device list [-T]
-    vm device groups [-T]
+    vm device list [-T | -J]
+    vm device groups [-T | -J]
     vm device check <guest>
+    vm device wizard [-T | -J]
+    vm device wizard plan <profile> <guest> <GPU-BSF> [USB-BSF]
+    vm device wizard create <profile> <guest> <GPU-BSF> [USB-BSF]
 
 list    PCI devices, the IOMMU group this tool derived, the owning guest
 groups  one line per group; storage and console members are marked
 check   run the passthrough checks for a guest without starting it
+wizard  discover GPU and USB groups, preview and generate a profile
 "
 
 #------------------------------------------------------------------------------
 
 _hs_profile="
 Usage:
-    vm profile list [-T]
+    vm profile list [-T | -J]
     vm profile show <name>
     vm profile init
     vm profile check <name>
+    vm profile plan [-T | -J] <name>
     vm profile apply <name>
-    vm profile status
+    vm profile status [-T | -J]
 
 A profile stops one set of guests, optionally hands PCI devices to ppt,
 starts another set, and can snapshot those guests on ZFS first.
@@ -163,13 +204,15 @@ controller in the handoff list, not an emulated HID device.
 #
 _hs_list="
 Usage:
-    vm list [-rvT] [-t <tag>]
+    vm list [-arvTJ] [-t <tag>]
 
 Options:
     -r      List running guests only
     -t      Filter guests by a specified tag
     -v      Verbose mode
     -T      Escaped TSV output with headers
+    -J      JSON array of table records
+    -a      Include configured/discovered IP addresses and connection settings
 "
 
 #------------------------------------------------------------------------------
@@ -414,9 +457,18 @@ Options:
 _hs_snapshot="
 Usage:
     vm snapshot [-f] <name[@snapshot]>
+    vm snapshot create [-f] <name[@snapshot]>
+    vm snapshot list [-T | -J] [guest]
+    vm snapshot delete <guest@snapshot>
+    vm snapshot policy <guest> <keep>
+    vm snapshot auto <guest>
+    vm snapshot retain [-f] <guest> <keep>
 
 Options:
     -f      Forcibly take a snapshot of running guest
+
+Automatic snapshots use the auto- prefix. Retention previews the
+deletion set unless -f is specified, and only prunes automatic snapshots.
 "
 
 #------------------------------------------------------------------------------
@@ -435,12 +487,14 @@ Options:
 _hs_os="
 Usage:
     vm os
-    vm os list [-T]
-    vm os versions
+    vm os list [-T | -J]
+    vm os versions [-T | -J]
     vm os latest
     vm os show <name>
     vm os fetch <name>
     vm os install [-k <public-key>] <name> [guest]
+    vm os deploy [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore>]
+                 [-n <netconfig>] [-N] -k <public-key> <name> <guest>
     vm os menu
 
 list      names, templates, and disk sizes; no network
@@ -449,6 +503,7 @@ latest    alias of versions
 show      version, checksum, and download address
 fetch     download the image into the ISO store
 install   create the guest when it does not exist, then boot the installer
+deploy    deploy a verified Linux or FreeBSD cloud image; -N leaves it stopped
 menu      the same choices in bsddialog or dialog
 
 FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, and Ubuntu

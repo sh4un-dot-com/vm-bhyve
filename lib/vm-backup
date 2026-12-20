@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+backup::valid_host(){
+    case "$1" in *[!A-Za-z0-9_.:@-]*|"") return 1 ;; esac
+    printf '%s\n' "$1" | grep -Eq '^([A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9_.:-]*$'
+}
+
+backup::valid_dataset(){
+    case "$1" in ""|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._:/-]*|*//*|*/|*/../*|*/..|*/./*|*/.) return 1 ;; esac
+    # Require a child dataset, so a backup cannot target an entire pool.
+    case "$1" in */*) return 0 ;; *) return 1 ;; esac
+}
+
+# Send through a temporary FIFO to check both processes independently.
+# Checking only the receiving SSH process can conceal a failed zfs send.
+backup::transfer() (
+    local _source="$1" _base="$2" _host="$3" _destination="$4" _raw="$5"
+    local _tmp _pid="" _send_rc=0 _recv_rc=0
+    _tmp=$(mktemp -d) || return 1
+    trap 'if [ -n "${_pid}" ]; then kill "${_pid}" 2>/dev/null || true; wait "${_pid}" 2>/dev/null || true; fi; rm -rf "${_tmp}"' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkfifo "${_tmp}/stream" || return 1
+    if [ -n "${_base}" ]; then
+        zfs send -v -R ${_raw} -i "${_base}" "${_source}" > "${_tmp}/stream" &
+    else
+        zfs send -v -R ${_raw} "${_source}" > "${_tmp}/stream" &
+    fi
+    _pid=$!
+    ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs receive -u -x mountpoint -o readonly=on "${_destination}" < "${_tmp}/stream" || _recv_rc=$?
+    wait "${_pid}" || _send_rc=$?
+    _pid=""
+    if [ "${_send_rc}" -ne 0 ] || [ "${_recv_rc}" -ne 0 ]; then
+        echo "Backup failed (send=${_send_rc}, receive=${_recv_rc}). Local snapshot retained: ${_source}" >&2
+        return 1
+    fi
+    echo "Replicated ${_source} to ${_host}:${_destination}"
+)
+
+backup::dispatch(){
+    local _action="$1" _opt _base _target _host _destination _guest _snap _dataset _local_guid _remote_guid _raw=""
+    local OPTIND=1 VM_OPT_FORCE=""
+    [ "$#" -ge 1 ] || help::show backup 1
+    shift
+    case "${_action}" in send|create) ;; *) help::show backup 1 ;; esac
+    while getopts i: _opt; do
+        case "${_opt}" in i) _base="${OPTARG}" ;; *) help::show backup 1 ;; esac
+    done
+    shift $((OPTIND-1))
+    [ "$#" -eq 3 ] || help::show backup 1
+    _target="$1"; _host="$2"; _destination="$3"
+    backup::valid_host "${_host}" && backup::valid_dataset "${_destination}" || util::err "invalid SSH destination or child dataset"
+    if [ "${_action}" = send ]; then
+        _guest="${_target%%@*}"; _snap="${_target##*@}"
+        [ "${_target}" = "${_guest}@${_snap}" ] && zfs::valid_snapshot "${_snap}" || util::err "expected guest@snapshot"
+    else
+        _guest="${_target}"
+        _snap="backup-$(date -u +%Y%m%d-%H%M%S)"
+    fi
+    util::check_name "${_guest}" && datastore::get_guest "${_guest}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "guest must be on a ZFS datastore"
+    _dataset="${VM_DS_ZFS_DATASET}/${_guest}"
+    if [ -n "${_base}" ]; then
+        zfs::valid_snapshot "${_base}" || util::err "invalid incremental base name"
+        _local_guid=$(zfs get -H -p -o value guid "${_dataset}@${_base}") || return 1
+        _remote_guid=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_destination}@${_base}") || return 1
+        [ -n "${_local_guid}" ] && [ "${_local_guid}" = "${_remote_guid}" ] || util::err "incremental base does not match the remote snapshot"
+    fi
+    if [ "${_action}" = create ]; then
+        zfs::snapshot "${_guest}@${_snap}" || return 1
+        echo "Created ${_guest}@${_snap}"
+    else
+        zfs get -H -o value creation "${_dataset}@${_snap}" >/dev/null || return 1
+    fi
+    _local_guid=$(zfs get -H -p -o value guid "${_dataset}@${_snap}") || return 1
+    if zfs get -H -r -o value encryption "${_dataset}" 2>/dev/null | grep -q '^aes-'; then _raw=-w; fi
+    backup::transfer "${_dataset}@${_snap}" "${_base:+${_dataset}@${_base}}" "${_host}" "${_destination}" "${_raw}" || return 1
+    _remote_guid=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_destination}@${_snap}") || return 1
+    [ -n "${_local_guid}" ] && [ "${_local_guid}" = "${_remote_guid}" ] || util::err "remote backup snapshot GUID verification failed"
+    echo "Verified remote snapshot ${_destination}@${_snap}"
+}

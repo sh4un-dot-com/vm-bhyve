@@ -52,6 +52,7 @@ os::clear(){
     OS_ISO_URL=
     OS_SUM_URL=
     OS_SUM_KIND=
+    OS_SUM_PATTERN=
     OS_VERSION_HINT=
     OS_PAGE_URL=
     OS_VARIANT=
@@ -64,6 +65,7 @@ os::clear(){
     OS_MANUAL=
     OS_ALLOW_UNVERIFIED=
     OS_KIND=
+    OS_SSH_USER=
 }
 
 # Read one catalog file. Keys already set are replaced when the file
@@ -102,11 +104,13 @@ os::read_file(){
             iso_url)   OS_ISO_URL="${_val}" ;;
             sum_url)   OS_SUM_URL="${_val}" ;;
             sum_kind)  OS_SUM_KIND="${_val}" ;;
+            sum_pattern) OS_SUM_PATTERN="${_val}" ;;
             version)   OS_VERSION_HINT="${_val}" ;;
             page_url)  OS_PAGE_URL="${_val}" ;;
             variant)   OS_VARIANT="${_val}" ;;
             arch)      OS_ARCH="${_val}" ;;
             kind)      OS_KIND="${_val}" ;;
+            ssh_user)  OS_SSH_USER="${_val}" ;;
             allow_unverified) OS_ALLOW_UNVERIFIED="${_val}" ;;
             notes)     OS_NOTES="${_val}" ;;
         esac
@@ -996,9 +1000,29 @@ os::resolve_static(){
     OS_FILE=$(basename "${OS_URL}")
     OS_VERSION="${OS_VERSION_HINT:-unspecified}"
     if [ -n "${OS_SUM_URL}" ]; then
-        os::attach_sum || return 1
+        os::attach_sum "${OS_SUM_PATTERN:-${OS_FILE}}" || return 1
+        # For catalogs whose checksum manifest uses versioned filenames,
+        # fetch the exact listed object in the same image directory.
+        OS_URL="${OS_ISO_URL%/*}/${OS_FILE}"
     fi
     return 0
+}
+
+os::resolve_freebsd_cloud(){
+    local _body _ver _arch _base _pattern _parsed
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then rm -f "${_body}"; return 1; fi
+    _ver=$(grep -oE '[0-9]+\.[0-9]+-RELEASE/' "${_body}" | sed 's/-RELEASE\///' | os::best_version) || _ver=""
+    rm -f "${_body}"
+    [ -n "${_ver}" ] || { echo "no FreeBSD cloud release found" >&2; return 1; }
+    case "${OS_ARCH}" in arm64|aarch64) _arch=aarch64; _pattern="FreeBSD-${_ver}-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-ufs.qcow2.xz" ;; *) _arch=amd64; _pattern="FreeBSD-${_ver}-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2.xz" ;; esac
+    _base="${OS_INDEX_URL%/}/${_ver}-RELEASE/${_arch}/Latest"
+    OS_SUM_URL="${_base}/CHECKSUM.SHA256"
+    OS_SUM_KIND=sha256
+    OS_FILE="${_pattern}"
+    os::attach_sum || return 1
+    OS_VERSION="${_ver}"
+    OS_URL="${_base}/${OS_FILE}"
 }
 
 os::resolve_windows(){
@@ -1021,7 +1045,7 @@ os::host_compatible(){
     case "${_host}:${OS_ARCH}" in
         amd64:amd64|amd64:x86_64|x86_64:amd64|x86_64:x86_64) return 0 ;;
         arm64:arm64|arm64:aarch64|aarch64:arm64|aarch64:aarch64)
-            [ "${OS_KIND}" = "disk" ] && [ "${OS_RESOLVER}" = "static" ]
+            [ "${OS_KIND}" = "disk" ]
             return $?
             ;;
         *) return 1 ;;
@@ -1035,6 +1059,7 @@ os::resolve_loaded(){
     fi
     case "${OS_RESOLVER}" in
         freebsd)   os::resolve_freebsd ;;
+        freebsd-cloud) os::resolve_freebsd_cloud ;;
         openbsd)   os::resolve_openbsd ;;
         netbsd)    os::resolve_netbsd ;;
         dragonfly) os::resolve_dragonfly ;;
@@ -1273,6 +1298,8 @@ os::create_guest(){
         mkdir -p "${VM_TEST_ROOT}"
         echo "create -t ${OS_TEMPLATE} -s ${OS_DISK} -c ${OS_CPU} -m ${OS_MEMORY} ${_image:+-i ${_image} }${_guest}" \
             >> "${VM_TEST_ROOT}/actions.log"
+        [ -z "${OS_DEPLOY_NETWORK}" ] || printf 'network %s\n' "${OS_DEPLOY_NETWORK}" >> "${VM_TEST_ROOT}/actions.log"
+        [ -z "${OS_DEPLOY_DATASTORE}" ] || printf 'datastore %s\n' "${OS_DEPLOY_DATASTORE}" >> "${VM_TEST_ROOT}/actions.log"
         mkdir -p "${VM_TEST_ROOT}/guests"
         touch "${VM_TEST_ROOT}/guests/${_guest}"
         return 0
@@ -1288,7 +1315,9 @@ os::create_guest(){
     (
         OPTIND=1
         set -- -t "${OS_TEMPLATE}" -s "${OS_DISK}" -c "${OS_CPU}" -m "${OS_MEMORY}"
+        [ -z "${OS_DEPLOY_DATASTORE}" ] || set -- "$@" -d "${OS_DEPLOY_DATASTORE}"
         [ -n "${_image}" ] && set -- "$@" -i "${_image}" -C -k "${_key}"
+        [ -z "${OS_DEPLOY_NETWORK}" ] || set -- "$@" -n "${OS_DEPLOY_NETWORK}"
         core::create "$@" "${_guest}"
     )
 }
@@ -1328,9 +1357,11 @@ os::list(){
 }
 
 os::versions(){
-    local _id _ver
+    local _id _ver _tsv
+    [ "$1" = -J ] && { util::json_output os::versions -T; return $?; }
+    [ "$1" = -T ] && _tsv=1
 
-    printf '%-18s %s\n' "NAME" "LATEST"
+    util::table_row "${_tsv}" '%-18s %s\n' "NAME" "LATEST"
     for _id in $(os::ids); do
         os::load "${_id}" && os::host_compatible || continue
         if os::resolve_loaded; then
@@ -1338,7 +1369,7 @@ os::versions(){
         else
             _ver="unavailable"
         fi
-        printf '%-18s %s\n' "${_id}" "${_ver}"
+        util::table_row "${_tsv}" '%-18s %s\n' "${_id}" "${_ver}"
     done
     return 0
 }
@@ -1381,23 +1412,80 @@ os::fetch(){
 }
 
 os::install(){
+    os::provision install "$@"
+}
+
+# The short distro names still identify installers for 'os install'. For
+# 'os deploy', resolve the matching cloud image for the current host.
+os::load_deploy(){
+    local _id="$1" _candidate
+    if os::load "${_id}" && [ "${OS_KIND}" = disk ] && os::host_compatible; then return 0; fi
+    for _candidate in "${_id}-cloud" "${_id}-arm64" "${_id}-cloud-arm64"; do
+        if os::load "${_candidate}" && [ "${OS_KIND}" = disk ] && os::host_compatible; then return 0; fi
+    done
+    return 1
+}
+
+os::deploy(){
+    os::provision deploy "$@"
+}
+
+os::provision(){
+    local _mode="$1"
+    shift
     local _id _guest _iso _key _opt
+    local _cpu _memory _disk _net _datastore _size
+    local OS_DEPLOY_NETWORK="" OS_DEPLOY_DATASTORE="" OS_DEPLOY_NOSTART=""
     local OPTIND=1
-    while getopts k: _opt; do
-        case "${_opt}" in k) _key="${OPTARG}" ;; *) help::show "os" 1 ;; esac
+    while getopts c:m:s:d:k:n:N _opt; do
+        case "${_opt}" in
+            c) _cpu="${OPTARG}" ;;
+            m) _memory="${OPTARG}" ;;
+            s) _disk="${OPTARG}" ;;
+            d) _datastore="${OPTARG}" ;;
+            k) _key="${OPTARG}" ;;
+            n) _net="${OPTARG}" ;;
+            N) OS_DEPLOY_NOSTART=1 ;;
+            *) help::show "os" 1 ;;
+        esac
     done
     shift $((OPTIND - 1))
     _id="$1"
     _guest="$2"
 
-    [ -n "${_id}" ] || help::show "os" 1
-    os::load "${_id}" || util::err "no operating system named ${_id}"
+    [ -n "${_id}" ] && [ "$#" -le 2 ] || help::show "os" 1
+    if [ "${_mode}" = deploy ]; then
+        [ -n "${_guest}" ] || help::show os 1
+        os::load_deploy "${_id}" || util::err "no compatible cloud image for ${_id}"
+    else
+        os::load "${_id}" || util::err "no operating system named ${_id}"
+        [ -z "${_cpu}${_memory}${_disk}${_datastore}${_net}${OS_DEPLOY_NOSTART}" ] || util::err "use vm os deploy to customize cloud guests"
+    fi
     : "${_guest:=${_id}}"
 
     util::check_name "${_guest}" || util::err "invalid virtual machine name - ${_guest}"
     if [ "${OS_KIND}" = "disk" ]; then
-        [ -n "${_key}" ] && [ -s "${_key}" ] && [ -r "${_key}" ] ||
+        if os::guest_exists "${_guest}"; then util::err "guest ${_guest} already exists"; fi
+        [ -n "${_key}" ] && [ -f "${_key}" ] && [ -s "${_key}" ] && [ -r "${_key}" ] ||
             util::err "cloud image deployment requires -k <public SSH key file>"
+        awk '
+            {sub(/\r$/, "")}
+            /^[[:space:]]*(#|$)/ {next}
+            $1 ~ /^(ssh-|ecdsa-|sk-)[A-Za-z0-9@._+-]+$/ && $2 ~ /^[A-Za-z0-9+\/=]+$/ {keys++; next}
+            {bad=1}
+            END {exit !(keys && !bad)}
+        ' "${_key}" || util::err "key file must contain OpenSSH public keys"
+        OS_CPU="${_cpu:-${OS_CPU}}"
+        OS_MEMORY="${_memory:-${OS_MEMORY}}"
+        OS_DISK="${_disk:-${OS_DISK}}"
+        printf '%s\n' "${OS_CPU}" | grep -Eq '^[1-9][0-9]{0,2}$' && [ "${OS_CPU}" -le 256 ] || util::err "CPU count must be between 1 and 256"
+        for _size in "${OS_MEMORY}" "${OS_DISK}"; do
+            printf '%s\n' "${_size}" | grep -Eq '^[1-9][0-9]*[mMgGtT]$' || util::err "memory and disk size require a positive M, G or T suffix"
+        done
+        OS_DEPLOY_NETWORK="${_net}"
+        OS_DEPLOY_DATASTORE="${_datastore}"
+        if [ -n "${_datastore}" ] && [ -z "${VM_TEST_ROOT}" ]; then datastore::get "${_datastore}" || util::err "unknown datastore ${_datastore}"; fi
+        if [ -n "${_net}" ]; then ( core::parse_netconfig "${_net}" ) || return 1; fi
         if [ -z "${VM_TEST_ROOT}" ] && ! command -v qemu-img >/dev/null 2>&1; then
             util::err "qemu-img is required for a cloud image (pkg install qemu-tools)"
         fi
@@ -1432,7 +1520,8 @@ os::install_guest(){
             echo "Guest ${_guest} already exists; choose a new name for an image deployment" >&2
             return 1
         fi
-        os::create_guest "${_guest}" "${_iso}" "${_key}" || return 1
+        os::deploy_image "${_guest}" "${_iso}" "${_key}" || return 1
+        [ -z "${OS_DEPLOY_NOSTART}" ] || return 0
         if [ -n "${VM_TEST_ROOT}" ]; then
             echo "start ${_guest}" >> "${VM_TEST_ROOT}/actions.log"
         else
@@ -1448,6 +1537,54 @@ os::install_guest(){
     os::boot_install "${_guest}" "${_iso}"
 }
 
+os::deploy_image() (
+    local _guest="$1" _image="$2" _key="$3" _temp=""
+    local _network_config_ipaddress _path _dataset _zfs _creating="" _committed=""
+    trap '
+        if [ -n "${_creating}" ] && [ -z "${_committed}" ]; then
+            if [ "${_zfs}" = 1 ]; then
+                if zfs list -H "${_dataset}" >/dev/null 2>&1; then
+                    zfs destroy -r "${_dataset}" || echo "incomplete guest dataset: ${_dataset}" >&2
+                fi
+            elif [ -d "${_path}" ]; then
+                rm -rf "${_path}" || echo "incomplete guest directory: ${_path}" >&2
+            fi
+        fi
+        if [ -n "${_temp}" ]; then rm -f "${_temp}"; fi
+    ' EXIT
+    trap 'exit 1' HUP INT TERM
+    case "${_image}" in
+        *.xz)
+            command -v xz >/dev/null 2>&1 || util::err "xz required for compressed cloud images"
+            _temp=$(mktemp "$(dirname "${_image}")/.cloud-image.XXXXXX") || return 1
+            echo "Decompressing verified image ${_image##*/}"
+            xz -dc "${_image}" > "${_temp}" || return 1
+            _image="${_temp}" ;;
+    esac
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        os::create_guest "${_guest}" "${_image}" "${_key}"
+        return $?
+    fi
+    datastore::get "${OS_DEPLOY_DATASTORE:-default}" || return 1
+    _path="${VM_DS_PATH}/${_guest}"
+    _dataset="${VM_DS_ZFS_DATASET}/${_guest}"
+    _zfs="${VM_DS_ZFS}"
+    [ ! -e "${_path}" ] && [ ! -L "${_path}" ] || util::err "guest directory already exists: ${_path}"
+    if [ "${VM_DS_ZFS}" = 1 ] && zfs list -H "${_dataset}" >/dev/null 2>&1; then util::err "guest dataset already exists: ${_dataset}"; fi
+    # The name is unused and the profile guard prevents competing CLI
+    # creations. The exit trap removes a failed, partially created guest.
+    _creating=1
+    os::create_guest "${_guest}" "${_image}" "${_key}" || return 1
+    datastore::get_guest "${_guest}" || return 1
+    [ -z "${OS_SSH_USER}" ] || config::set "${_guest}" ssh_user "${OS_SSH_USER}" || return 1
+    if [ -n "${OS_DEPLOY_NETWORK}" ]; then
+        core::parse_netconfig "${OS_DEPLOY_NETWORK}"
+        [ -z "${_network_config_ipaddress}" ] || config::set "${_guest}" guest_ip "${_network_config_ipaddress}" || return 1
+    fi
+    _committed=1
+    return 0
+)
+
 os::plain(){
     os::list
     cat << EOF
@@ -1456,6 +1593,8 @@ os::plain(){
   vm os fetch <name>       download that image into the ISO store
   vm os install <name> [guest]
                            create the guest when it does not exist, then boot the installer
+  vm os deploy -k <public-key> <name> <guest>
+                           provision a verified cloud disk with SSH access
   vm os versions           ask every upstream for its current version
   vm os menu               the same choices in a dialog
 
@@ -1587,16 +1726,17 @@ os::dispatch(){
         return 0
     fi
 
-    cmd::find "_cmd" "$1" "list,versions,latest,show,fetch,install,menu,help" || help::show "os" 1
+    cmd::find "_cmd" "$1" "list,versions,latest,show,fetch,install,deploy,menu,help" || help::show "os" 1
     shift
 
     case "${_cmd}" in
-        list)     os::list "$@" ;;
+        list)     if [ "$1" = -J ]; then util::json_output os::list -T; else os::list "$@"; fi ;;
         versions|latest)
-                  os::versions ;;
+                  os::versions "$@" ;;
         show)     os::show "$@" ;;
         fetch)    os::fetch "$@" ;;
         install)  os::install "$@" ;;
+        deploy)   os::deploy "$@" ;;
         menu)     os::menu ;;
         help)     help::show "os" ;;
     esac

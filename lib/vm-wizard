@@ -1,0 +1,157 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+# A wizard only generates configuration. It never detaches host devices,
+# starts a guest, or applies a profile. The normal profile preflight and
+# ownership locks govern the actual transition.
+wizard::members(){
+    local _group
+    _group=$(device::group_of "$1") || return 1
+    device::group_members "${_group}"
+}
+
+wizard::block_reason(){
+    local _entry
+    _entry=$(device::lookup "$1") || { echo "missing or ambiguous device $1"; return; }
+    set -- ${_entry}
+    case "$2" in pci0:*) ;; *) echo "unsupported PCI domain: $2"; return ;; esac
+    if device::is_storage "$4" "$1"; then
+        echo "host storage $3"
+    elif device::is_console_bsf "$3"; then
+        echo "host console GPU $3"
+    else
+        case "$4" in
+            0x06*) echo "host bridge $3" ;;
+            0x02*) echo "network controller $3 (requires manual assignment)" ;;
+        esac
+    fi
+}
+
+wizard::list(){
+    local _tsv _drv _sel _bsf _class _bus _slot _func _kind _members _m _reason _conflicts _owner _owners
+    local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE DEVICE_DESCRIPTIONS
+    [ "$1" = -J ] && { util::json_output wizard::list -T; return $?; }
+    [ "$1" = -T ] && _tsv=1
+    device::load_topology || util::err "cannot read host PCI inventory"
+    [ -n "${VM_TEST_ROOT}" ] || DEVICE_DESCRIPTIONS=$(pciconf -lv 2>/dev/null)
+    local _format="%-12s %-10s %-16s %-24s %-18s %-30s %s\n"
+    util::table_row "${_tsv}" "${_format}" TYPE BSF GROUP MEMBERS OWNERS CONFLICTS DESCRIPTION
+    while read -r _drv _sel _bsf _class _bus _slot _func; do
+        case "${_class}" in 0x03*) _kind=GPU ;; 0x0c03*) _kind=USB ;; *) continue ;; esac
+        _members=$(wizard::members "${_bsf}" | tr '\n' ' ')
+        _conflicts=""; _owners=""
+        for _m in ${_members}; do
+            _reason=$(wizard::block_reason "${_m}")
+            [ -z "${_reason}" ] || _conflicts="${_conflicts}${_conflicts:+; }${_reason}"
+            _owner=$(device::live_owner "${_m}" 2>/dev/null || device::owner_get "${_m}" 2>/dev/null || true)
+            if [ -n "${_owner}" ] && ! util::contains_word "${_owners}" "${_owner}"; then _owners="${_owners}${_owners:+ }${_owner}"; fi
+        done
+        util::table_row "${_tsv}" "${_format}" "${_kind}" "${_bsf}" "$(device::group_of "${_bsf}")" "${_members% }" "${_owners:--}" "${_conflicts:--}" "${_drv}: $(device::describe "${_drv}")"
+    done << EOF
+${DEVICE_INVENTORY_CACHE}
+EOF
+    return 0
+}
+
+wizard::prepare(){
+    local _name="$1" _guest="$2" _gpu="$3" _usb="$4" _entry _bsf _reason _owner _num=0 _configured _existing
+    local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE
+    [ "$#" -ge 3 ] && [ "$#" -le 4 ] || help::show device 1
+    profile::valid_name "${_name}" && util::check_name "${_guest}" || util::err "invalid profile or guest name"
+    WIZ_PROFILE="$(profile::dir)/${_name}.conf"
+    [ ! -e "${WIZ_PROFILE}" ] && [ ! -L "${WIZ_PROFILE}" ] || util::err "profile ${_name} already exists"
+    datastore::get_guest "${_guest}" || util::err "unknown guest ${_guest}"
+    vm::confirm_stopped "${_guest}" || return 1
+    vm::has_saved_state "${_guest}" && util::err "discard or resume the saved guest state before changing its devices"
+    WIZ_CONFIG="${VM_DS_PATH}/${_guest}/${_guest}.conf"
+    WIZ_SNAPSHOT=no
+    [ "${VM_DS_ZFS}" = 1 ] && WIZ_SNAPSHOT=yes
+    config::load "${WIZ_CONFIG}"
+    _existing=$(device::guest_bsfs | tr '\n' ' ')
+    _configured=$(printf '%s\n' "${VM_CONFIG}" | awk '/^passthru[0-9]+=/ {n++} END {print n+0}')
+    for _bsf in ${_existing}; do _num=$((_num + 1)); done
+    [ "${_num}" -eq "${_configured}" ] || util::err "guest has gaps or duplicate passthru settings"
+    device::load_topology || util::err "cannot read host PCI inventory"
+    if [ -z "${VM_TEST_ROOT}" ] && ! util::check_bhyve_iommu >/dev/null 2>&1; then
+        util::err "host IOMMU support could not be confirmed; see vm doctor"
+    fi
+    _entry=$(device::lookup "${_gpu}") || util::err "unknown GPU ${_gpu}"
+    case "$(printf '%s\n' "${_entry}" | awk '{print $4}')" in 0x03*) ;; *) util::err "select a display controller" ;; esac
+    if [ -n "${_usb}" ]; then
+        _entry=$(device::lookup "${_usb}") || util::err "unknown USB controller ${_usb}"
+        case "$(printf '%s\n' "${_entry}" | awk '{print $4}')" in 0x0c03*) ;; *) util::err "select a USB controller" ;; esac
+    fi
+    WIZ_DEVICES=""; WIZ_APPEND=""; WIZ_STOP=""
+    for _bsf in ${_existing} $(wizard::members "${_gpu}") ${_usb:+$(wizard::members "${_usb}")}; do
+        util::contains_word "${WIZ_DEVICES}" "${_bsf}" && continue
+        _reason=$(wizard::block_reason "${_bsf}")
+        [ -z "${_reason}" ] || util::err "cannot include ${_bsf}: ${_reason}"
+        WIZ_DEVICES="${WIZ_DEVICES}${WIZ_DEVICES:+ }${_bsf}"
+        if ! util::contains_word "${_existing}" "${_bsf}"; then
+            WIZ_APPEND="${WIZ_APPEND}passthru${_num}=\"${_bsf}\"
+"
+            VM_CONFIG="${VM_CONFIG}
+passthru${_num}=${_bsf}"
+            _num=$((_num + 1))
+        fi
+        _owner=$(device::live_owner "${_bsf}" "${_guest}" 2>/dev/null || true)
+        if [ -z "${_owner}" ] && device::owner_busy "$(device::owner_file "${_bsf}")"; then
+            _owner=$(device::owner_get "${_bsf}")
+        fi
+        if [ -n "${_owner}" ] && [ "${_owner}" != "${_guest}" ] && ! util::contains_word "${WIZ_STOP}" "${_owner}"; then
+            datastore::get_guest "${_owner}" && device::guest_is_running "${_owner}" || util::err "device ${_bsf} is reserved by ${_owner}"
+            [ "${VM_DS_ZFS}" = 1 ] || WIZ_SNAPSHOT=no
+            WIZ_STOP="${WIZ_STOP}${WIZ_STOP:+ }${_owner}"
+        fi
+    done
+    profile::check_handoff "${WIZ_DEVICES}" no || return 1
+    device::preflight "${_guest}" "${WIZ_DEVICES}" "${WIZ_STOP}" no || return 1
+    WIZ_CONTENT=$(printf 'description="GPU workspace for %s"\nstart="%s"\nstop="%s"\nhandoff="%s"\nsnapshot="%s"\nbootenv="no"\nallow_console="no"\nforce_poweroff="no"\n' \
+        "${_guest}" "${_guest}" "${WIZ_STOP}" "${WIZ_DEVICES}" "${WIZ_SNAPSHOT}")
+    return 0
+}
+
+wizard::plan(){
+    wizard::prepare "$@" || return 1
+    printf 'Profile: %s\n%s\n\nGuest config: %s\n%s\n' "${WIZ_PROFILE}" "${WIZ_CONTENT}" "${WIZ_CONFIG}" "${WIZ_APPEND:-All required passthru entries already exist}"
+    echo "Review the included PCI functions and USB controller connections before applying the profile."
+}
+
+wizard::create() (
+    local _original _new _profile _changed="" _committed=""
+    wizard::prepare "$@" || return 1
+    mkdir -p "$(profile::dir)" || return 1
+    _original=$(mktemp "${WIZ_CONFIG}.original.XXXXXX") || return 1
+    trap '
+        if [ -n "${_changed}" ] && [ -z "${_committed}" ]; then
+            if [ -n "${_profile}" ] && [ "${_profile}" -ef "${WIZ_PROFILE}" ]; then rm -f "${WIZ_PROFILE}"; fi
+            if ! mv -f "${_original}" "${WIZ_CONFIG}"; then
+                echo "unable to restore ${WIZ_CONFIG} from ${_original}" >&2
+                _original=""
+            fi
+        fi
+        rm -f "${_original}" "${_new}" "${_profile}"
+    ' EXIT
+    trap 'exit 1' HUP INT TERM
+    _new=$(mktemp "${WIZ_CONFIG}.new.XXXXXX") || return 1
+    _profile=$(mktemp "${WIZ_PROFILE}.XXXXXX") || return 1
+    cp -p "${WIZ_CONFIG}" "${_original}" && cp -p "${WIZ_CONFIG}" "${_new}" || return 1
+    if [ -n "${WIZ_APPEND}" ]; then printf '\n%s' "${WIZ_APPEND}" >> "${_new}" || return 1; fi
+    printf '%s\n' "${WIZ_CONTENT}" > "${_profile}" || return 1
+    cmp -s "${_original}" "${WIZ_CONFIG}" || util::err "guest configuration changed during wizard"
+    _changed=1
+    mv -f "${_new}" "${WIZ_CONFIG}" || return 1
+    # Link publishes the new profile without overwriting a concurrent file.
+    ln "${_profile}" "${WIZ_PROFILE}" || return 1
+    _committed=1
+    printf 'Created %s and updated %s. Review with vm profile plan %s\n' "${WIZ_PROFILE}" "${WIZ_CONFIG}" "$1"
+)
+
+wizard::dispatch(){
+    case "$1" in
+        ""|-T|-J) wizard::list "$@" ;;
+        plan) shift; wizard::plan "$@" ;;
+        create) shift; profile::guard wizard::create "$@" ;;
+        *) help::show device 1 ;;
+    esac
+}

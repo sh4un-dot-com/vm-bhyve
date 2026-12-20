@@ -214,7 +214,7 @@ profile::jail_stop(){
         return 0
     fi
     jls -j "${_jail}" >/dev/null 2>&1 || return 0
-    jail -r "${_jail}" 9>&-
+    jail::operate stop "${_jail}"
 }
 
 profile::jail_start(){
@@ -227,7 +227,7 @@ profile::jail_start(){
         touch "${VM_TEST_ROOT}/jails/${_jail}"
         return 0
     fi
-    jail -cm "${_jail}" 9>&-
+    jail::operate start "${_jail}"
 }
 
 # Serialize user-initiated lifecycle operations and profile transitions.
@@ -462,9 +462,19 @@ profile::validate(){
             [ "$(head -n 1 "${VM_DS_PATH}/${_g}/run.lock")" != "$(hostname)" ]; then
             echo "  ! guest ${_g} is locked by another host" >&2
             _fail=1
+        elif [ -z "${VM_TEST_ROOT}" ] && util::yesno "${PROF_SNAPSHOT}" && [ "${VM_DS_ZFS}" != 1 ]; then
+            echo "  ! ${_g} requires ZFS for snapshots; set snapshot=no to switch" >&2
+            _fail=1
         fi
     done
     [ "${_fail}" -eq 0 ] || return 1
+
+    if [ -z "${VM_TEST_ROOT}" ] && util::yesno "${PROF_BOOTENV}"; then
+        if ! command -v bectl >/dev/null 2>&1 || ! bectl list >/dev/null 2>&1; then
+            echo "  ! boot environment unavailable; set bootenv=no or configure ZFS boot environments" >&2
+            _fail=1
+        fi
+    fi
 
     for _g in ${PROF_START}; do
         if util::contains_word "${PROF_STOP}" "${_g}"; then
@@ -496,6 +506,23 @@ profile::validate(){
         _fail=1
     fi
     profile::check_handoff "${PROF_HANDOFF}" "${PROF_CONSOLE}" || _fail=1
+    if [ -z "${VM_TEST_ROOT}" ] && [ -n "${PROF_KEEP}" ] && ! util::check_bhyve_iommu >/dev/null 2>&1; then
+        echo "  ! host IOMMU support could not be confirmed" >&2
+        _fail=1
+    fi
+
+    for _g in ${PROF_JAIL_START} ${PROF_JAIL_STOP}; do
+        if ! profile::valid_name "${_g}"; then
+            echo "  ! invalid jail name: ${_g}" >&2
+            _fail=1
+        elif util::contains_word "${PROF_JAIL_START}" "${_g}" && util::contains_word "${PROF_JAIL_STOP}" "${_g}"; then
+            echo "  ! jail ${_g} is in both start and stop" >&2
+            _fail=1
+        elif [ -z "${VM_TEST_ROOT}" ] && ! util::contains_word "$(jail::names)" "${_g}"; then
+            echo "  ! unknown jail ${_g}" >&2
+            _fail=1
+        fi
+    done
 
     # A desktop transition must not detach a device still in use by a
     # guest outside its stop set.
@@ -539,6 +566,89 @@ profile::check(){
         return 0
     fi
     return 1
+}
+
+profile::plan_row(){
+    util::table_row "${_tsv}" "%-18s %-25s %-12s %s\n" "$@"
+}
+
+# Report the same stop/start sets, handoffs and preflight checks used by
+# apply. No snapshots, hooks, driver changes or guest lifecycle operations.
+profile::plan(){
+    local _tsv _name _guest _bsf _owner _state _file _action _cpu _memory _details _rc=0
+    local _requirements="" _available _total _validation
+    if [ "$1" = -J ]; then shift; util::json_output profile::plan -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then _tsv=1; shift; fi
+    _name="$1"
+    [ "$#" -eq 1 ] || help::show profile 1
+    profile::load "${_name}" || util::err "no profile named ${_name}"
+    profile::read_fields
+    # Capture validation messages while preserving the device map it builds
+    # in the calling shell. The temporary file contains only diagnostics.
+    _file=$(mktemp) || return 1
+    profile::validate "${_name}" >"${_file}" 2>&1 || _rc=1
+    _validation=$(cat "${_file}")
+    rm -f "${_file}"
+    profile::plan_row ACTION TARGET STATE DETAILS
+    if [ "${_rc}" -eq 0 ] && profile::already_active "${_name}"; then
+        profile::plan_row Profile "${_name}" Ready "already active; no transition is required"
+        return 0
+    fi
+    for _guest in ${PROF_START} ${PROF_STOP}; do
+        if ! datastore::get_guest "${_guest}"; then continue; fi
+        config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
+        config::get "_cpu" cpu "?" || true
+        config::get "_memory" memory "?" || true
+        if device::guest_is_running "${_guest}"; then _state=Running; else _state=Stopped; fi
+        if util::contains_word "${PROF_START}" "${_guest}"; then
+            _action=Start
+            if profile::guest_started "${_guest}"; then _action=Keep; fi
+            _requirements="${_requirements}${_cpu} ${_memory}
+"
+        else
+            _action=Stop
+            [ "${_state}" = Stopped ] && _action=Keep
+        fi
+        profile::plan_row "${_action}" "${_guest}" "${_state}" "${_cpu} vCPU, ${_memory} memory (${VM_DS_NAME})"
+        if util::yesno "${PROF_SNAPSHOT}"; then
+            _details="recursive snapshot before switching"
+            [ "${VM_DS_ZFS}" = 1 ] || _details="requires ZFS datastore"
+            profile::plan_row Snapshot "${_guest}" "${_state}" "${_details}"
+        fi
+    done
+    _total=$(printf '%s' "${_requirements}" | awk 'NF==2 {
+        if($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+[kKmMgGtT]?$/) {unknown=1; next}
+        cpu+=$1; m=$2+0; u=tolower(substr($2,length($2),1))
+        if(u=="k") m/=1024; else if(u=="g") m*=1024; else if(u=="t") m*=1048576
+        mem+=m
+    } END {printf "%g vCPU, %g MiB memory%s",cpu,mem,unknown?" (plus unparsed requirements)":""}')
+    _available=$(sysctl -n hw.physmem 2>/dev/null | awk '{printf "%.0f MiB host RAM",$1/1048576}') || _available=""
+    profile::plan_row Resources "${_name}" Estimate "${_total}${_available:+; ${_available}}"
+    for _bsf in ${PROF_HANDOFF}; do
+        _owner=$(profile::target_owner "${_bsf}") || _owner="?"
+        profile::plan_row Handoff "${_bsf}" Pending "$(device::driver_of "${_bsf}" 2>/dev/null || echo unknown) -> ppt for ${_owner}"
+    done
+    for _file in "$(device::rundir)/handoff"/*; do
+        [ -f "${_file}" ] || continue
+        _bsf=$(device::file_get "${_file}" bsf)
+        util::contains_word "${PROF_KEEP}" "${_bsf}" && continue
+        profile::plan_row Restore "${_bsf}" Pending "return to $(device::file_get "${_file}" driver)"
+    done
+    for _guest in ${PROF_JAIL_STOP} ${PROF_JAIL_START}; do
+        if profile::jail_running "${_guest}"; then _state=Running; else _state=Stopped; fi
+        if util::contains_word "${PROF_JAIL_START}" "${_guest}"; then _action="Start jail"; else _action="Stop jail"; fi
+        profile::plan_row "${_action}" "${_guest}" "${_state}" "service jail lifecycle"
+    done
+    if util::yesno "${PROF_BOOTENV}"; then profile::plan_row Bootenv Host Pending "create ZFS boot environment"; fi
+    [ -z "${PROF_PRE}" ] || profile::plan_row Hook pre_hook Pending "${PROF_PRE}"
+    [ -z "${PROF_DISPLAY}" ] || profile::plan_row Hook display_hook Pending "${PROF_DISPLAY}"
+    [ -z "${PROF_POST}" ] || profile::plan_row Hook post_hook Pending "${PROF_POST}"
+    if [ "${_rc}" -eq 0 ]; then
+        profile::plan_row Validation "${_name}" Ready "profile checks passed"
+    else
+        profile::plan_row Validation "${_name}" Blocked "${_validation}"
+    fi
+    return 0
 }
 
 profile::apply(){
@@ -717,18 +827,28 @@ profile::recover(){
 }
 
 profile::status(){
-    local _name
+    local _name _state _tsv
+    [ "$1" = -J ] && { util::json_output profile::status -T; return $?; }
+    [ "$1" = -T ] && _tsv=1
+    _state=Inactive
     if _name=$(profile::active_name); then
+        _state=Degraded
         if profile::load "${_name}"; then
             profile::read_fields
             if profile::already_active "${_name}"; then
-                echo "${_name}"
-                return 0
+                _state=Active
             fi
         fi
-        echo "${_name} (degraded)"
+    fi
+    if [ -n "${_tsv}" ]; then
+        util::tsv_row PROFILE STATE
+        util::tsv_row "${_name:--}" "${_state}"
     else
-        echo "no profile is active"
+        case "${_state}" in
+            Active) echo "${_name}" ;;
+            Degraded) echo "${_name} (degraded)" ;;
+            *) echo "no profile is active" ;;
+        esac
     fi
 }
 
@@ -741,10 +861,11 @@ profile::dispatch(){
     shift
 
     case "${_cmd}" in
-        list) profile::list "$@" ;;
+        list) if [ "$1" = -J ]; then util::json_output profile::list -T; else profile::list "$@"; fi ;;
         show) profile::show "$@" ;;
         init) profile::init ;;
         check) profile::check "$@" ;;
+        plan) profile::plan "$@" ;;
         apply) profile::apply "$@" ;;
         status) profile::status ;;
         help) help::show "profile" ;;

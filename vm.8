@@ -12,6 +12,9 @@
 .Cm version
 .Nm
 .Cm init
+.Nm
+.Cm doctor
+.Op Fl TJ
 .Pp
 .Nm
 .Cm get
@@ -92,7 +95,7 @@
 .Ar name
 .Nm
 .Cm list
-.Op Fl rvT
+.Op Fl arvTJ
 .Op Fl t Ar tag
 .Nm
 .Cm info
@@ -166,13 +169,21 @@
 .Nm
 .Cm device
 .Op Cm list | groups
-.Op Fl T
+.Op Fl TJ
 .Nm
 .Cm device check
 .Ar guest
 .Nm
+.Cm device wizard
+.Op Fl TJ
+.Nm
+.Cm device wizard
+.Cm plan | create
+.Ar profile guest GPU-BSF
+.Op Ar USB-BSF
+.Nm
 .Cm profile list
-.Op Fl T
+.Op Fl TJ
 .Nm
 .Cm profile show
 .Ar name
@@ -182,16 +193,22 @@
 .Cm profile check
 .Ar name
 .Nm
+.Cm profile plan
+.Op Fl TJ
+.Ar name
+.Nm
 .Cm profile apply
 .Ar name
 .Nm
 .Cm profile status
+.Op Fl TJ
 .Nm
 .Cm os
 .Op Cm list
-.Op Fl T
+.Op Fl TJ
 .Nm
 .Cm os Cm versions
+.Op Fl TJ
 .Nm
 .Cm os Cm latest
 .Nm
@@ -206,6 +223,16 @@
 .Ar name
 .Op Ar guest
 .Nm
+.Cm os deploy
+.Op Fl c Ar vCPUs
+.Op Fl m Ar memory
+.Op Fl s Ar disk-size
+.Op Fl d Ar datastore
+.Op Fl n Ar netconfig
+.Op Fl N
+.Fl k Ar public-key
+.Ar name guest
+.Nm
 .Cm os Cm menu
 .Nm
 .Cm clone
@@ -216,9 +243,44 @@
 .Op Fl f
 .Ar name|name@snapshot
 .Nm
+.Cm snapshot list
+.Op Fl TJ
+.Op Ar guest
+.Nm
+.Cm snapshot delete
+.Ar guest@snapshot
+.Nm
+.Cm snapshot auto
+.Ar guest
+.Nm
+.Cm snapshot policy
+.Ar guest keep
+.Nm
+.Cm snapshot retain
+.Op Fl f
+.Ar guest keep
+.Nm
 .Cm rollback
 .Op Fl r
 .Ar name@snapshot
+.Nm
+.Cm backup create
+.Op Fl i Ar base-snapshot
+.Ar guest host dataset
+.Nm
+.Cm backup send
+.Op Fl i Ar base-snapshot
+.Ar guest@snapshot host dataset
+.Nm
+.Cm inventory
+.Op Cm --list | Cm --host Ar guest
+.Nm
+.Cm jail list
+.Op Fl TJ
+.Nm
+.Cm jail
+.Cm start | stop | restart | info | console
+.Ar name
 .Nm
 .Cm migrate
 .Op Fl s12t
@@ -829,7 +891,7 @@ Removes the specified virtual machine from the system, deleting all associated
 disk images & configuration.
 .It Xo
 .Cm list
-.Op Fl rv
+.Op Fl arvTJ
 .Op Fl t Ar tag
 .Xc
 .br
@@ -851,6 +913,29 @@ If the
 option and a
 .Ar tag
 is specified, only guests with the specified tag are listed.
+.Pp
+.Fl a
+includes addresses matched to the virtual NIC MAC in the host ARP and NDP
+caches or a current dnsmasq lease, plus configured guest connection settings.
+.Fl T
+prints escaped tab-separated records and
+.Fl J
+prints a JSON array whose members use the same column names and string values.
+.It Cm doctor Op Fl TJ
+Report firmware, kernel modules, IOMMU, storage, networking, optional
+dependencies, and guest configuration checks.
+The report can run before normal VM initialization.
+Each row indicates OK, INFO, WARN or ERROR.
+.It Cm inventory Op Cm --list | Cm --host Ar guest
+Generate Ansible dynamic inventory JSON from guest names, known IP addresses,
+SSH users, and tags.
+Guests with an address appear in the
+.Sy vm_bhyve
+group and in groups beginning with
+.Sy tag_ .
+The installed
+.Pa vm-bhyve-inventory
+script implements the Ansible inventory script protocol.
 .It Cm info Op Ar name Op Ar ...
 Shows detailed information about the specified virtual machine(s).
 If no names are given, information for all virtual machines is displayed.
@@ -1147,7 +1232,7 @@ to the guest's configuration file.
 should be an integer starting at 0 for the first passthrough device.
 .Pp
 More details can be found in the bhyve wiki.
-.It Cm device Op Cm list | groups Op Fl T
+.It Cm device Op Cm list | groups Op Fl TJ
 .It Cm device check Ar guest
 List PCI devices
 .Pq Cm list ,
@@ -1181,12 +1266,24 @@ it is not bound to the
 .Xr ppt 4
 driver, or when it is the host console GPU.
 Two guests that list the same device cannot run together.
-.It Cm profile list Op Fl T
+.It Cm device wizard Op Fl TJ
+.It Cm device wizard Cm plan Ar profile guest GPU-BSF Op Ar USB-BSF
+.It Cm device wizard Cm create Ar profile guest GPU-BSF Op Ar USB-BSF
+Discover GPU functions and USB controllers and their PCI topology groups.
+Preview ownership conflicts and the generated profile with
+.Cm plan .
+.Cm create
+adds the required passthrough devices to a stopped guest configuration and
+creates a new profile. Groups containing storage, host bridges, network
+controllers or the host console GPU are refused by the wizard.
+Review and apply the resulting profile separately.
+.It Cm profile list Op Fl TJ
 .It Cm profile show Ar name
 .It Cm profile init
 .It Cm profile check Ar name
+.It Cm profile plan Op Fl TJ Ar name
 .It Cm profile apply Ar name
-.It Cm profile status
+.It Cm profile status Op Fl TJ
 Manage workspace profiles stored in
 .Pa $vm_dir/.config/profiles/ Ns Ar name Ns Pa .conf .
 .Cm init
@@ -1195,6 +1292,9 @@ copies the sample profiles and
 into place once, and does not replace a file that already exists.
 .Cm check
 validates guest names and the handoff list.
+.Cm plan
+reports guest and jail transitions, handoffs, restored devices, resource
+estimates, snapshots, hooks and preflight results without changing VM state.
 .Cm apply
 is the switch: it snapshots the affected guests when they live on ZFS,
 stops the guests named in
@@ -1251,12 +1351,13 @@ It is not a frame-copying display path.
 Low-latency input is a whole USB controller in the handoff list.
 Per-device USB passthrough, a virtio HID fast path, Looking Glass, and a
 mediated GPU are not provided by this tool.
-.It Cm os Op Cm list Op Fl T
-.It Cm os Cm versions
+.It Cm os Op Cm list Op Fl TJ
+.It Cm os Cm versions Op Fl TJ
 .It Cm os Cm latest
 .It Cm os Cm show Ar name
 .It Cm os Cm fetch Ar name
 .It Cm os Cm install Op Fl k Ar public-key Ar name Op Ar guest
+.It Cm os Cm deploy Op Fl c Ar vCPUs Op Fl m Ar memory Op Fl s Ar disk-size Op Fl d Ar datastore Op Fl n Ar netconfig Op Fl N Fl k Ar public-key Ar name guest
 .It Cm os Cm menu
 List guest operating systems, ask each upstream for the current image,
 and download it into the ISO store.
@@ -1275,11 +1376,13 @@ is required for custom images without a checksum source.
 .Cm install
 creates the guest when it does not exist and then boots the installer.
 The catalog filters entries by host architecture.
-On arm64 the
-.Cm debian-arm64
-entry deploys a cloud disk using U-Boot and requires
-.Fl k Ar public-key .
-The public key is provided to the guest through cloud-init.
+.Cm deploy
+selects a compatible Debian, Ubuntu, FreeBSD, or custom cloud disk, verifies
+and imports the image, and injects the public key using a NoCloud seed.
+The CPU, memory, disk size, datastore and network configuration can be
+specified when deploying. Use
+.Fl N
+to leave the new guest stopped.
 .Cm menu
 uses
 .Nm bsddialog
@@ -1290,7 +1393,9 @@ when one of them is installed and standard output is a terminal.
 The list commands for guests, profiles, devices, groups and the catalog
 accept
 .Fl T
-for escaped tab-separated output with headers.
+for escaped tab-separated output with headers and
+.Fl J
+for JSON records.
 .Pp
 The catalog is installed with the libraries. A file
 .Pa $vm_dir/.config/os/ Ns Ar name Ns Pa .conf
@@ -1338,7 +1443,7 @@ Steam and the guest package manager update Proton and the guest's Vulkan
 drivers after installation.
 .Xr pkg 8
 updates Vulkan on the FreeBSD host.
-This catalog fetches installer images.
+This catalog fetches installer and cloud disk images.
 A newer ISO leaves FreeBSD PCI passthrough gaps in place, including
 No Snoop, the hypervisor CPUID check, the Blackwell GSP reboot hang, and
 FLR timing.
@@ -1356,9 +1461,9 @@ Secure Boot keys are the ones shipped in the bhyve UEFI firmware.
 This tool does not enroll Microsoft keys.
 Tails in a guest is visible to the host. The amnesic path is a USB stick.
 .It Cm clone Ar name[@snapshot] Ar new-name
-Create a clone of the virtual machine
+Create a linked ZFS clone of the virtual machine
 .Pa name ,
-as long as it is currently powered off.
+from an existing snapshot or a new snapshot of a powered-off guest.
 The new machine will be called
 .Pa new-name ,
 and will be ready to boot with a newly assigned UUID and empty log file.
@@ -1369,7 +1474,10 @@ If you wish to use an existing snapshot as the source for the clone, please
 make sure the snapshot exists for the guest and any child ZVOLs, otherwise the
 clone will fail.
 .Pp
-Please note that this function requires ZFS.
+The clone receives its own virtual MAC addresses and UUID.
+For cloud-init guests, the seed is regenerated with a new instance ID.
+Review static networking and application identity inside a cloned guest before
+putting both copies on the same network.
 .It Xo
 .Cm snapshot
 .Op Fl f
@@ -1390,6 +1498,23 @@ By default the guest must be stopped to use this command, although you can
 force a snapshot of a running guest by using the
 .Fl f
 option.
+.It Cm snapshot list Op Fl TJ Op Ar guest
+List recursive guest restore points, including creation time (Unix seconds),
+space usage and referenced bytes, dependent clones, and holds.
+.It Cm snapshot delete Ar guest@snapshot
+Delete the named recursive snapshot, subject to ZFS holds and clone dependencies.
+.It Cm snapshot policy Ar guest keep
+Save an automatic snapshot retention count between 1 and 1000.
+.It Cm snapshot auto Ar guest
+Create an automatic snapshot of a stopped guest using the
+.Sy auto-
+prefix and apply its retention policy (seven snapshots by default).
+.It Cm snapshot retain Op Fl f Ar guest keep
+Preview deletion of the oldest automatic snapshots beyond the requested count.
+Use
+.Fl f
+to perform the deletion. Manual, profile and backup snapshot names are outside
+the automatic retention namespace.
 .It Xo
 .Cm rollback
 .Op Fl r
@@ -1411,7 +1536,27 @@ option can be passed directly into
 .Nm
 .Cm rollback
 .Pp
-The guest must always be stopped to use this command.
+The guest must be stopped and any saved execution state must be discarded
+before rollback.
+.It Cm backup create Op Fl i Ar base-snapshot Ar guest host dataset
+.It Cm backup send Op Fl i Ar base-snapshot Ar guest@snapshot host dataset
+Create a recursive snapshot of a stopped guest and replicate it over SSH, or
+send an existing snapshot.
+Use
+.Fl i
+with the name of a base snapshot present at both ends for incremental replication.
+The destination is an explicit child ZFS dataset on the receiving host.
+SSH requires batch-mode authentication and permission to receive datasets and
+read snapshot GUIDs. The destination receives the stream without mounting it.
+Both send and receive completion and the resulting remote GUID are checked.
+Local backup snapshots are retained for subsequent incremental sends.
+.It Cm jail list Op Fl TJ
+.It Cm jail Cm start | stop | restart | info | console Ar name
+List configured and running native FreeBSD and Bastille jails and manage their
+lifecycle. Native jails use the system jail service and Bastille jails use
+Bastille's lifecycle commands. A console starts an interactive shell in a
+running jail using
+.Xr jexec 8 .
 .It Xo
 .Cm migrate
 .Op Fl s12t
@@ -1611,6 +1756,10 @@ Set the type of console to use, which defaults to
 If you have the tmux port installed and would prefer to use that for guest
 console access, you can set this option to
 .Sy tmux .
+.It ip_leases
+Space-separated paths to dnsmasq-format DHCP lease files for guest address
+discovery. Defaults to
+.Pa /var/db/dnsmasq.leases .
 .El
 .\" ============ CONFIGURATION FORMAT ===========
 .Sh GUEST CONFIGURATION FORMAT
@@ -1623,6 +1772,19 @@ The settings for each guest are stored in
 .Pa $vm_dir/$vm_name/$vm_name.conf .
 An overview of the available configuration options is listed below.
 .Bl -tag -width 17n
+.It guest_ip
+Optional configured guest IP addresses, separated by commas or spaces.
+CIDR prefixes are accepted. The addresses take precedence over passive
+ARP, NDP, and DHCP lease discovery for remote connections and inventory.
+.It ssh_user
+Default SSH user used by the Plasma manager and Ansible inventory.
+.It moonlight_app
+Application name configured in the guest's Sunshine server for the Plasma
+Moonlight client. Defaults to Desktop.
+.It snapshot_keep
+Number of automatic guest snapshots retained by
+.Cm vm snapshot auto .
+Defaults to seven.
 .It loader
 This option sets the loader to use for a guest and must be specified.
 The valid options are

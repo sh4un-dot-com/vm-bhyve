@@ -1,0 +1,153 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+jail::valid_name(){
+    profile::valid_name "$1" && [ "${#1}" -le 255 ]
+}
+
+jail::bastille_dir() (
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        printf '%s\n' "${VM_TEST_ROOT}/bastille"
+        return 0
+    fi
+    command -v bastille >/dev/null 2>&1 && [ -r /usr/local/etc/bastille/bastille.conf ] || return 1
+    bastille_prefix=/usr/local/bastille
+    bastille_jailsdir=""
+    . /usr/local/etc/bastille/bastille.conf
+    printf '%s\n' "${bastille_jailsdir:-${bastille_prefix}/jails}"
+)
+
+# Let jail(8) parse includes, wildcards and variable expansion. Listing
+# through -e has no lifecycle side effects.
+jail::config_names(){
+    local _data _file
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        cat "${VM_TEST_ROOT}/jail-configured" 2>/dev/null || true
+        return 0
+    fi
+    for _file in /etc/jail.conf /etc/jail.conf.d/*.conf; do
+        [ -r "${_file}" ] || continue
+        _data=$(jail -f "${_file}" -e "$(printf '\034')") || return 1
+        printf '%s\n' "${_data}" | awk -F '\034' '{
+            for(i=1;i<=NF;i++) if($i ~ /^name=/) {sub(/^name=/,"",$i); print $i; break}
+        }'
+    done
+    # Legacy rc.conf jail definitions may coexist with jail.conf.
+    sysrc -n jail_list 2>/dev/null | tr ' ' '\n'
+    return 0
+}
+
+jail::running_names(){
+    local _file
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        for _file in "${VM_TEST_ROOT}/jails"/*; do
+            [ -e "${_file}" ] && printf '%s\n' "${_file##*/}"
+        done
+        return 0
+    fi
+    jls name
+}
+
+jail::running(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        [ -e "${VM_TEST_ROOT}/jails/$1" ]
+    else
+        jls -j "$1" >/dev/null 2>&1
+    fi
+}
+
+jail::backend(){
+    local _dir
+    _dir=$(jail::bastille_dir) || _dir=""
+    if [ -n "${_dir}" ] && [ -f "${_dir}/$1/jail.conf" ]; then
+        echo Bastille
+    else
+        echo Native
+    fi
+}
+
+jail::names(){
+    local _configured _running _dir _file
+    _configured=$(jail::config_names) || return 1
+    _running=$(jail::running_names) || return 1
+    _dir=$(jail::bastille_dir) || _dir=""
+    {
+        printf '%s\n%s\n' "${_configured}" "${_running}"
+        if [ -n "${_dir}" ]; then
+            for _file in "${_dir}"/*/jail.conf; do
+                [ -f "${_file}" ] || continue
+                basename "${_file%/jail.conf}"
+            done
+        fi
+    } | awk 'NF==1 && !seen[$0]++ && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/ {print}' | sort
+}
+
+jail::list(){
+    local _tsv _name _names _backend _jid _ip4 _ip6 _state _path
+    [ "$1" = -J ] && { util::json_output jail::list -T; return $?; }
+    [ "$1" = -T ] && _tsv=1
+    _names=$(jail::names) || return 1
+    local _format="%-18s %-10s %-8s %-8s %-25s %-25s %s\n"
+    util::table_row "${_tsv}" "${_format}" NAME BACKEND STATE JID IPV4 IPV6 PATH
+    for _name in ${_names}; do
+        _backend=$(jail::backend "${_name}")
+        _jid="-"; _ip4="-"; _ip6="-"; _path="-"; _state=Stopped
+        if jail::running "${_name}"; then
+            _state=Running
+            if [ -n "${VM_TEST_ROOT}" ]; then
+                read -r _jid _ip4 _ip6 _path < "${VM_TEST_ROOT}/jails/${_name}" || true
+            else
+                _jid=$(jls -j "${_name}" jid 2>/dev/null) || continue
+                _ip4=$(jls -j "${_name}" ip4.addr 2>/dev/null) || _ip4="-"
+                _ip6=$(jls -j "${_name}" ip6.addr 2>/dev/null) || _ip6="-"
+                _path=$(jls -j "${_name}" path 2>/dev/null) || _path="-"
+            fi
+        fi
+        util::table_row "${_tsv}" "${_format}" "${_name}" "${_backend}" "${_state}" "${_jid:--}" "${_ip4:--}" "${_ip6:--}" "${_path:--}"
+    done
+    return 0
+}
+
+jail::operate(){
+    local _action="$1" _name="$2" _backend _names
+    jail::valid_name "${_name}" || util::err "invalid jail name"
+    _names=$(jail::names) || return 1
+    util::contains_word "${_names}" "${_name}" || util::err "unknown jail ${_name}"
+    _backend=$(jail::backend "${_name}")
+    if [ "${_action}" = start ] && jail::running "${_name}"; then return 0; fi
+    if [ "${_action}" = stop ] && ! jail::running "${_name}"; then return 0; fi
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        mkdir -p "${VM_TEST_ROOT}/jails" || return 1
+        echo "jail ${_backend} ${_action} ${_name}" >> "${VM_TEST_ROOT}/actions.log"
+        case "${_action}" in start) touch "${VM_TEST_ROOT}/jails/${_name}" ;; stop) rm -f "${VM_TEST_ROOT}/jails/${_name}" ;; esac
+    elif [ "${_backend}" = Bastille ]; then
+        bastille "${_action}" "${_name}" 9>&- || return 1
+    else
+        service jail "one${_action}" "${_name}" 9>&- || return 1
+    fi
+    case "${_action}" in
+        start) jail::running "${_name}" ;;
+        stop) ! jail::running "${_name}" ;;
+    esac
+}
+
+jail::restart(){
+    jail::operate stop "$1" && jail::operate start "$1"
+}
+
+jail::dispatch(){
+    local _cmd="${1:-list}"
+    [ "$#" -eq 0 ] || shift
+    [ "$(id -u)" -eq 0 ] || [ -n "${VM_TEST_ROOT}" ] || util::err "jail management requires root"
+    case "${_cmd}" in
+        list) jail::list "$@" ;;
+        start|stop) [ "$#" -eq 1 ] || help::show jail 1; profile::guard jail::operate "${_cmd}" "$1" ;;
+        restart) [ "$#" -eq 1 ] || help::show jail 1; profile::guard jail::restart "$1" ;;
+        info|console)
+            [ "$#" -eq 1 ] && jail::valid_name "$1" || help::show jail 1
+            jail::running "$1" || util::err "jail $1 is stopped"
+            if [ "${_cmd}" = info ]; then jls -j "$1" -v; else jexec -l "$1" /bin/sh; fi ;;
+        *) help::show jail 1 ;;
+    esac
+}

@@ -61,7 +61,7 @@ Some additional packages may be required in certain circumstances:
 
 Both desktop files set `OnlyShowIn=KDE`. Log out and back in once after install so Plasma reads the new files.
 
-The window is the daily manager. Guests can be started, stopped, restarted, suspended, snapshotted, and opened in a console. Search filters the page you are on. Selecting a guest or a profile shows its details. The catalog fetches and installs images. Devices shows PCI ownership and the IOMMU groups. The tray can open the window, refresh, or apply the desktop or gaming profile. Closing the window leaves the tray icon running. Quit is on the tray menu.
+The window is the daily manager. Guests can be started, stopped, restarted, suspended, snapshotted, and opened in a console or remote desktop. Profiles preview and apply workspace transitions. The catalog fetches installers and deploys cloud VMs, and Devices includes the GPU passthrough wizard. Snapshots manages ZFS restore points, clones, retention and backups. Jails manages native and Bastille services, and Diagnostics reports host readiness. Search filters the current page. Closing the window leaves the tray icon running, with Quit available from the tray menu.
 
 The application runs as the desktop user. A restricted Polkit helper authorizes
 guest management and accepts only the commands exposed by the window. Local
@@ -421,12 +421,12 @@ for `/efi/boot/bootaa64.efi` on the first virtio-blk device, which is the
 removable media path distribution cloud images already carry, so writing such an
 image into `disk0` is enough to boot it. A Debian 13 arm64 cloud image boots
 this way without any guest-side changes. The installer catalog filters entries
-by the host architecture. On arm64 it provides a Debian cloud disk with the
-appropriate U-Boot template:
+by the host architecture. On arm64 it offers Debian, Ubuntu and FreeBSD cloud
+disks with the appropriate U-Boot template:
 
     pkg install u-boot-bhyve-arm64 qemu-tools
     vm os fetch debian-arm64
-    vm os install -k /path/to/id_ed25519.pub debian-arm64 myguest
+    vm os deploy -k /path/to/id_ed25519.pub debian myguest
 
 The public key is injected through cloud-init so the guest can be accessed over
 SSH.
@@ -527,7 +527,9 @@ is supplied manually and should be verified using Microsoft's published hash.
 Disk-image entries use `kind=disk`, a compatible `arch` and template, and a
 public SSH key supplied with `vm os install -k`.
 
-```
+For example, a custom ISO catalog entry can contain:
+
+```conf
 name=My image
 summary=A local install ISO
 resolver=static
@@ -538,6 +540,29 @@ disk=40G
 cpu=2
 memory=4G
 ```
+
+### Instant cloud VMs
+
+`vm os deploy` imports a verified cloud disk, sizes the virtual hardware,
+generates a NoCloud seed, and starts the guest. Install `qemu-tools` and the
+firmware reported by `vm doctor`. A network switch named `public` is used by
+the shipped cloud templates.
+
+```sh
+vm os deploy -c 4 -m 8G -s 48G -k ~/.ssh/id_ed25519.pub debian devbox
+vm os deploy -d fast -k ~/.ssh/id_ed25519.pub ubuntu ubuntubox
+vm os deploy -N -k ~/.ssh/id_ed25519.pub freebsd bsdbox
+vm os deploy -n 'ip=192.0.2.10/24;gateway4=192.0.2.1;nameservers=192.0.2.1' \
+    -k ~/.ssh/id_ed25519.pub debian staticbox
+```
+
+Short names choose compatible cloud entries for the host. Explicit catalog IDs
+can also be selected from the Plasma catalog. `-N` creates a stopped guest.
+Debian and Ubuntu use their cloud-init `debian` and `ubuntu` users. FreeBSD
+release `BASIC-CLOUDINIT` images use nuageinit and the `freebsd` user; the
+compressed upstream image is verified and decompressed in a temporary file.
+These entries are available for amd64 and arm64. Both Linux and BSD images
+use the NoCloud seed mechanism. [NoCloud documentation](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html), [FreeBSD VM image releases](https://download.freebsd.org/releases/VM-IMAGES/)
 
 ### Vulkan and Proton
 
@@ -551,14 +576,167 @@ The windows11 swtpm process is a guest TPM. It leaves those PCI gaps as they are
 
 ## Machine-readable output and tests
 
-Use `vm list -T` (optionally `-v`), `vm profile list -T`, `vm os list -T`,
-`vm device list -T`, and `vm device groups -T` for tab-separated tables with
-headers. Tabs, backslashes, carriage returns and newlines inside fields are
-escaped. The Plasma manager consumes this output.
+List commands accept `-T` for escaped TSV with headers or `-J` for a JSON
+array of objects with those same column names. All values are strings,
+including empty values. Examples include `vm list -J -a`, `vm profile list -J`,
+`vm profile plan -J gaming`, `vm device groups -J`, `vm os list -J`,
+`vm snapshot list -J`, `vm jail list -J`, and `vm doctor -J`. Plasma consumes
+the JSON interface and also accepts TSV. Diagnostics and dry-run reports
+contain status fields such as `ERROR` or `Blocked` for automation to inspect.
 
 Run `make test-shell` for the shell fixtures and native file-lock checks.
 Run `make test-ui` with PySide6 installed for the offscreen desktop checks.
-The CI workflow runs the fixtures and checks installation staging on FreeBSD.
+The CI workflow also runs `make test-freebsd` as root inside its FreeBSD VM.
+That test creates a disposable file-backed ZFS pool and persistent test jail,
+exercises real snapshots, clones, rollback, full/incremental replication and
+jail discovery, and removes the test resources. Live bhyve and physical PCI
+handoff need virtualization-capable FreeBSD hardware.
+
+## Day-to-day workspace management
+
+### Host diagnostics and profile previews
+
+`vm doctor` checks host and guest configuration before normal initialization,
+including missing firmware, kernel modules, IOMMU support, TPM tooling,
+virtual switches, storage, and required cloud image tools. The Diagnostics
+page runs the same report. `vm profile plan gaming` previews the proposed
+guest and jail transitions, PCI handoffs, estimated vCPU and memory totals,
+snapshots, boot environment and hooks. The Profiles page shows this preview
+before applying a profile.
+
+### GPU passthrough wizard
+
+`vm device wizard` discovers GPU and USB controller groups, includes the
+associated PCI functions, identifies current owners and flags unsafe groups.
+Select a stopped guest and actual BSF values from the listing, then preview
+and create a new profile. For example, with a secondary GPU at `1/0/0` and a
+dedicated USB controller at `2/0/0`:
+
+```sh
+vm device wizard
+vm device wizard plan gaming-new gamebox 1/0/0 2/0/0
+vm device wizard create gaming-new gamebox 1/0/0 2/0/0
+vm profile plan gaming-new
+vm profile apply gaming-new
+```
+
+Creation updates the stopped guest's passthrough settings and writes a new
+profile. Review the preview, any guests in the stop set, and the physical USB
+connections on the selected controller before applying. The Devices page has
+the same wizard and requires an eligible GPU group and stopped guest.
+
+### Guest networking, remote access and Ansible
+
+`vm list -a` identifies guest IP addresses by virtual NIC MAC using the host's
+ARP/NDP caches and current dnsmasq leases. To include other dnsmasq-format
+lease files, configure `vm set 'ip_leases=/var/db/dnsmasq.leases /path/to/leases'`.
+On routed networks where the host cannot observe a guest's MAC, add an
+explicit address to the guest configuration:
+
+```conf
+guest_ip="192.0.2.10,2001:db8::10"
+ssh_user="debian"
+moonlight_app="Desktop"
+```
+
+The Guests page shows the address source. **Display** opens the bhyve VNC
+console through KRDC or TigerVNC, including graphical installers. **Connect**
+uses the guest address for SSH, RDP, guest VNC and Moonlight. Install KRDC
+and Konsole (or xterm) for the corresponding connections. Guest-side SSH,
+RDP or VNC services must be running and reachable. [KRDC command-line documentation](https://docs.kde.org/trunk_kf6/en/krdc/krdc/command-line.html)
+
+For Ansible, the installed inventory script accepts `--list` and `--host`.
+Guests with known addresses are grouped under `vm_bhyve` and `tag_<name>`
+(punctuation in tag names becomes underscores). The root CLI can be used
+directly, or the Plasma **More → Export Ansible inventory** action saves a
+static JSON inventory for use from the desktop or another host.
+
+```sh
+vm inventory --list
+vm inventory --host devbox
+ansible-inventory -i /usr/local/sbin/vm-bhyve-inventory --list
+```
+
+The executable inventory requires the same host privileges as `vm list`.
+[Ansible dynamic inventory](https://docs.ansible.com/projects/ansible/latest/inventory_guide/intro_dynamic_inventory.html)
+
+### Sunshine and Moonlight streaming
+
+Install Sunshine inside the Linux or Windows gaming guest, using its distro
+package or Windows installer. With the GPU and its driver operational, configure
+Sunshine's encoder and applications (for example Desktop or Steam) in its web UI.
+Install the FreeBSD `games/moonlight-qt` port or its corresponding package on
+the desktop. Start the gaming profile, allow the guest to acquire an address,
+and choose **Connect → Pair Moonlight** in Plasma. Enter the displayed PIN in
+Sunshine, then choose **Stream with Moonlight**. Set `moonlight_app` to the
+Sunshine application name when a guest should launch something other than
+Desktop. The manager invokes the native Moonlight client as the desktop user.
+[Sunshine documentation](https://docs.lizardbyte.dev/projects/sunshine/latest/), [Moonlight Qt FreeBSD port](https://cgit.freebsd.org/ports/tree/games/moonlight-qt)
+
+### Snapshot history, retention and NAS backups
+
+The Snapshots page shows ZFS restore points, timestamps, space use, clone
+dependencies and holds. It supports snapshot creation, restore, deletion,
+linked cloning, automatic snapshots and replication. Rolling back requires a
+stopped guest with any suspended execution state discarded. Linked clones
+receive a new host-side UUID and virtual MACs. Review guest-side static
+network settings and machine/application identities before starting a clone.
+
+```sh
+vm snapshot devbox@before-upgrade
+vm snapshot list devbox
+vm clone devbox@before-upgrade devtest
+vm rollback devbox@before-upgrade
+vm snapshot policy devbox 7
+vm snapshot auto devbox
+vm snapshot retain devbox 7
+vm snapshot retain -f devbox 7
+```
+
+The automatic policy applies to `auto-` snapshots only and respects holds and
+clone dependencies. `vm snapshot auto` requires a stopped guest and can be
+run by a root cron job during a maintenance window. The preview form of
+`retain` lists proposed deletions. Manual, profile and backup snapshots have
+their own lifetimes.
+
+Replicate a snapshot to a NAS or another ZFS host using existing SSH credentials.
+The receiving account needs ZFS receive and snapshot-query permissions for
+the destination. Use a dedicated child dataset and configure SSH batch-mode
+authentication and host keys for the account running `vm`.
+
+```sh
+vm backup send devbox@before-upgrade backup@nas tank/vms/devbox
+vm backup create -i before-upgrade devbox backup@nas tank/vms/devbox
+```
+
+The first command sends a recursive full stream. The second creates a new
+snapshot of the stopped guest and sends an incremental stream from the
+matching base. Replication checks the base and remote resulting snapshot
+GUIDs and retains local snapshots for later increments. The backup receiver
+keeps datasets unmounted, inherits the destination mountpoint, and marks the
+replica read-only. Encrypted source datasets use raw ZFS send streams. In Plasma, select
+an existing snapshot, choose **Back up**, and enter the remote host, dataset
+and optional incremental base. [OpenZFS send/receive documentation](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Operations/Send%20and%20Receive.html)
+
+### Jails and notifications
+
+The Jails page combines running jails with configured native FreeBSD and
+Bastille jails, displaying the backend, state, JID, addresses and path for
+running jails. Start, stop, restart, inspect or open a shell in a selected
+jail. Profiles use the same backend selection for `jail_start` and `jail_stop`.
+
+```sh
+vm jail list
+vm jail start web
+vm jail info web
+vm jail console web
+vm jail stop web
+```
+
+Plasma monitors guest state and reports startups, shutdowns, download
+completion and command failures through the system tray's native notifications.
+The command queue streams output and refreshes the related page after operations.
+[FreeBSD jail management](https://docs.freebsd.org/en/books/handbook/jails/), [Bastille documentation](https://docs.bastillebsd.org/en/latest/chapters/subcommands/list.html)
 
 ## Autocomplete
 
@@ -571,8 +749,8 @@ To make the autocomplete features available permanently, add the following to yo
 logout/login, or run `source ~/.cshrc` to cause the `.cshrc` file to be reloaded.
 
     complete vm \
-     'p@1@(list create install start stop console configure reset poweroff destroy clone snapshot rollback add switch iso device profile os)@' \
-     'n@os@(list versions latest show fetch install menu)@' \
+     'p@1@(list create install start stop console configure reset poweroff destroy clone snapshot rollback add switch iso device profile os doctor inventory jail backup)@' \
+     'n@os@(list versions latest show fetch install deploy menu)@' \
      'n@create@n@' \
      'n@list@n@' \
      'n@iso@n@' \

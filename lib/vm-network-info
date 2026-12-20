@@ -1,0 +1,90 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+# Read the host's existing neighbor caches once per listing. Match by the
+# configured virtual NIC MAC, never by a guessed hostname or a network scan.
+network::neighbors(){
+    local _lease_files _file _now
+    config::core::get "_lease_files" ip_leases "/var/db/dnsmasq.leases" || true
+    _now=$(date +%s)
+    {
+        if [ -n "${VM_TEST_ROOT}" ]; then
+            cat "${VM_TEST_ROOT}/arp" "${VM_TEST_ROOT}/ndp" "${VM_TEST_ROOT}/dnsmasq.leases" 2>/dev/null || true
+        else
+            arp -an 2>/dev/null || true
+            ndp -an 2>/dev/null || true
+            for _file in ${_lease_files}; do
+                [ -f "${_file}" ] && cat "${_file}"
+            done
+        fi
+    } | awk -v now="${_now}" '
+        function mac(s,    a,n,i,result) {
+            n=split(tolower(s),a,":"); if(n!=6) return ""
+            for(i=1;i<=n;i++) {
+                if(a[i] !~ /^[0-9a-f][0-9a-f]?$/) return ""
+                result=result (i==1?"":":") (length(a[i])==1?"0":"") a[i]
+            }
+            return result
+        }
+        $3=="at" { ip=$2; gsub(/[()]/,"",ip); link=mac($4); if(link!="") print link,ip,"neighbor"; next }
+        $1 ~ /^[0-9]+$/ && NF>=4 {
+            link=mac($2); if(link!="" && ($1==0 || $1>=now)) print link,$3,"lease"; next
+        }
+        { link=mac($2); if(link!="" && $1 ~ /:/) print link,$1,"neighbor" }
+    '
+}
+
+# The config override is useful for routed/VNET environments where the host
+# never sees the guest in its neighbor cache. Keep discovery metadata visible.
+network::guest_addresses(){
+    local _run="$1" _macs="" _configured _found _addr _addresses=""
+    VM_GUEST_IP="-"
+    VM_GUEST_IP_SOURCE="-"
+    config::get "VM_GUEST_SSH_USER" "ssh_user" "" || true
+    config::get "VM_GUEST_STREAM_APP" "moonlight_app" "Desktop" || true
+    config::get "_configured" "guest_ip" "" || true
+    if [ -n "${_configured}" ]; then
+        for _addr in $(printf '%s' "${_configured}" | tr ',' ' '); do
+            case "${_addr}" in */*) util::validate_cidr "${_addr}" || continue; _addr="${_addr%/*}" ;; esac
+            util::valid_ip "${_addr}" || continue
+            _addresses="${_addresses}${_addresses:+,}${_addr}"
+        done
+        if [ -n "${_addresses}" ]; then
+            VM_GUEST_IP="${_addresses}"
+            VM_GUEST_IP_SOURCE="configured"
+            return 0
+        fi
+    fi
+    case "${_run}" in Running*) ;; *) return 0 ;; esac
+
+    _macs=$(printf '%s\n' "${VM_CONFIG}" | awk '/^network[0-9]+_mac=/ {
+        sub(/^[^=]*=/,""); n=split(tolower($0),a,":")
+        if(n!=6) next
+        printf " "
+        for(i=1;i<=n;i++) printf "%s%s%s",i==1?"":":",length(a[i])==1?"0":"",a[i]
+    }')
+    _found=$(printf '%s\n' "${VM_NEIGHBORS}" | awk -v macs="${_macs} " '
+        NF==3 && index(macs," " $1 " ") && !seen[$2]++ {
+            printf "%s%s",n++?",":"",$2; sources[$3]=1
+        }
+        END { if(n) printf "\n%s",sources["lease"]?(sources["neighbor"]?"neighbor cache/DHCP lease":"DHCP lease"):"neighbor cache" }
+    ')
+    if [ -n "${_found}" ]; then
+        VM_GUEST_IP=$(printf '%s\n' "${_found}" | sed -n '1p')
+        VM_GUEST_IP_SOURCE=$(printf '%s\n' "${_found}" | sed -n '2p')
+    else
+        VM_GUEST_IP="-"
+    fi
+    return 0
+}
+
+network::inventory(){
+    local _host="" _rows
+    case "$1" in
+        ""|--list) [ "$#" -le 1 ] || help::show inventory 1 ;;
+        --host) [ "$#" -eq 2 ] && util::check_name "$2" || help::show inventory 1; _host="$2" ;;
+        *) help::show inventory 1 ;;
+    esac
+    _rows=$(core::list -T -a) || return 1
+    printf '%s\n' "${_rows}" | util::json_table inventory "${_host}"
+}

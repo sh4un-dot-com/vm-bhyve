@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Ansible executable inventory script; shell CLI supplies dynamic JSON.
+exec /usr/local/sbin/vm inventory "$@"

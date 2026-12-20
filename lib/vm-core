@@ -6,22 +6,29 @@
 # list virtual machines
 #
 core::list(){
-    local _running_only _tsv _zfs _suspend=""
+    local _running_only _tsv _json _addresses _zfs _suspend=""
+    local VM_NEIGHBORS VM_GUEST_IP VM_GUEST_IP_SOURCE VM_GUEST_SSH_USER VM_GUEST_STREAM_APP
     local OPTIND=1 VM_OPT_VERBOSE=""
     local _name _loader _cpu _our_host
     local _memory _run _vm _auto _num _vnc _pid
     local _state _pcpu _rss _uptime _tags _filter_tag
     local _format="%s^%s^%s^%s^%s^%s^%s^%s^%s\n"
 
-    while getopts rvTt: _opt ; do
+    while getopts arvTJt: _opt ; do
         case ${_opt} in
+            a) _addresses=1 ;;
             r) _running_only='true' ;;
             t) _filter_tag="${OPTARG}" ;;
             v) VM_OPT_VERBOSE="1" ;;
             T) _tsv=1 ;;
+            J) _json=1; _tsv=1 ;;
             *) help::show "list" 1 ;;
         esac
     done
+
+    if [ -n "${_addresses}" ]; then
+        VM_NEIGHBORS=$(network::neighbors)
+    fi
 
     _our_host=$(hostname)
 
@@ -29,20 +36,16 @@ core::list(){
     if [ -n "${_tsv}" ] && util::check_bhyve_suspend >/dev/null 2>&1; then _suspend=Yes; fi
 
     [ -n "${VM_OPT_VERBOSE}" ] && _format="%s^%s^%s^%s^%s^%s^%s^%5s^%8s^%14s^%s^%s\n";
+    [ -z "${_addresses}" ] || _format="${_format%\\n}^%s^%s^%s^%s\n"
 
     # pass everything below here to column(1)
     {
-        if [ -n "${_tsv}" ]; then
-            if [ -n "${VM_OPT_VERBOSE}" ]; then
-                util::tsv_row NAME DATASTORE LOADER CPU MEMORY VNC AUTO %CPU RSZ UPTIME STATE TAGS ZFS SUSPEND
-            else
-                util::tsv_row NAME DATASTORE LOADER CPU MEMORY VNC AUTO STATE TAGS ZFS SUSPEND
-            fi
-        elif [ -n "${VM_OPT_VERBOSE}" ]; then
-            printf "${_format}" "NAME" "DATASTORE" "LOADER" "CPU" "MEMORY" "VNC" "AUTO" "%CPU" "RSZ" "UPTIME" "STATE" "TAGS"
-        else
-            printf "${_format}" "NAME" "DATASTORE" "LOADER" "CPU" "MEMORY" "VNC" "AUTO" "STATE" "TAGS"
-        fi
+        set -- NAME DATASTORE LOADER CPU MEMORY VNC AUTO
+        [ -z "${VM_OPT_VERBOSE}" ] || set -- "$@" %CPU RSZ UPTIME
+        set -- "$@" STATE TAGS
+        [ -z "${_tsv}" ] || set -- "$@" ZFS SUSPEND
+        [ -z "${_addresses}" ] || set -- "$@" IP IP_SOURCE SSH_USER MOONLIGHT_APP
+        util::table_row "${_tsv}" "${_format}" "$@"
 
         for _ds in ${VM_DATASTORE_LIST}; do
             datastore::get "${_ds}" || continue
@@ -127,22 +130,22 @@ core::list(){
                     fi
                 fi
 
+                set -- "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}"
+                [ -z "${VM_OPT_VERBOSE}" ] || set -- "$@" "${_pcpu}" "${_rss}" "${_uptime}"
+                set -- "$@" "${_run}" "${_tags}"
                 if [ -n "${_tsv}" ]; then
                     _zfs=No
                     [ "${VM_DS_ZFS}" = "1" ] && _zfs=Yes
-                    if [ -n "${VM_OPT_VERBOSE}" ]; then
-                        util::tsv_row "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}" "${_pcpu}" "${_rss}" "${_uptime}" "${_run}" "${_tags}" "${_zfs}" "${_suspend:-No}"
-                    else
-                        util::tsv_row "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}" "${_run}" "${_tags}" "${_zfs}" "${_suspend:-No}"
-                    fi
-                elif [ -n "${VM_OPT_VERBOSE}" ]; then
-                    printf "${_format}" "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}" "${_pcpu}" "${_rss}" "${_uptime}" "${_run}" "${_tags}"
-                else
-                    printf "${_format}" "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}" "${_run}" "${_tags}"
+                    set -- "$@" "${_zfs}" "${_suspend:-No}"
                 fi
+                if [ -n "${_addresses}" ]; then
+                    network::guest_addresses "${_run}"
+                    set -- "$@" "${VM_GUEST_IP}" "${VM_GUEST_IP_SOURCE}" "${VM_GUEST_SSH_USER:--}" "${VM_GUEST_STREAM_APP}"
+                fi
+                util::table_row "${_tsv}" "${_format}" "$@"
             done
         done
-    } | if [ -n "${_tsv}" ]; then cat; else column -ts^; fi
+    } | if [ -n "${_json}" ]; then util::json_table; elif [ -n "${_tsv}" ]; then cat; else column -ts^; fi
 }
 
 # 'vm create'
@@ -187,6 +190,7 @@ core::create(){
     util::check_name "${_name}" || util::err "invalid virtual machine name - '${_name}'"
     datastore::get_guest "${_name}" && util::err "virtual machine already exists in ${VM_DS_PATH}/${_name}"
     datastore::get "${_ds}" || util::err "unable to load datastore - '${_ds}'"
+    [ ! -e "${VM_DS_PATH}/${_name}" ] && [ ! -L "${VM_DS_PATH}/${_name}" ] || util::err "guest directory already exists: ${VM_DS_PATH}/${_name}"
 
     [ ! -f "${vm_dir}/.templates/${_template}.conf" ] && \
         util::err "unable to find template ${vm_dir}/.templates/${_template}.conf"
@@ -243,18 +247,18 @@ core::create(){
     [ $? -eq 0 ] || util::err "unable to copy template to virtual machine directory"
 
     # generate a uuid
-    _uuid=$(uuidgen)
-    config::set "${_name}" "uuid" ${_uuid}
+    _uuid=$(uuidgen) || util::err "unable to generate guest UUID"
+    config::set "${_name}" "uuid" "${_uuid}" || util::err "unable to configure guest UUID"
 
     # get any zvol options
     config::get "_zfs_opts" "zfs_zvol_opts"
 
     # generate mac address - it's saved in _mac variable
-    vm::generate_static_mac
+    vm::generate_static_mac || util::err "unable to configure guest MAC address"
 
     # Optional overrides
-    [ -n "${_cpu}" ] && config::set "${_name}" "cpu" "${_cpu}"
-    [ -n "${_memory}" ] && config::set "${_name}" "memory" "${_memory}"
+    [ -z "${_cpu}" ] || config::set "${_name}" "cpu" "${_cpu}" || util::err "unable to configure guest CPU count"
+    [ -z "${_memory}" ] || config::set "${_name}" "memory" "${_memory}" || util::err "unable to configure guest memory"
     # use cmd line size for disk 0 if specified
     [ -n "${_size}" ] && _disk_size="${_size}"
 
@@ -294,7 +298,7 @@ core::create(){
     done
 
     if [ -n "${_enable_cloud_init}" ]; then
-        core::create_cloud_init
+        core::create_cloud_init || util::err "failed to create cloud-init seed configuration"
     fi
 
     exit 0
@@ -308,10 +312,10 @@ core::create_cloud_init(){
     # Use VM's name as a hostname by default
     _hostname="${_name}"
 
-    mkdir -p "${_cloud_init_dir}"
+    mkdir -p "${_cloud_init_dir}" || return 1
 
     if [ -n "${_network_config}" ]; then
-        core::compile_network_config > "${_cloud_init_dir}/network-config"
+        core::compile_network_config > "${_cloud_init_dir}/network-config" || return 1
 
         # Override default hostname when network config is passed to cloud-init
         if [ ! -z "${_network_config_hostname}" ]; then
@@ -319,39 +323,41 @@ core::create_cloud_init(){
         fi
     fi
 
-    cat << EOF > "${_cloud_init_dir}/meta-data"
+    cat << EOF > "${_cloud_init_dir}/meta-data" || return 1
 instance-id: ${_uuid}
 local-hostname: ${_hostname}
 EOF
 
     # create user-data: use provided file or generate default
     if [ -n "${_user_data_file}" ]; then
-        cp "${_user_data_file}" "${_cloud_init_dir}/user-data"
+        cp "${_user_data_file}" "${_cloud_init_dir}/user-data" || return 1
     else
-        cat << EOF > "${_cloud_init_dir}/user-data"
+        cat << EOF > "${_cloud_init_dir}/user-data" || return 1
 #cloud-config
 resize_rootfs: True
 manage_etc_hosts: localhost
 EOF
 
         if [ -n "${_ssh_public_keys}" ]; then
-            cat << EOF >> "${_cloud_init_dir}/user-data"
+            cat << EOF >> "${_cloud_init_dir}/user-data" || return 1
+ssh_pwauth: false
+disable_root: true
 ssh_authorized_keys:
 EOF
             echo "${_ssh_public_keys}" | while read -r _ssh_public_key; do
                 # A key comment can contain YAML punctuation.
                 printf "  - '%s'\n" "$(printf '%s' "${_ssh_public_key}" | sed "s/'/''/g")" >> "${_cloud_init_dir}/user-data"
-            done
+            done || return 1
         fi
     fi
 
     if [ "${VM_HOST_ARCH}" = "arm64" ]; then
-        config::set "${_name}" "disk${_num}_type" "virtio-blk"
-        config::set "${_name}" "disk${_num}_opts" "ro"
+        config::set "${_name}" "disk${_num}_type" "virtio-blk" || return 1
+        config::set "${_name}" "disk${_num}_opts" "ro" || return 1
     else
-        config::set "${_name}" "disk${_num}_type" "ahci-cd"
+        config::set "${_name}" "disk${_num}_type" "ahci-cd" || return 1
     fi
-    config::set "${_name}" "disk${_num}_name" "seed.iso"
+    config::set "${_name}" "disk${_num}_name" "seed.iso" || return 1
     config::set "${_name}" "disk${_num}_dev" "file"
 }
 
@@ -362,7 +368,7 @@ EOF
 # @param string netconfig
 #
 core::parse_netconfig(){
-    local _network_config _pair _key _value
+    local _network_config _pair _key _value _addr
     local IFS=';'
 
     _network_config="$1"
@@ -378,6 +384,30 @@ core::parse_netconfig(){
 
         _key="${_pair%%=*}"
         _value="${_pair#*=}"
+
+        # Values become YAML scalars/lists. Reject syntax that can inject
+        # additional YAML keys and keep network options predictable.
+        _value=$(printf '%s' "${_value}" | sed 's/ *, */,/g; s/^ *//; s/ *$//')
+        case "${_value}" in *[!a-zA-Z0-9._:/,-]*) util::err "invalid netconfig value for ${_key}" ;; esac
+        case "${_key}" in
+            ip|nameservers)
+                for _addr in $(printf '%s' "${_value}" | tr ',' ';'); do
+                    if [ "${_key}" = ip ]; then
+                        util::validate_cidr "${_addr}" || util::err "invalid network CIDR ${_addr}"
+                    else
+                        util::valid_ip "${_addr}" || util::err "invalid nameserver ${_addr}"
+                    fi
+                done ;;
+            gateway4|gateway6)
+                if [ -n "${_value}" ]; then
+                    case "${_key}:${_value}" in
+                        gateway4:*:*) util::err "expected IPv4 gateway" ;;
+                        gateway6:*:*) ;;
+                        gateway6:*) util::err "expected IPv6 gateway" ;;
+                    esac
+                    util::valid_ip "${_value}" || util::err "invalid gateway address"
+                fi ;;
+        esac
 
         case "${_key}" in
             interface)     _network_config_interface="${_value}" ;;
@@ -397,7 +427,7 @@ core::parse_netconfig(){
 # @private
 #
 core::compile_network_config(){
-    local _addr _ipv4_found _ipv6_found
+    local _addr _ipv4_found _ipv6_found _default_interface=eth0
     local _tmpfile=$(mktemp)
 
     cat << EOF >> "${_tmpfile}"
@@ -406,9 +436,10 @@ ethernets:
   id0:
 EOF
 
-    echo "    set-name: ${_network_config_interface:-eth0}" >> ${_tmpfile}
+    [ "${OS_SSH_USER}" != freebsd ] || _default_interface=vtnet0
+    echo "    set-name: ${_network_config_interface:-${_default_interface}}" >> ${_tmpfile}
     echo "    match:" >> ${_tmpfile}
-    echo "      macaddress: ${_mac}" >> ${_tmpfile}
+    echo "      macaddress: '${_mac}'" >> ${_tmpfile}
 
     # IP addresses
     if [ ! -z "${_network_config_ipaddress}" ]; then
@@ -455,16 +486,19 @@ EOF
 
     # gateway
     if [ -n "${_network_config_gateway4}" -o -n "${_network_config_gateway6}" ]; then
-        echo "    routes:" >> ${_tmpfile}
-
-        if [ -n "${_network_config_gateway4}" ]; then
-            echo "      - to: 0.0.0.0/0" >> ${_tmpfile}
-            echo "        via: ${_network_config_gateway4}" >> ${_tmpfile}
-        fi
-
-        if [ -n "${_network_config_gateway6}" ]; then
-            echo "      - to: ::/0" >> ${_tmpfile}
-            echo "        via: ${_network_config_gateway6}" >> ${_tmpfile}
+        if [ "${OS_SSH_USER}" = freebsd ]; then
+            [ -z "${_network_config_gateway4}" ] || echo "    gateway4: ${_network_config_gateway4}" >> ${_tmpfile}
+            [ -z "${_network_config_gateway6}" ] || echo "    gateway6: ${_network_config_gateway6}" >> ${_tmpfile}
+        else
+            echo "    routes:" >> ${_tmpfile}
+            if [ -n "${_network_config_gateway4}" ]; then
+                echo "      - to: 0.0.0.0/0" >> ${_tmpfile}
+                echo "        via: ${_network_config_gateway4}" >> ${_tmpfile}
+            fi
+            if [ -n "${_network_config_gateway6}" ]; then
+                echo "      - to: ::/0" >> ${_tmpfile}
+                echo "        via: ${_network_config_gateway6}" >> ${_tmpfile}
+            fi
         fi
     fi
 
@@ -499,7 +533,11 @@ core::write_img(){
 
     # just run start with an iso
     datastore::img_find "_imgpath" "${_img}" || util::err "unable to locate img file - '${_img}'"
-    qemu-img dd -O raw if="${_imgpath}" of="${_disk_dev}" bs=1M
+    if [ "${_disk_type}" = file ]; then
+        qemu-img convert -O raw "${_imgpath}" "${_disk_dev}"
+    else
+        qemu-img convert -n -O raw "${_imgpath}" "${_disk_dev}"
+    fi
     if [ $? -ne 0 ]; then
         util::err "failed to write img file with qemu-img"
     fi

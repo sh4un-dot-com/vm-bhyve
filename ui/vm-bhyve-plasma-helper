@@ -3,6 +3,7 @@
 """Restricted root entry point for the Plasma manager's Polkit actions."""
 
 import os
+import ipaddress
 import re
 import stat
 import subprocess
@@ -14,6 +15,10 @@ GUEST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,229}[A-Za-z0-9]")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 SNAPSHOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,254}")
 PUBLIC_KEY = re.compile(rb"(?:ssh-|ecdsa-|sk-)[A-Za-z0-9@._+-]+ [A-Za-z0-9+/=]+(?:[ \t].*)?")
+BSF = re.compile(r"[0-9]{1,3}/[0-9]{1,2}/[0-7]")
+SIZE = re.compile(r"[1-9][0-9]*[mMgGtT]")
+SSH_HOST = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9_.:-]*")
+DATASET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*(?:/[A-Za-z0-9._:-]+)+")
 
 
 def matches(pattern, value):
@@ -28,16 +33,116 @@ def snapshot_target(target, required=False):
     )
 
 
+def retention_count(value):
+    return value.isascii() and value.isdecimal() and len(value) <= 4 and 1 <= int(value) <= 1000
+
+
+def network_config(value):
+    try:
+        seen = set()
+        for setting in value.split(";"):
+            if not setting:
+                continue
+            key, val = setting.split("=", 1)
+            if key in seen or not val:
+                return False
+            seen.add(key)
+            if key == "ip":
+                if any("/" not in address for address in val.split(",")):
+                    return False
+                for address in val.split(","):
+                    ipaddress.ip_interface(address)
+            elif key == "nameservers":
+                for address in val.split(","):
+                    ipaddress.ip_address(address)
+            elif key in ("gateway4", "gateway6"):
+                if ipaddress.ip_address(val).version != int(key[-1]):
+                    return False
+            elif key in ("interface", "hostname", "searchdomains"):
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._,-]*", val):
+                    return False
+            else:
+                return False
+        return bool(seen)
+    except ValueError:
+        return False
+
+
+def deploy_options(args):
+    if len(args) < 6 or not matches(IDENTIFIER, args[-2]) or not matches(GUEST, args[-1]):
+        return False
+    options = args[2:-2]
+    seen = set()
+    while options:
+        opt, *options = options
+        if opt in seen:
+            return False
+        seen.add(opt)
+        if opt == "-N":
+            continue
+        if not options:
+            return False
+        value, *options = options
+        if opt == "-k":
+            if not os.path.isabs(value):
+                return False
+        elif opt == "-c":
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", value) or int(value) > 256:
+                return False
+        elif opt in ("-m", "-s"):
+            if not matches(SIZE, value):
+                return False
+        elif opt == "-d":
+            if not matches(IDENTIFIER, value):
+                return False
+        elif opt == "-n":
+            if not network_config(value):
+                return False
+        else:
+            return False
+    return "-k" in seen
+
+
+def wizard_args(args):
+    return (len(args) in (6, 7) and matches(IDENTIFIER, args[3])
+            and matches(GUEST, args[4]) and all(matches(BSF, item) for item in args[5:]))
+
+
+def backup_args(args):
+    if len(args) == 7 and args[2] == "-i" and matches(SNAPSHOT, args[3]):
+        args = (*args[:2], *args[4:])
+    if len(args) != 5:
+        return False
+    target, host, dataset = args[2:]
+    valid_target = snapshot_target(target, required=True) if args[1] == "send" else matches(GUEST, target)
+    return valid_target and matches(SSH_HOST, host) and matches(DATASET, dataset) and not any(
+        part in (".", "..") for part in dataset.split("/")
+    )
+
+
 def validate(mode, args):
     """Check the exact command and option combinations exposed by the UI."""
     args = tuple(args)
     if mode not in ("read", "control"):
         return False
-    if args in (("version",), ("list", "-T"), ("list", "-T", "-v"),
-                ("profile", "status"), ("profile", "list", "-T"),
-                ("device", "list", "-T"), ("device", "groups", "-T"),
-                ("os", "list", "-T"), ("os", "versions")):
+    if args in (("version",), ("profile", "status"), ("os", "versions"), ("inventory", "--list")):
         return True
+    if len(args) >= 2 and args[0] == "list" and args[1] in ("-T", "-J"):
+        return args[2:] in ((), ("-a",), ("-v",), ("-a", "-v"))
+    if len(args) == 2 and args[0] == "doctor" and args[1] in ("-T", "-J"):
+        return True
+    if len(args) == 3 and args[:2] in (("profile", "list"), ("device", "list"), ("device", "groups"),
+                                     ("device", "wizard"), ("os", "list"), ("snapshot", "list"), ("jail", "list")):
+        return args[2] in ("-T", "-J")
+    if len(args) == 4 and args[2] in ("-T", "-J"):
+        if args[:2] == ("profile", "plan"):
+            return matches(IDENTIFIER, args[3])
+        if args[:2] == ("snapshot", "list"):
+            return matches(GUEST, args[3])
+    if args[:3] == ("device", "wizard", "plan"):
+        return wizard_args(args)
+    if args[:2] == ("snapshot", "retain") and len(args) == 4:
+        return matches(GUEST, args[2]) and retention_count(args[3])
     if len(args) == 2 and args[0] == "info":
         return matches(GUEST, args[1])
     if len(args) == 3:
@@ -45,6 +150,8 @@ def validate(mode, args):
             return matches(IDENTIFIER, args[2])
         if args[:2] == ("device", "check"):
             return matches(GUEST, args[2])
+        if args[:2] == ("jail", "info"):
+            return matches(IDENTIFIER, args[2])
     if mode != "control":
         return False
     if len(args) == 2:
@@ -63,6 +170,28 @@ def validate(mode, args):
             return snapshot_target(args[2], required=True)
         if args[:2] in (("profile", "apply"), ("os", "fetch")):
             return matches(IDENTIFIER, args[2])
+        if args[0] == "jail" and args[1] in ("start", "stop", "restart", "console"):
+            return matches(IDENTIFIER, args[2])
+        if args[:2] == ("snapshot", "auto"):
+            return matches(GUEST, args[2])
+        if args[:2] == ("snapshot", "create"):
+            return snapshot_target(args[2])
+        if args[:2] == ("snapshot", "delete"):
+            return snapshot_target(args[2], required=True)
+        if args[0] == "clone":
+            return snapshot_target(args[1], required=True) and matches(GUEST, args[2])
+    if len(args) == 4 and args[:2] == ("snapshot", "policy"):
+        return matches(GUEST, args[2]) and retention_count(args[3])
+    if len(args) == 4 and args[:3] == ("snapshot", "create", "-f"):
+        return snapshot_target(args[3])
+    if len(args) == 5 and args[:3] == ("snapshot", "retain", "-f"):
+        return matches(GUEST, args[3]) and retention_count(args[4])
+    if args[:3] == ("device", "wizard", "create"):
+        return wizard_args(args)
+    if args[:2] in (("backup", "send"), ("backup", "create")):
+        return backup_args(args)
+    if args[:2] == ("os", "deploy"):
+        return deploy_options(args)
     if len(args) == 4 and args[:2] == ("os", "install"):
         return matches(IDENTIFIER, args[2]) and matches(GUEST, args[3])
     if len(args) == 6 and args[:3] == ("os", "install", "-k"):
@@ -107,14 +236,15 @@ def main(argv):
         "LC_ALL": "C",
     }
     os.chdir("/")
-    if args[:3] == ["os", "install", "-k"]:
+    if args[:2] in (["os", "install"], ["os", "deploy"]) and "-k" in args:
         try:
+            key_index = args.index("-k") + 1
             uid = int(os.environ.get("PKEXEC_UID", "0"))
-            keys = read_public_keys(args[3], uid)
+            keys = read_public_keys(args[key_index], uid)
             with tempfile.NamedTemporaryFile(prefix="vm-bhyve-key-", dir="/tmp") as key:
                 key.write(keys)
                 key.flush()
-                args[3] = key.name
+                args[key_index] = key.name
                 return subprocess.run([VM_PATH, *args], env=environment).returncode
         except (OSError, ValueError) as error:
             print(str(error), file=sys.stderr)

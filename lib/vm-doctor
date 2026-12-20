@@ -1,0 +1,145 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+doctor::row(){
+    util::table_row "${_tsv}" "%-24s %-8s %s\n" "$@"
+}
+
+doctor::module(){
+    local _module="$1" _detail="$2"
+    if kldstat -qm "${_module}" 2>/dev/null; then
+        doctor::row "${_module}" OK loaded
+    elif kldstat -qn "${_module}" 2>/dev/null; then
+        doctor::row "${_module}" ERROR "loaded but not initialized; ${_detail}"
+    elif [ -r "/boot/kernel/${_module}.ko" ] || [ -r "/boot/modules/${_module}.ko" ]; then
+        doctor::row "${_module}" WARN "available but not loaded; ${_detail}"
+    else
+        doctor::row "${_module}" WARN "module not detected; ${_detail}"
+    fi
+}
+
+doctor::guest(){
+    local _guest="$1" _config="$2" _disk _device _switch _switches _loader _cpu _memory _num=0 _bad=""
+    config::load "${_config}"
+    config::get "_loader" loader "" || true
+    config::get "_cpu" cpu "" || true
+    config::get "_memory" memory "" || true
+    [ -n "${_loader}" ] && [ -n "${_cpu}" ] && [ -n "${_memory}" ] || _bad="missing loader, cpu or memory; "
+    case "${VM_HOST_ARCH}:${_loader}" in
+        arm64:uboot|aarch64:uboot|amd64:uefi*|amd64:bhyveload|amd64:grub|x86_64:uefi*|x86_64:bhyveload|x86_64:grub) ;;
+        *) _bad="${_bad}check loader ${_loader:-missing} for this architecture; " ;;
+    esac
+    while config::get "_disk" "disk${_num}_name"; do
+        config::get "_device" "disk${_num}_dev" file || true
+        case "${_device}" in
+            file)
+                if [ ! -e "${VM_DS_PATH}/${_guest}/${_disk}" ] &&
+                    ! { [ "${_disk}" = seed.iso ] && [ -d "${VM_DS_PATH}/${_guest}/.cloud-init" ]; }; then
+                    _bad="${_bad}missing disk ${_disk}; "
+                fi ;;
+            zvol|sparse-zvol) [ -e "/dev/zvol/${VM_DS_ZFS_DATASET}/${_guest}/${_disk}" ] || _bad="${_bad}missing zvol ${_disk}; " ;;
+        esac
+        _num=$((_num + 1))
+    done
+    _num=0
+    while config::get "_switch" "network${_num}_switch"; do
+        config::core::get "_switches" switch_list "" || true
+        util::contains_word "${_switches}" "${_switch}" || _bad="${_bad}unknown switch ${_switch}; "
+        _num=$((_num + 1))
+    done
+    config::get "_device" tpm no || true
+    if [ "${_device}" = swtpm ] && ! command -v swtpm >/dev/null 2>&1; then _bad="${_bad}swtpm missing; "; fi
+    if config::yesno uefi_vars && [ ! -r "${VM_DS_PATH}/${_guest}/uefi-vars.fd" ] && [ ! -r /usr/local/share/uefi-firmware/BHYVE_UEFI_VARS.fd ]; then
+        _bad="${_bad}UEFI variables firmware missing; "
+    fi
+    if [ -n "${_bad}" ]; then doctor::row "Guest ${_guest}" WARN "${_bad%'; '}"; else doctor::row "Guest ${_guest}" OK "${_loader}, ${_cpu} vCPU, ${_memory}"; fi
+}
+
+# Work before the normal CLI initialization, including on a host where vmm
+# cannot be loaded or vm_dir is misconfigured. Every check is read-only.
+doctor::run(){
+    local _tsv _path="${vm_dir}" _tool _firmware _dataset _switches _memory _spec _guest _config
+    [ "$1" = "-J" ] && { util::json_output doctor::run -T; return $?; }
+    [ "$1" = "-T" ] && _tsv=1
+    [ "$#" -le 1 ] && { [ "$#" -eq 0 ] || [ -n "${_tsv}" ]; } || help::show doctor 1
+    doctor::row CHECK STATUS DETAILS
+    case "${VM_HOST_ARCH}" in
+        amd64|x86_64) _firmware=/usr/local/share/uefi-firmware/BHYVE_UEFI.fd ;;
+        arm64|aarch64) _firmware=/usr/local/share/u-boot/u-boot-bhyve-arm64/u-boot.bin ;;
+        *) doctor::row Architecture ERROR "unsupported: ${VM_HOST_ARCH}" ;;
+    esac
+    doctor::row Host INFO "$(uname -srm)"
+    _memory=$(sysctl -n hw.physmem 2>/dev/null) || _memory="unknown"
+    doctor::row Memory INFO "${_memory} bytes"
+    if [ "$(id -u)" -eq 0 ]; then doctor::row Privileges OK root; else doctor::row Privileges WARN "run as root for full hardware diagnostics"; fi
+    if util::yesno "${vm_enable}"; then doctor::row vm_enable OK enabled; else doctor::row vm_enable ERROR "set vm_enable=YES in rc.conf"; fi
+    for _tool in bhyve bhyvectl pciconf makefs jail jls; do
+        if command -v "${_tool}" >/dev/null 2>&1; then doctor::row "${_tool}" OK available; else doctor::row "${_tool}" ERROR missing; fi
+    done
+    doctor::module vmm "check firmware virtualization settings"
+    doctor::module nmdm "needed for serial consoles"
+    doctor::module if_bridge "needed for standard virtual switches"
+    doctor::module "$(util::tap_module)" "needed for tap networking"
+    if [ -n "${_firmware}" ] && [ -r "${_firmware}" ]; then
+        doctor::row Firmware OK "${_firmware}"
+    else
+        doctor::row Firmware WARN "missing ${_firmware:-boot ROM}; install bhyve firmware for the host architecture"
+    fi
+    if ( vm_disable_host_checks=no; util::check_bhyve_iommu ) >/dev/null 2>&1; then
+        doctor::row IOMMU OK "VT-d/AMD-Vi detected"
+    else
+        doctor::row IOMMU WARN "PCI passthrough support could not be confirmed"
+    fi
+    case "${_path}" in
+        zfs:*)
+            _dataset="${_path#*:}"
+            _path=$(zfs get -H -o value mountpoint "${_dataset}" 2>/dev/null) || _path=""
+            if [ "$(zfs get -H -o value mounted "${_dataset}" 2>/dev/null)" = yes ]; then
+                doctor::row ZFS OK "${_dataset} mounted at ${_path}"
+            else
+                doctor::row ZFS ERROR "${_dataset} is unavailable or not mounted"
+                _path=""
+            fi ;;
+        *) doctor::row ZFS INFO "default datastore is file-backed" ;;
+    esac
+    if [ -n "${_path}" ] && [ -d "${_path}" ]; then
+        doctor::row Datastore OK "${_path} ($(df -k "${_path}" 2>/dev/null | awk 'NR==2 {print $4 " KiB free"}'))"
+        if [ -r "${_path}/.templates/default.conf" ]; then doctor::row Templates OK "default template installed"; else doctor::row Templates WARN "run vm init to seed default template"; fi
+        _switches=$(sed -n 's/^switch_list="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${_path}/.config/system.conf" 2>/dev/null) || _switches=""
+        if [ -n "${_switches}" ]; then doctor::row Switches OK "${_switches}"; else doctor::row Switches WARN "no configured virtual switches found"; fi
+        ( vm_dir="${_path}"; config::core::load_readonly; datastore::load
+          if [ -n "${_dataset}" ]; then VM_ZFS=1; VM_ZFS_DATASET="${_dataset}"; fi
+          for _tool in ${VM_DATASTORE_LIST}; do
+              if datastore::get "${_tool}" && [ -d "${VM_DS_PATH}" ]; then
+                  doctor::row "Storage ${_tool}" OK "${VM_DS_PATH}"
+                  for _config in "${VM_DS_PATH}"/*/*.conf; do
+                      [ -f "${_config}" ] || continue
+                      _guest="${_config%/*}"; _guest="${_guest##*/}"
+                      [ "${_config##*/}" = "${_guest}.conf" ] || continue
+                      doctor::guest "${_guest}" "${_config}"
+                  done
+              else
+                  config::core::get "_spec" "path_${_tool}" "" || true
+                  case "${_spec}" in
+                      iso:*|img:*) if [ -d "${_spec#*:}" ]; then doctor::row "Storage ${_tool}" OK "${_spec}"; else doctor::row "Storage ${_tool}" WARN "unavailable image store ${_spec}"; fi ;;
+                      *) doctor::row "Storage ${_tool}" WARN "unavailable guest datastore" ;;
+                  esac
+              fi
+          done )
+    else
+        doctor::row Datastore ERROR "set a mounted vm_dir in rc.conf"
+    fi
+    for _tool in qemu-img swtpm krdc moonlight ssh; do
+        if command -v "${_tool}" >/dev/null 2>&1 || { [ "${_tool}" = moonlight ] && command -v moonlight-qt >/dev/null 2>&1; }; then
+            doctor::row "${_tool}" OK available
+        else
+            doctor::row "${_tool}" WARN "optional cloud, TPM, console, streaming or backup dependency"
+        fi
+    done
+    if [ "$(sysctl -n net.link.tap.up_on_open 2>/dev/null)" = 1 ]; then
+        doctor::row Networking OK "tap interfaces brought up on open"
+    else
+        doctor::row Networking WARN "tap.up_on_open is not enabled; run vm init"
+    fi
+    return 0
+}
