@@ -16,7 +16,7 @@ vm::run(){
     local _guest_support _uefi _firmware _uuid _debug _hostbridge _fwcfg _loader
     local _opts _devices _slot _bus=0 _maxslots=31 _install_slot _func=0 _taplist _exit _passdev
     local _com _comports _comstring _logpath="/dev/null" _run=1
-    local _bhyve_options _action
+    local _bhyve_options _action _tpm_ready _tpm_started
 
     cmd::parse_args "$@"
     shift $?
@@ -206,6 +206,14 @@ vm::run(){
         # run any prestart script while guest is fully down
         vm::prestart
 
+        # swtpm, when this guest asked for it. A guest reboot keeps the
+        # same swtpm process. Stopping the guest stops it.
+        if ! vm::tpm_prepare; then
+            util::log "guest" "${_name}" "fatal; tpm setup failed"
+            _exit=15
+            break
+        fi
+
         # add install iso or disk image
         if [ -n "${_iso}" ]; then
             if echo "${_iso}" | grep -iqs '.iso$'; then
@@ -306,6 +314,8 @@ vm::run(){
     done
     fi
 
+    vm::tpm_stop
+
     # destroy taps
     for _devices in ${_taplist}; do
         util::log "guest" "${_name}" "destroying network device ${_devices}"
@@ -372,6 +382,118 @@ vm::uboot(){
 
     _opts="${_opts} -o bootrom=${_bootrom}"
     _firmware="yes"
+}
+
+# Start swtpm and add -l tpm,swtpm,<socket> to _opts.
+# tpm=no (the default) does nothing. tpm=swtpm needs a UEFI guest,
+# uefi_vars=yes, and the swtpm package. The first start clears TPM
+# state. A later start keeps it. bhyve on 14.3 through 15.2 does not
+# send CMD_INIT, so a guest reboot inside one run keeps the same PCRs.
+#
+# @modifies _opts _tpm_ready _tpm_started
+# @return 0 when tpm is off or swtpm is ready, 1 on a bad setting
+#
+vm::tpm_prepare(){
+    local _mode _dir _sock _pidfile _flags _i
+
+    [ "${_tpm_ready}" = "1" ] && return 0
+
+    config::get "_mode" "tpm" "no" || true
+    case "${_mode}" in
+        no|none|"") return 0 ;;
+        swtpm) ;;
+        *)
+            util::log "guest" "${_name}" "fatal; tpm=${_mode} is not supported (use swtpm or no)"
+            return 1
+            ;;
+    esac
+
+    case "${_loader}" in
+        uefi|uefi-*) ;;
+        *)
+            util::log "guest" "${_name}" "fatal; tpm=swtpm needs loader=uefi"
+            return 1
+            ;;
+    esac
+
+    if ! config::yesno "uefi_vars"; then
+        util::log "guest" "${_name}" "fatal; tpm=swtpm needs uefi_vars=yes"
+        return 1
+    fi
+
+    _dir="${VM_DS_PATH}/${_name}/swtpm"
+    _sock="${_dir}/tpm.sock"
+    _pidfile="${_dir}/swtpm.pid"
+    mkdir -p "${_dir}" || return 1
+
+    if [ -f "${_dir}/tpm2-00.permall" ]; then
+        _flags="not-need-init,startup-state"
+    else
+        _flags="not-need-init,startup-clear"
+    fi
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        echo "${_flags} ${_sock}" >> "${VM_TEST_ROOT}/swtpm.log"
+        _opts="${_opts} -l tpm,swtpm,${_sock}"
+        _tpm_ready=1
+        _tpm_started=1
+        return 0
+    fi
+
+    if ! which swtpm >/dev/null 2>&1; then
+        util::log "guest" "${_name}" "fatal; swtpm is not installed (pkg install swtpm), or set tpm=no"
+        return 1
+    fi
+
+    rm -f "${_sock}"
+    swtpm socket --tpm2 \
+        --tpmstate "dir=${_dir}" \
+        --server "type=unixio,path=${_sock}" \
+        --pid "file=${_pidfile}" \
+        --log "file=${_dir}/swtpm.log" \
+        --flags "${_flags}" \
+        --daemon || {
+        util::log "guest" "${_name}" "fatal; swtpm did not start"
+        return 1
+    }
+    _tpm_started=1
+
+    _i=0
+    while [ ! -S "${_sock}" ]; do
+        _i=$((_i + 1))
+        if [ "${_i}" -gt 50 ]; then
+            util::log "guest" "${_name}" "fatal; swtpm did not open ${_sock}"
+            vm::tpm_stop
+            return 1
+        fi
+        sleep 0.1
+    done
+
+    _opts="${_opts} -l tpm,swtpm,${_sock}"
+    _tpm_ready=1
+    return 0
+}
+
+# Stop the swtpm this run started. State files are kept.
+#
+vm::tpm_stop(){
+    local _pidfile _pid
+
+    [ "${_tpm_started}" = "1" ] || return 0
+    [ -n "${_name}" ] || return 0
+    [ -n "${VM_DS_PATH}" ] || return 0
+
+    _pidfile="${VM_DS_PATH}/${_name}/swtpm/swtpm.pid"
+    if [ -z "${VM_TEST_ROOT}" ] && [ -f "${_pidfile}" ]; then
+        _pid=$(cat "${_pidfile}")
+        if [ -n "${_pid}" ]; then
+            kill "${_pid}" >/dev/null 2>&1 || true
+        fi
+        rm -f "${_pidfile}" "${VM_DS_PATH}/${_name}/swtpm/tpm.sock"
+    fi
+    _tpm_started=
+    _tpm_ready=
+    return 0
 }
 
 # creates options to use a uefi bootrom

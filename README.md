@@ -17,7 +17,7 @@ Some of the main features include:
 * Multiple datastores
 * VNC graphics & tmux support (1.1+ only. See wiki for instructions)
 * PCI group checks, exclusive device ownership, and workspace profiles
-* Guest install catalog with the current image for CachyOS, Arch, Fedora, Bazzite, Tails, Windows 11, and openSUSE
+* Guest install catalog for FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, Ubuntu, CachyOS, Arch, Fedora, Bazzite, Tails, Windows 11, and openSUSE. `vm os versions` reads the current release from each upstream
 * Dependency free[[*](#optional-dependencies)]
 
 ### Optional dependencies
@@ -55,10 +55,9 @@ See the sections below for more in-depth details.
     6. cp /usr/local/share/examples/vm-bhyve/* /mountpoint/for/pool/vm/.templates/
     7. vm switch create public
     8. vm switch add public em0
-    9. vm iso https://download.freebsd.org/ftp/releases/ISO-IMAGES/14.3/FreeBSD-14.3-RELEASE-amd64-bootonly.iso
-    10. vm create myguest
-    11. vm install [-f] myguest FreeBSD-14.3-RELEASE-amd64-bootonly.iso
-    12. vm console myguest
+    9. vm os fetch freebsd
+    10. vm os install freebsd myguest
+    11. vm console myguest
 
 - [ ] Line 1
 Install vm-bhyve
@@ -82,14 +81,10 @@ Create a virtual switch called 'public' and attach your network interface to it.
 Replace `em0` with whatever interface connects your machine to the network.
 
 - [ ] Line 9
-Download a copy of FreeBSD from the ftp site.
+Fetch the current FreeBSD RELEASE installer. `vm os fetch freebsd` asks the FreeBSD download site for the newest numbered RELEASE, stores the bootonly ISO, and checks the published SHA256. A CURRENT snapshot lives in a different directory and is not the file this command selects.
 
-- [ ] Lines 10-12
-Create a new guest using the `default.conf` template, run the installer and
-then connect to its console. At this point proceed through the installation
-as normal. By specifying the `-f` option before the install command, the guest
-will run directly on your terminal so the `console` command is not required. (Bear
-in mind that you won't get back to your terminal until the guest is fully shutdown)
+- [ ] Lines 10-11
+Create `myguest` from the `freebsd` template and boot the installer, then connect to its console. `vm os install` creates the guest when it does not already exist. The template uses bhyveload. Proceed through the installation as usual. Leave the console with ~ and Ctrl-D.
 
 ## Install
 
@@ -177,6 +172,13 @@ Obviously you will need to replace em0 here with the correct interface name on y
 
     # vm switch add public em0
 
+FreeBSD 15 loads a bridge only when the bridge modules are loaded. `ifconfig -C` lists the cloners that are available. Add these lines to `/boot/loader.conf` and reboot so `vm switch add` can create the bridge:
+
+    if_bridge_load="YES"
+    bridgestp_load="YES"
+
+FreeBSD 15 warns when a member interface such as em0 still has an IP address. Put the host address on the bridge with `vm switch address public 192.0.2.10/24` once another login path reaches the machine.
+
 If you want guest traffic to be on a specific VLAN when leaving the host, specify a vlan number. To turn
 off vlans, just set the vlan number to 0:
 
@@ -197,19 +199,21 @@ Use one of the following command to create a new virtual machine:
 The first example uses the default.conf template, and will create a 20GB disk image. The second
 example specifies the templatename.conf template, and tells vm-bhyve to create a 50GB disk.
 
-You will need an ISO to install the guest with, so download one using the iso command:
+The guest catalog installs the current FreeBSD RELEASE. `vm os show freebsd` prints the address and checksum before anything is downloaded.
 
-    # vm iso https://download.freebsd.org/ftp/releases/ISO-IMAGES/14.3/FreeBSD-14.3-RELEASE-amd64-disc1.iso
-
-To start a guest install, run the following command. vm-bhyve will run the machine in the background,
-so use the console command to connect to it and finish installation.
-
-    # vm install testvm FreeBSD-14.3-RELEASE-amd64-disc1.iso
+    # vm os fetch freebsd
+    # vm os install freebsd testvm
     # vm console testvm
 
-You can also specify the foreground option to run the guest directly on your terminal:
+`vm os install` creates the guest from the `freebsd` template when that guest does not exist. It downloads the bootonly ISO when the ISO store does not already have a matching file, then starts the installer in the background. The other catalog names take the same two commands. See [Guest operating systems](#guest-operating-systems).
 
-    # vm install -f testvm FreeBSD-14.3-RELEASE-amd64-disc1.iso
+To install from an ISO you downloaded yourself, store it with `vm iso` and pass the filename:
+
+    # vm iso <url>
+    # vm install testvm <filename.iso>
+    # vm console testvm
+
+`vm install -f` runs that guest on your terminal. You get the shell back when the guest shuts down.
 
 Once installation has finished, you can reboot the guest from inside the console and it will boot up into
 the new OS (assuming installation was successful). Further reboots will work as expected and
@@ -269,7 +273,7 @@ To use this feature you'll need install qemu-tools package:
 
     # pkg install qemu-tools
 
-To launch FreeBSD using official cloud image:
+To launch FreeBSD using an official cloud image, name the image yourself. Installer ISOs are in [Guest operating systems](#guest-operating-systems).
 
     # vm img https://download.freebsd.org/ftp/releases/VM-IMAGES/14.3-RELEASE/amd64/Latest/FreeBSD-14.3-RELEASE-amd64.raw.xz
     # vm create -t freebsd-zvol -i FreeBSD-14.3-RELEASE-amd64.raw freebsd-cloud
@@ -383,18 +387,56 @@ The gaming guest's picture comes from the GPU's own outputs. `display_hook` in t
 
 ## Guest operating systems
 
-`vm os` lists install images for CachyOS, Arch Linux, Fedora Workstation, Bazzite, Bazzite with NVIDIA drivers, Tails, Windows 11, openSUSE Tumbleweed, and openSUSE Leap. `vm os list` stays on this machine. `vm os versions` asks each project for the current image. `vm os fetch <name>` downloads it into the ISO store and checks the published checksum. `vm os install <name> [guest]` creates the guest when it is missing and boots the installer. `vm os menu` is the same set of choices in `bsddialog` or `dialog` when one of those is installed and the output is a terminal.
+The install list is FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, Ubuntu, CachyOS, Arch, Fedora, Bazzite, Bazzite with NVIDIA drivers, Tails, Windows 11, openSUSE Tumbleweed, and openSUSE Leap. `vm os list` prints it with no network. `vm os versions` asks each upstream for the current image. `vm os fetch <name>` downloads that image into the ISO store and checks the published checksum. `vm os install <name> [guest]` creates the guest when it is missing and boots the installer.
 
 ```
-vm os
+vm os list
 vm os versions
+vm os show freebsd
+vm os fetch freebsd
+vm os install freebsd myguest
 vm os fetch cachyos
 vm os install cachyos cachyos
 ```
 
-Windows 11 is on the list as the version named on Microsoft's download page. Microsoft creates the download link in the browser, so `vm os fetch windows11` prints that page and waits for the x64 ISO to be saved as `$vm_dir/.iso/windows11.iso`. The installer asks for TPM 2.0 and Secure Boot, which this tool does not provide.
+`vm os menu` is the same set of choices in `bsddialog` or `dialog` when one of those is installed and standard output is a terminal. The pictures below are the text interface, captured from `vm os list`, `vm os versions`, and `vm os show` on 2026-12-20. Long notes are wrapped to the window. This host had neither dialog program, so the menu itself is not pictured. The versions move when the upstreams publish a new image. Run `vm os versions` again for the current set.
+
+![vm os list](docs/images/os-list.png)
+
+![vm os versions](docs/images/os-versions.png)
+
+![vm os show freebsd](docs/images/os-show-freebsd.png)
+
+![vm os show midnightbsd](docs/images/os-show-midnightbsd.png)
+
+![vm os show cachyos](docs/images/os-show-cachyos.png)
+
+The `override` line follows `$vm_dir`. The captures above used `/vm`.
+
+| id | What `vm os fetch` stores | Disk | CPU | Memory |
+| --- | --- | --- | --- | --- |
+| `freebsd` | Newest RELEASE bootonly ISO. A CURRENT snapshot is a different directory. The guest boots with bhyveload. | 32G | 2 | 2G |
+| `openbsd` | Newest release `installXX.iso`. The template turns the graphical console on for the installer. | 20G | 2 | 2G |
+| `netbsd` | Newest numbered amd64 ISO. The guest boots with UEFI and an nvme disk. Checksums are MD5. | 20G | 2 | 2G |
+| `dragonfly` | Newest release ISO. The installer needs an ahci disk and a graphical console. HAMMER wants 4G. | 40G | 2 | 4G |
+| `midnightbsd` | Newest numbered bootonly ISO. The guest boots with UEFI. | 32G | 2 | 2G |
+| `debian` | Current stable amd64 netinst. UEFI. | 32G | 2 | 2G |
+| `ubuntu` | Newest supported LTS live-server image. A published point release wins over the base image. UEFI. | 32G | 2 | 2G |
+| `cachyos` | Newest desktop ISO. After install, `linux-gpu` or `vm profile apply gaming` is the NVIDIA handoff. | 64G | 4 | 8G |
+| `arch` | Current Arch install ISO. UEFI. | 20G | 2 | 2G |
+| `fedora` | Current Fedora Workstation live ISO. | 40G | 2 | 4G |
+| `bazzite` | Stable desktop live ISO for AMD and Intel. | 64G | 4 | 8G |
+| `bazzite-nvidia` | Stable nvidia-open live ISO, for a guest that will receive an NVIDIA card. | 64G | 4 | 8G |
+| `tails` | Stable image from the official Tails feed. | 16G | 2 | 4G |
+| `windows11` | No download. Save the x64 ISO yourself. The catalog name for that page is 26H2. | 64G | 4 | 8G |
+| `opensuse` | Current Tumbleweed DVD snapshot. | 40G | 2 | 4G |
+| `opensuse-leap` | Current Leap offline x86_64 installer. The version is read from the mirror. | 40G | 2 | 4G |
+
+Windows 11 is the version named on Microsoft's download page. Microsoft creates the download link in the browser, so `vm os fetch windows11` prints that page and looks for an x64 ISO already saved as `$vm_dir/.iso/windows11.iso` (also `Win11*.iso` or `Windows11*.iso`). The windows11 template starts swtpm for TPM 2.0. Install that package first (`pkg install swtpm`). The template sets `uefi_vars="yes"`, which the firmware needs in order to keep its variables. Secure Boot keys are the ones shipped in the bhyve UEFI firmware. This tool does not enroll Microsoft keys. A guest reboot keeps the same swtpm process, so the TPM state survives that reboot. A later start loads the saved TPM state. BitLocker can still ask for a recovery key.
 
 Tails is fetched from the official feed. A Tails guest is visible to the host. The amnesic path is a USB stick.
+
+MidnightBSD is the newest numbered bootonly ISO from the discovery mirror. The guest boots with UEFI. The sample templates `legacy-alpine`, `legacy-debian`, `legacy-ubuntu`, `legacy-gentoo`, and `legacy-arch` boot with Grub and are the old examples. Catalog Debian, Ubuntu, Arch, NetBSD, and MidnightBSD boot with UEFI.
 
 A file at `$vm_dir/.config/os/<name>.conf` replaces settings for that name. A new file there is another operating system. The built-in catalog is read on each run, so a later vm-bhyve update can change an upstream address. The override file keeps only the keys you set.
 
@@ -409,6 +451,16 @@ disk=40G
 cpu=2
 memory=4G
 ```
+
+### Vulkan and Proton
+
+Proton and the Vulkan drivers inside a Linux guest are updated by that guest after installation. Steam updates Proton. CachyOS and Arch update packages with `pacman`. Bazzite updates with `rpm-ostree`. `vm os fetch` stores the current installer and checks the checksum published for that file. Run it again when you want a newer install image. The running guest keeps its own packages current after that.
+
+Vulkan for a program on the FreeBSD desktop, including llama.cpp, comes from FreeBSD packages: the NVIDIA driver or `graphics/drm-kmod`, and the Vulkan loader. `pkg` updates that stack.
+
+A current guest ISO leaves the FreeBSD bhyve passthrough gaps in place. On stock 15.x those include No Snoop together with the BAR0 config mirror, the hypervisor CPUID check in the NVIDIA Linux driver, the Blackwell GSP reboot hang ("unexpected WPR2 already up"), and PCI config being snapshotted before FLR finishes. IRQ delivery for passthrough is fixed in 14 and 15. Display passthrough is behind compute passthrough. The catalog does not patch the kernel. Passing an NVIDIA GPU through to a Linux guest is usable where that guest already survives it, and it is not a promise for every card.
+
+The windows11 swtpm process is a guest TPM. It leaves those PCI gaps as they are. A headless compute guest can blacklist `nvidia_drm` and `nvidia_modeset` inside Linux. The comments in the `linux-gpu` template give that file. A gaming guest that drives a monitor keeps those modules. Forced poweroff while the guest driver is loaded can leave the Blackwell GSP firmware running.
 
 ## Autocomplete
 

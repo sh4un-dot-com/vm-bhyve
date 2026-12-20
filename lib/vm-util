@@ -2,6 +2,61 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # SPDX-FileCopyrightText: 2016 Matt Churchyard <churchers@gmail.com>
 
+# FreeBSD osreldate for feature gates.
+# MidnightBSD uname -K is __MidnightBSD_version (401004 on 4.1).
+# That number is larger than 1400000, so a FreeBSD 14 comparison
+# would treat MidnightBSD as newer than FreeBSD 14.
+# 4.0 and later follow 13-stable. 1302000 is after the tap merge
+# (1300029) and before the FreeBSD 14 and 15 gates.
+# Older MidnightBSD follows 12.4.
+#
+# @param string _raw uname -K value; empty reads uname -K
+# @param string _os uname -s value; empty reads uname -s
+# @print FreeBSD osreldate
+util::freebsd_osreldate(){
+    local _raw="${1:-}"
+    local _os="${2:-}"
+
+    if [ -z "${_raw}" ]; then
+        _raw=$(uname -K 2>/dev/null || echo 0)
+    fi
+    if [ -z "${_os}" ]; then
+        _os=$(uname -s 2>/dev/null || echo "")
+    fi
+
+    if [ "${_os}" = "MidnightBSD" ]; then
+        if [ "${_raw}" -ge 400000 ]; then
+            printf '%s\n' "1302000"
+        else
+            printf '%s\n' "1204000"
+        fi
+        return 0
+    fi
+
+    printf '%s\n' "${_raw}"
+    return 0
+}
+
+# tap(4) module name for this host.
+# tun and tap were unified in r347241. 1300029 is the closest osreldate.
+# VERSION_BSD is the translated value from vm-base when that file ran.
+#
+# @print if_tuntap or if_tap
+util::tap_module(){
+    local _kver="${VERSION_BSD:-}"
+
+    if [ -z "${_kver}" ]; then
+        _kver=$(uname -K 2>/dev/null || echo 0)
+    fi
+
+    if [ "${_kver}" -ge 1300029 ]; then
+        printf '%s\n' "if_tuntap"
+    else
+        printf '%s\n' "if_tap"
+    fi
+    return 0
+}
+
 # make sure we have the right environment
 #
 util::setup(){
@@ -9,11 +64,7 @@ util::setup(){
     util::load_module "if_bridge"
 
     # tap(4) & tun(4) were unified in r347241, this is closest ABI bump
-    if [ `uname -K` -ge 1300029 ]; then
-        util::load_module "if_tuntap"
-    else
-        util::load_module "if_tap"
-    fi
+    util::load_module "$(util::tap_module)"
 
     sysctl net.link.tap.up_on_open=1 >/dev/null 2>&1
 

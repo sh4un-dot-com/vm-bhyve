@@ -155,7 +155,9 @@ os::ids(){
     _dir=$(os::builtin_dir) || return 1
     _udir=$(os::user_dir 2>/dev/null) || _udir=""
 
-    for _id in cachyos arch fedora bazzite bazzite-nvidia tails windows11 opensuse opensuse-leap; do
+    for _id in freebsd openbsd netbsd dragonfly midnightbsd debian ubuntu \
+        cachyos arch fedora bazzite bazzite-nvidia tails windows11 \
+        opensuse opensuse-leap; do
         if [ -f "${_dir}/${_id}.conf" ] || { [ -n "${_udir}" ] && [ -f "${_udir}/${_id}.conf" ]; }; then
             printf '%s\n' "${_id}"
             _seen="${_seen}${_id} "
@@ -238,6 +240,8 @@ os::read_sum(){
         set -- ${_line}
         for _word in "$@"; do
             _word=${_word#\*}
+            _word=${_word#\(}
+            _word=${_word%\)}
             case "${_word}" in
                 *[!0-9A-Fa-f]*)
                     case "${_word}" in
@@ -300,6 +304,441 @@ os::attach_sum(){
         128) : "${OS_SUM_KIND:=sha512}" ;;
         *)   : "${OS_SUM_KIND:=sha256}" ;;
     esac
+    return 0
+}
+
+# True when the first dotted version is newer than the second.
+# An empty second version is older than any real version.
+#
+os::ver_gt(){
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        n = split(a, A, ".")
+        m = split(b, B, ".")
+        if (n > m) c = n; else c = m
+        for (i = 1; i <= c; i++) {
+            x = A[i] + 0
+            y = B[i] + 0
+            if (x > y) exit 0
+            if (x < y) exit 1
+        }
+        exit 1
+    }'
+}
+
+# First dotted number in a name. x86_64 is not a version; 6.4.2 and 26.04.1 are.
+#
+os::ver_in_name(){
+    local _vers
+
+    _vers=$(printf '%s\n' "$1" | grep -oE '[0-9]+(\.[0-9]+)+' || true)
+    printf '%s\n' "${_vers}" | sed -n '1p'
+}
+
+# Newer of two versions. When the numbers tie, the one with more
+# components wins, so 4.1.0 is chosen over 4.1.
+#
+os::ver_better(){
+    local _a="$1" _b="$2" _na _nb
+
+    if [ -z "${_a}" ]; then
+        printf '%s\n' "${_b}"
+        return 0
+    fi
+    if os::ver_gt "${_b}" "${_a}"; then
+        printf '%s\n' "${_b}"
+        return 0
+    fi
+    if os::ver_gt "${_a}" "${_b}"; then
+        printf '%s\n' "${_a}"
+        return 0
+    fi
+    _na=$(printf '%s' "${_a}" | awk -F. '{print NF}')
+    _nb=$(printf '%s' "${_b}" | awk -F. '{print NF}')
+    if [ "${_nb}" -gt "${_na}" ]; then
+        printf '%s\n' "${_b}"
+    else
+        printf '%s\n' "${_a}"
+    fi
+    return 0
+}
+
+# Highest dotted version on stdin, one version per line.
+#
+os::best_version(){
+    local _v _best=""
+
+    while IFS= read -r _v || [ -n "${_v}" ]; do
+        [ -n "${_v}" ] || continue
+        if [ -z "${_best}" ] || os::ver_gt "${_v}" "${_best}"; then
+            _best="${_v}"
+        fi
+    done
+    [ -n "${_best}" ] || return 1
+    printf '%s\n' "${_best}"
+    return 0
+}
+
+# Hash and filename for the newest checksum line whose name matches
+# the shell pattern. Accepts coreutils lines and BSD "ALGO (name) = hash"
+# lines, including a leading * on the filename. MD5 (32), SHA256 (64),
+# and SHA512 (128) are all recognised.
+#
+os::sum_select(){
+    local _file="$1"
+    local _pat="$2"
+    local _line _word _hash _name _ver
+    local _best_hash="" _best_name="" _best_ver=""
+
+    while IFS= read -r _line || [ -n "${_line}" ]; do
+        _hash=""
+        _name=""
+        # shellcheck disable=SC2086
+        set -- ${_line}
+        for _word in "$@"; do
+            _word=${_word#\*}
+            _word=${_word#\(}
+            _word=${_word%\)}
+            case "${_word}" in
+                *[!0-9A-Fa-f]*)
+                    case "${_word}" in
+                        *.iso|*.img) _name="${_word}" ;;
+                    esac
+                    ;;
+                *)
+                    if [ "${#_word}" -eq 32 ] || [ "${#_word}" -eq 64 ] || [ "${#_word}" -eq 128 ]; then
+                        _hash=$(printf '%s' "${_word}" | tr 'A-F' 'a-f')
+                    fi
+                    ;;
+            esac
+        done
+        [ -n "${_hash}" ] && [ -n "${_name}" ] || continue
+        # The pattern is a shell glob supplied by the resolver.
+        # shellcheck disable=SC2254
+        case "${_name}" in
+            ${_pat}) ;;
+            *) continue ;;
+        esac
+        _ver=$(os::ver_in_name "${_name}")
+        if [ -z "${_best_name}" ] || os::ver_gt "${_ver}" "${_best_ver}"; then
+            _best_hash="${_hash}"
+            _best_name="${_name}"
+            _best_ver="${_ver}"
+        fi
+    done < "${_file}"
+
+    [ -n "${_best_hash}" ] || return 1
+    printf '%s\n%s\n' "${_best_hash}" "${_best_name}"
+    return 0
+}
+
+os::take_sum(){
+    local _parsed="$1"
+
+    OS_SHA=$(printf '%s\n' "${_parsed}" | sed -n '1p')
+    OS_FILE=$(printf '%s\n' "${_parsed}" | sed -n '2p')
+    case "${#OS_SHA}" in
+        128) OS_SUM_KIND=sha512 ;;
+        32)  OS_SUM_KIND=md5 ;;
+        *)   OS_SUM_KIND=sha256 ;;
+    esac
+    [ -n "${OS_SHA}" ] && [ -n "${OS_FILE}" ]
+}
+
+# Newest numbered release. CURRENT snapshots are a different directory.
+#
+os::resolve_freebsd(){
+    local _body _base _vers _ver _sum _parsed
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+    _vers=$(grep -oE 'href="[0-9][0-9]*\.[0-9][0-9]*/"' "${_body}" | sed 's/[^0-9.]//g' || true)
+    rm -f "${_body}"
+    _ver=$(printf '%s\n' "${_vers}" | os::best_version) || _ver=""
+    if [ -z "${_ver}" ]; then
+        echo "could not find a FreeBSD release at ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    _base="${OS_INDEX_URL%/}"
+    _sum="${_base}/${_ver}/CHECKSUM.SHA256-FreeBSD-${_ver}-RELEASE-amd64"
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${_sum}" "${_body}"; then
+        rm -f "${_body}"
+        echo "no checksum at ${_sum}" >&2
+        return 1
+    fi
+    _parsed=$(os::sum_select "${_body}" 'FreeBSD-*-amd64-bootonly.iso') || _parsed=""
+    rm -f "${_body}"
+    if [ -z "${_parsed}" ]; then
+        echo "no amd64 bootonly ISO in ${_sum}" >&2
+        return 1
+    fi
+    os::take_sum "${_parsed}" || return 1
+    OS_VERSION="${_ver}"
+    OS_URL="${_base}/${_ver}/${OS_FILE}"
+    return 0
+}
+
+os::resolve_openbsd(){
+    local _body _base _vers _ver _tag _sum _parsed
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+    _vers=$(grep -oE 'href="[0-9][0-9]*\.[0-9][0-9]*/"' "${_body}" | sed 's/[^0-9.]//g' || true)
+    rm -f "${_body}"
+    _ver=$(printf '%s\n' "${_vers}" | os::best_version) || _ver=""
+    if [ -z "${_ver}" ]; then
+        echo "could not find an OpenBSD release at ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    _tag=$(printf '%s' "${_ver}" | tr -d '.')
+    _base="${OS_INDEX_URL%/}"
+    _sum="${_base}/${_ver}/amd64/SHA256"
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${_sum}" "${_body}"; then
+        rm -f "${_body}"
+        echo "no checksum at ${_sum}" >&2
+        return 1
+    fi
+    _parsed=$(os::sum_select "${_body}" "install${_tag}.iso") || _parsed=""
+    rm -f "${_body}"
+    if [ -z "${_parsed}" ]; then
+        echo "no install${_tag}.iso in ${_sum}" >&2
+        return 1
+    fi
+    os::take_sum "${_parsed}" || return 1
+    OS_VERSION="${_ver}"
+    OS_URL="${_base}/${_ver}/amd64/${OS_FILE}"
+    return 0
+}
+
+os::resolve_netbsd(){
+    local _body _base _vers _ver _sum _parsed _name
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+    _vers=$(grep -oE 'href="NetBSD-[0-9][0-9]*\.[0-9][0-9]*/"' "${_body}" | sed 's/.*NetBSD-//; s|["/]||g' || true)
+    rm -f "${_body}"
+    _ver=$(printf '%s\n' "${_vers}" | os::best_version) || _ver=""
+    if [ -z "${_ver}" ]; then
+        echo "could not find a NetBSD release at ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    _base="${OS_INDEX_URL%/}"
+    _name="NetBSD-${_ver}-amd64.iso"
+    _sum="${_base}/images/${_ver}/MD5"
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${_sum}" "${_body}"; then
+        rm -f "${_body}"
+        echo "no checksum at ${_sum}" >&2
+        return 1
+    fi
+    _parsed=$(os::sum_select "${_body}" "${_name}") || _parsed=""
+    rm -f "${_body}"
+    if [ -z "${_parsed}" ]; then
+        echo "no ${_name} in ${_sum}" >&2
+        return 1
+    fi
+    os::take_sum "${_parsed}" || return 1
+    OS_VERSION="${_ver}"
+    OS_URL="${_base}/images/${_ver}/${OS_FILE}"
+    return 0
+}
+
+# The release ISO, not a release candidate and not the compressed copy.
+#
+os::resolve_dragonfly(){
+    local _body _base _names _name _ver _best="" _best_ver="" _parsed
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+    _names=$(grep -oE 'dfly-x86_64-[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*_REL\.iso' "${_body}" || true)
+    rm -f "${_body}"
+    while IFS= read -r _name || [ -n "${_name}" ]; do
+        [ -n "${_name}" ] || continue
+        _ver=$(os::ver_in_name "${_name}")
+        if [ -z "${_best}" ] || os::ver_gt "${_ver}" "${_best_ver}"; then
+            _best="${_name}"
+            _best_ver="${_ver}"
+        fi
+    done << EOF
+${_names}
+EOF
+    if [ -z "${_best}" ]; then
+        echo "could not find a DragonFly release ISO at ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    _base="${OS_INDEX_URL%/}"
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_SUM_URL}" "${_body}"; then
+        rm -f "${_body}"
+        echo "no checksum at ${OS_SUM_URL}" >&2
+        return 1
+    fi
+    _parsed=$(os::sum_select "${_body}" "${_best}") || _parsed=""
+    rm -f "${_body}"
+    if [ -z "${_parsed}" ]; then
+        echo "no checksum for ${_best}" >&2
+        return 1
+    fi
+    os::take_sum "${_parsed}" || return 1
+    OS_VERSION="${_best_ver}"
+    OS_URL="${_base}/${OS_FILE}"
+    return 0
+}
+
+# Newest numbered release under ISO-IMAGES. The bootonly image is
+# preferred. disc1 is the fallback when a release has no bootonly file.
+#
+os::resolve_midnightbsd(){
+    local _body _base _vers _ver _one _best="" _sum _parsed
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+    _vers=$(grep -oE 'href="[0-9][0-9]*\.[0-9][0-9]*(\.[0-9][0-9]*)*/"' "${_body}" | sed 's/[^0-9.]//g' || true)
+    rm -f "${_body}"
+    while IFS= read -r _one || [ -n "${_one}" ]; do
+        [ -n "${_one}" ] || continue
+        _best=$(os::ver_better "${_best}" "${_one}")
+    done << EOF
+${_vers}
+EOF
+    _ver="${_best}"
+    if [ -z "${_ver}" ]; then
+        echo "could not find a MidnightBSD release at ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    _base="${OS_INDEX_URL%/}"
+    _sum="${_base}/${_ver}/CHECKSUM.SHA256"
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${_sum}" "${_body}"; then
+        rm -f "${_body}"
+        echo "no checksum at ${_sum}" >&2
+        return 1
+    fi
+    _parsed=$(os::sum_select "${_body}" 'MidnightBSD-*-amd64-bootonly.iso') || _parsed=""
+    if [ -z "${_parsed}" ]; then
+        _parsed=$(os::sum_select "${_body}" 'MidnightBSD-*-amd64-disc1.iso') || _parsed=""
+    fi
+    rm -f "${_body}"
+    if [ -z "${_parsed}" ]; then
+        echo "no amd64 installer ISO in ${_sum}" >&2
+        return 1
+    fi
+    os::take_sum "${_parsed}" || return 1
+    OS_VERSION="${_ver}"
+    OS_URL="${_base}/${_ver}/${OS_FILE}"
+    return 0
+}
+
+os::resolve_debian(){
+    local _body _parsed _dir
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_SUM_URL}" "${_body}"; then
+        rm -f "${_body}"
+        echo "no checksum at ${OS_SUM_URL}" >&2
+        return 1
+    fi
+    _parsed=$(os::sum_select "${_body}" 'debian-[0-9]*-amd64-netinst.iso') || _parsed=""
+    rm -f "${_body}"
+    if [ -z "${_parsed}" ]; then
+        echo "no Debian amd64 netinst in ${OS_SUM_URL}" >&2
+        return 1
+    fi
+    os::take_sum "${_parsed}" || return 1
+    OS_VERSION=$(os::ver_in_name "${OS_FILE}")
+    [ -n "${OS_VERSION}" ] || OS_VERSION="current"
+    _dir="${OS_ISO_URL%/}"
+    OS_URL="${_dir}/${OS_FILE}"
+    return 0
+}
+
+# Newest supported LTS in Ubuntu's meta-release list. The file is oldest first.
+#
+os::ubuntu_lts(){
+    local _file="$1"
+    local _line _ver="" _sup="" _best=""
+
+    while IFS= read -r _line || [ -n "${_line}" ]; do
+        case "${_line}" in
+            Version:*)
+                _ver="${_line#Version: }"
+                _ver="${_ver%% *}"
+                ;;
+            Supported:*)
+                _sup="${_line#Supported: }"
+                _sup="${_sup%% *}"
+                ;;
+            "")
+                if [ "${_sup}" = "1" ] && [ -n "${_ver}" ]; then
+                    _best="${_ver}"
+                fi
+                _ver=""
+                _sup=""
+                ;;
+        esac
+    done < "${_file}"
+    if [ "${_sup}" = "1" ] && [ -n "${_ver}" ]; then
+        _best="${_ver}"
+    fi
+    [ -n "${_best}" ] || return 1
+    printf '%s\n' "${_best}"
+    return 0
+}
+
+os::resolve_ubuntu(){
+    local _body _ver _series _sum _parsed _dir
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+    _ver=$(os::ubuntu_lts "${_body}") || _ver=""
+    rm -f "${_body}"
+    if [ -z "${_ver}" ]; then
+        echo "could not find a supported Ubuntu LTS at ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+    _series=$(printf '%s\n' "${_ver}" | awk -F. '{print $1 "." $2}')
+    _dir="${OS_ISO_URL%/}"
+    _sum="${_dir}/${_series}/SHA256SUMS"
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${_sum}" "${_body}"; then
+        rm -f "${_body}"
+        echo "no checksum at ${_sum}" >&2
+        return 1
+    fi
+    _parsed=$(os::sum_select "${_body}" 'ubuntu-*-live-server-amd64.iso') || _parsed=""
+    rm -f "${_body}"
+    if [ -z "${_parsed}" ]; then
+        echo "no Ubuntu live server ISO in ${_sum}" >&2
+        return 1
+    fi
+    os::take_sum "${_parsed}" || return 1
+    OS_VERSION=$(os::ver_in_name "${OS_FILE}")
+    [ -n "${OS_VERSION}" ] || OS_VERSION="${_ver}"
+    OS_URL="${_dir}/${_series}/${OS_FILE}"
     return 0
 }
 
@@ -603,6 +1042,13 @@ os::resolve_windows(){
 #
 os::resolve_loaded(){
     case "${OS_RESOLVER}" in
+        freebsd)   os::resolve_freebsd ;;
+        openbsd)   os::resolve_openbsd ;;
+        netbsd)    os::resolve_netbsd ;;
+        dragonfly) os::resolve_dragonfly ;;
+        midnightbsd) os::resolve_midnightbsd ;;
+        debian)    os::resolve_debian ;;
+        ubuntu)    os::resolve_ubuntu ;;
         arch)      os::resolve_arch ;;
         cachyos)   os::resolve_cachyos ;;
         fedora)    os::resolve_fedora ;;
@@ -688,6 +1134,16 @@ os::hash_file(){
                 sha512sum "${_file}" | awk '{print $1}'
             else
                 echo "sha512 is not available" >&2
+                return 1
+            fi
+            ;;
+        md5)
+            if which md5 >/dev/null 2>&1; then
+                md5 -q "${_file}"
+            elif which md5sum >/dev/null 2>&1; then
+                md5sum "${_file}" | awk '{print $1}'
+            else
+                echo "md5 is not available" >&2
                 return 1
             fi
             ;;

@@ -47,11 +47,18 @@ list_err=$(os::list 2>&1 >/dev/null || true)
 [ -z "${list_err}" ] || fail "list touched the network: ${list_err}"
 
 names=$(os::list | awk 'NR>1 {print $1}' | tr '\n' ' ')
-eq "${names}" "cachyos arch fedora bazzite bazzite-nvidia tails windows11 opensuse opensuse-leap " "catalog order"
+eq "${names}" "freebsd openbsd netbsd dragonfly midnightbsd debian ubuntu cachyos arch fedora bazzite bazzite-nvidia tails windows11 opensuse opensuse-leap " "catalog order"
 
 disk_of() {
     os::list | awk -v n="$1" '$1==n {print $3}'
 }
+eq "$(disk_of freebsd)" "32G" "freebsd disk"
+eq "$(disk_of openbsd)" "20G" "openbsd disk"
+eq "$(disk_of netbsd)" "20G" "netbsd disk"
+eq "$(disk_of dragonfly)" "40G" "dragonfly disk"
+eq "$(disk_of midnightbsd)" "32G" "midnightbsd disk"
+eq "$(disk_of debian)" "32G" "debian disk"
+eq "$(disk_of ubuntu)" "32G" "ubuntu disk"
 eq "$(disk_of cachyos)" "64G" "cachyos disk"
 eq "$(disk_of arch)" "20G" "arch disk"
 eq "$(disk_of fedora)" "40G" "fedora disk"
@@ -227,6 +234,160 @@ eq "${OS_FILE}" "Leap-16.1-offline-installer-x86_64.install.iso" "leap file"
 eq "${OS_SHA}" "${leap_sha}" "leap sha"
 eq "${OS_SUM_KIND}" "sha512" "leap sum kind"
 
+FBSD_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+os::load freebsd || fail "load freebsd"
+fbsd_base="${OS_INDEX_URL%/}"
+fix "${OS_INDEX_URL}" << 'EOF'
+<a href="14.4/">14.4</a>
+<a href="14.5/">14.5</a>
+<a href="15.0/">15.0</a>
+<a href="15.2/">15.2</a>
+<a href="../">parent</a>
+EOF
+fix "${fbsd_base}/15.2/CHECKSUM.SHA256-FreeBSD-15.2-RELEASE-amd64" << EOF
+SHA256 (FreeBSD-15.2-RELEASE-amd64-bootonly.iso) = ${FBSD_SHA}
+SHA256 (FreeBSD-15.2-RELEASE-amd64-bootonly.iso.xz) = bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+SHA256 (FreeBSD-15.2-RELEASE-amd64-disc1.iso) = cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+EOF
+os::resolve_loaded || fail "resolve freebsd"
+eq "${OS_VERSION}" "15.2" "freebsd version"
+eq "${OS_FILE}" "FreeBSD-15.2-RELEASE-amd64-bootonly.iso" "freebsd file"
+eq "${OS_URL}" "${fbsd_base}/15.2/FreeBSD-15.2-RELEASE-amd64-bootonly.iso" "freebsd url"
+eq "${OS_SHA}" "${FBSD_SHA}" "freebsd sha"
+eq "${OS_SUM_KIND}" "sha256" "freebsd sum kind"
+
+os::load openbsd || fail "load openbsd"
+obsd_base="${OS_INDEX_URL%/}"
+fix "${OS_INDEX_URL}" << 'EOF'
+<a href="7.9/">7.9</a>
+<a href="8.0/">8.0</a>
+<a href="Changelogs/">logs</a>
+<a href="snapshots/">snap</a>
+EOF
+fix "${obsd_base}/8.0/amd64/SHA256" << 'EOF'
+SHA256 (cd80.iso) = dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+SHA256 (install80.iso) = eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+SHA256 (install80.img) = ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+EOF
+os::resolve_loaded || fail "resolve openbsd"
+eq "${OS_VERSION}" "8.0" "openbsd version"
+eq "${OS_FILE}" "install80.iso" "openbsd file"
+eq "${OS_URL}" "${obsd_base}/8.0/amd64/install80.iso" "openbsd url"
+eq "${OS_SHA}" "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" "openbsd sha"
+
+NBSD_MD5="0123456789abcdef0123456789abcdef"
+os::load netbsd || fail "load netbsd"
+nbsd_base="${OS_INDEX_URL%/}"
+fix "${OS_INDEX_URL}" << 'EOF'
+<a href="NetBSD-9.5/">9.5</a>
+<a href="NetBSD-10.2/">10.2</a>
+<a href="NetBSD-11.1/">11.1</a>
+<a href="NetBSD-archive/">archive</a>
+EOF
+fix "${nbsd_base}/images/11.1/MD5" << EOF
+MD5 (NetBSD-11.1-amd64-dvd.iso) = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+MD5 (NetBSD-11.1-amd64.iso) = ${NBSD_MD5}
+MD5 (NetBSD-11.1-i386.iso) = bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+EOF
+os::resolve_loaded || fail "resolve netbsd"
+eq "${OS_VERSION}" "11.1" "netbsd version"
+eq "${OS_FILE}" "NetBSD-11.1-amd64.iso" "netbsd file"
+eq "${OS_URL}" "${nbsd_base}/images/11.1/NetBSD-11.1-amd64.iso" "netbsd url"
+eq "${OS_SHA}" "${NBSD_MD5}" "netbsd sha"
+eq "${OS_SUM_KIND}" "md5" "netbsd sum kind"
+# NetBSD 11 installs from UEFI. The grub template cannot read that CD.
+grep -q 'loader="uefi"' sample-templates/netbsd.conf || fail "netbsd template loader"
+grep -q 'disk0_type="nvme"' sample-templates/netbsd.conf || fail "netbsd template disk"
+if grep -q 'knetbsd' sample-templates/netbsd.conf; then
+    fail "netbsd template still uses grub"
+fi
+printf '%s' "${OS_NOTES}" | grep -q 'UEFI' || fail "netbsd notes"
+
+os::load dragonfly || fail "load dragonfly"
+dfly_base="${OS_INDEX_URL%/}"
+fix "${OS_INDEX_URL}" << 'EOF'
+<a href="dfly-x86_64-6.4.1_REL.iso">old</a>
+<a href="dfly-x86_64-6.4.2_REL.iso.bz2">packed</a>
+<a href="dfly-x86_64-6.4.2_REL.img">img</a>
+<a href="dfly-x86_64-6.4.2_REL.iso">iso</a>
+<a href="dfly-x86_64-6.0.0_RC1.iso">rc</a>
+EOF
+fix "${OS_SUM_URL}" << 'EOF'
+MD5 (dfly-x86_64-6.4.1_REL.iso) = 44444444444444444444444444444444
+MD5 (dfly-x86_64-6.4.2_REL.iso) = 33333333333333333333333333333333
+MD5 (dfly-x86_64-6.4.2_REL.img) = 55555555555555555555555555555555
+EOF
+os::resolve_loaded || fail "resolve dragonfly"
+eq "${OS_VERSION}" "6.4.2" "dragonfly version"
+eq "${OS_FILE}" "dfly-x86_64-6.4.2_REL.iso" "dragonfly file"
+eq "${OS_URL}" "${dfly_base}/dfly-x86_64-6.4.2_REL.iso" "dragonfly url"
+eq "${OS_SHA}" "33333333333333333333333333333333" "dragonfly sha"
+eq "${OS_SUM_KIND}" "md5" "dragonfly sum kind"
+
+MBSD_SHA="6666666666666666666666666666666666666666666666666666666666666666"
+os::load midnightbsd || fail "load midnightbsd"
+mbsd_base="${OS_INDEX_URL%/}"
+fix "${OS_INDEX_URL}" << 'EOF'
+<a href="4.0/">4.0</a>
+<a href="4.0.9/">4.0.9</a>
+<a href="4.1/">4.1</a>
+<a href="4.1.0/">4.1.0</a>
+<a href="../">parent</a>
+EOF
+fix "${mbsd_base}/4.1.0/CHECKSUM.SHA256" << EOF
+SHA256 (MidnightBSD-4.1.0--amd64-disc1.iso) = 7777777777777777777777777777777777777777777777777777777777777777
+SHA256 (MidnightBSD-4.1.0--amd64-dvd1.iso) = 8888888888888888888888888888888888888888888888888888888888888888
+SHA256 (MidnightBSD-4.1.0--amd64-bootonly.iso) = ${MBSD_SHA}
+SHA256 (MidnightBSD-4.1.0--amd64-memstick.img) = 9999999999999999999999999999999999999999999999999999999999999999
+EOF
+os::resolve_loaded || fail "resolve midnightbsd"
+eq "${OS_VERSION}" "4.1.0" "midnightbsd version"
+eq "${OS_FILE}" "MidnightBSD-4.1.0--amd64-bootonly.iso" "midnightbsd file"
+eq "${OS_URL}" "${mbsd_base}/4.1.0/MidnightBSD-4.1.0--amd64-bootonly.iso" "midnightbsd url"
+eq "${OS_SHA}" "${MBSD_SHA}" "midnightbsd sha"
+eq "${OS_SUM_KIND}" "sha256" "midnightbsd sum kind"
+
+DEB_SHA="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+os::load debian || fail "load debian"
+deb_dir="${OS_ISO_URL%/}"
+fix "${OS_SUM_URL}" << EOF
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  debian-edu-13.8.0-amd64-netinst.iso
+${DEB_SHA}  debian-13.8.0-amd64-netinst.iso
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  debian-mac-13.8.0-amd64-netinst.iso
+EOF
+os::resolve_loaded || fail "resolve debian"
+eq "${OS_VERSION}" "13.8.0" "debian version"
+eq "${OS_FILE}" "debian-13.8.0-amd64-netinst.iso" "debian file"
+eq "${OS_URL}" "${deb_dir}/debian-13.8.0-amd64-netinst.iso" "debian url"
+eq "${OS_SHA}" "${DEB_SHA}" "debian sha"
+
+UBU_SHA="2222222222222222222222222222222222222222222222222222222222222222"
+os::load ubuntu || fail "load ubuntu"
+ubu_dir="${OS_ISO_URL%/}"
+fix "${OS_INDEX_URL}" << 'EOF'
+Dist: jammy
+Version: 22.04.5 LTS
+Supported: 0
+
+Dist: noble
+Version: 24.04.5 LTS
+Supported: 1
+
+Dist: resolute
+Version: 26.04.1 LTS
+Supported: 1
+EOF
+fix "${ubu_dir}/26.04/SHA256SUMS" << EOF
+1111111111111111111111111111111111111111111111111111111111111111 *ubuntu-26.04-live-server-amd64.iso
+${UBU_SHA} *ubuntu-26.04.1-live-server-amd64.iso
+3333333333333333333333333333333333333333333333333333333333333333 *ubuntu-26.04.1-desktop-amd64.iso
+EOF
+os::resolve_loaded || fail "resolve ubuntu"
+eq "${OS_VERSION}" "26.04.1" "ubuntu version"
+eq "${OS_FILE}" "ubuntu-26.04.1-live-server-amd64.iso" "ubuntu file"
+eq "${OS_URL}" "${ubu_dir}/26.04/ubuntu-26.04.1-live-server-amd64.iso" "ubuntu url"
+eq "${OS_SHA}" "${UBU_SHA}" "ubuntu sha"
+
 os::load windows11 || fail "load windows"
 os::resolve_loaded || fail "resolve windows"
 eq "${OS_VERSION}" "26H2" "windows version"
@@ -239,6 +400,13 @@ esac
 ver_of() {
     os::versions | awk -v n="$1" '$1==n {print $2}'
 }
+eq "$(ver_of freebsd)" "15.2" "versions freebsd"
+eq "$(ver_of openbsd)" "8.0" "versions openbsd"
+eq "$(ver_of netbsd)" "11.1" "versions netbsd"
+eq "$(ver_of dragonfly)" "6.4.2" "versions dragonfly"
+eq "$(ver_of midnightbsd)" "4.1.0" "versions midnightbsd"
+eq "$(ver_of debian)" "13.8.0" "versions debian"
+eq "$(ver_of ubuntu)" "26.04.1" "versions ubuntu"
 eq "$(ver_of arch)" "2026.12.01" "versions arch"
 eq "$(ver_of cachyos)" "261123" "versions cachyos"
 eq "$(ver_of fedora)" "45" "versions fedora"

@@ -467,11 +467,12 @@ switch::set_viid(){
 switch::provision(){
     local _switch _mac _type
 
-    config::get "_switch" "network${_num}_switch"
-    config::get "_mac" "network${_num}_mac"
+    config::get "_switch" "network${_num}_switch" || true
+    config::get "_mac" "network${_num}_mac" || true
 
-    # set a static mac if we don't have one
-    [ -z "${_mac}" ] && vm::generate_static_mac
+    # A missing mac stays missing. bhyve assigns one for this boot
+    # and the guest file is left alone. vm create still writes a
+    # stable address through vm::generate_static_mac.
 
     switch::type "_type" "${_switch}"
 

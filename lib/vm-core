@@ -1019,7 +1019,7 @@ core::suspend(){
                 # TODO: convert to function
                 hostname > "${VM_DS_PATH}/${_name}/suspending.lock"
                 bhyvectl --vm=${_name} --suspend="${VM_DS_PATH}/${_name}/${_name}.save" >/dev/null 2>&1
-            elif [ -n "${_loadpind}" ]; then
+            elif [ -n "${_loadpid}" ]; then
                 if util::confirm "Guest ${_name} is in bootloader stage and cannot suspend, do you wish to force exit"; then
                     echo "Killing ${_name}"
                     kill "${_loadpid}"
@@ -1062,17 +1062,35 @@ core::reset(){
 # @param string _name name of the guest
 #
 core::poweroff(){
-    local _name
+    local _name _pid _loadpid
 
     cmd::parse_args "$@"
     shift $?
     _name="$1"
 
     [ -z "${_name}" ] && help::show "poweroff" 1
-    [ ! -e "/dev/vmm/${_name}" ] && util::err "${_name} doesn't appear to be a running virtual machine"
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        [ -e "${VM_TEST_ROOT}/vmm/${_name}" ] || util::err "${_name} doesn't appear to be a running virtual machine"
+    else
+        [ ! -e "/dev/vmm/${_name}" ] && util::err "${_name} doesn't appear to be a running virtual machine"
+    fi
 
     if [ -z "${VM_OPT_FORCE}" ]; then
         util::confirm "Are you sure you want to forcefully poweroff this virtual machine" || exit 0
+    fi
+
+    # bhyveload and grub-bhyve own /dev/vmm before bhyve starts.
+    # force-poweroff fails in that state, and the && chain then skips destroy.
+    _pid=$(pgrep -fx "bhyve: ${_name}")
+    _loadpid=$(pgrep -fl "grub-bhyve|bhyveload" | grep " ${_name}\$" | cut -d' ' -f1)
+
+    if [ -z "${_pid}" ] && [ -n "${_loadpid}" ]; then
+        echo "Killing ${_name}"
+        kill "${_loadpid}"
+        bhyvectl --destroy --vm=${_name} >/dev/null 2>&1
+        core::discard -f "${_name}"
+        return 0
     fi
 
     # remove saved vm state on forceful poweroff

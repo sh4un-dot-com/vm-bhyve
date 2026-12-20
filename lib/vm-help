@@ -450,9 +450,17 @@ fetch     download the image into the ISO store
 install   create the guest when it does not exist, then boot the installer
 menu      the same choices in bsddialog or dialog
 
-Windows 11 is saved by hand from the Microsoft page. This tool does not
-request the short-lived link. Tails in a guest is visible to the host;
-the amnesic path is a USB stick.
+FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, and Ubuntu
+are on the list with the other install images. Each entry asks its
+upstream for the current release. Windows 11 is saved by hand from
+the Microsoft page. This tool does not request the short-lived link.
+The windows11 template starts swtpm for TPM 2.0. Install the swtpm
+package first. Secure Boot keys are the ones in the bhyve UEFI
+firmware. Tails in a guest is visible to the host. The amnesic path
+is a USB stick.
+Steam and the guest package manager update Proton and guest Vulkan.
+pkg updates Vulkan on the FreeBSD host. A newer ISO leaves FreeBSD
+PCI passthrough gaps where they are.
 
 Settings in \$vm_dir/.config/os/<name>.conf replace the built-in values.
 A new file there adds an operating system. Use resolver=static and

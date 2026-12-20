@@ -1257,10 +1257,57 @@ for an image that is only a direct address. The built-in catalog is read
 on each run, so an update of this tool can change an upstream address.
 The override file keeps the keys you set.
 .Pp
+The built-in names are
+.Cm freebsd ,
+.Cm openbsd ,
+.Cm netbsd ,
+.Cm dragonfly ,
+.Cm midnightbsd ,
+.Cm debian ,
+.Cm ubuntu ,
+.Cm cachyos ,
+.Cm arch ,
+.Cm fedora ,
+.Cm bazzite ,
+.Cm bazzite-nvidia ,
+.Cm tails ,
+.Cm windows11 ,
+.Cm opensuse ,
+and
+.Cm opensuse-leap .
+Each of those names asks its upstream for the current release, apart from
+.Cm windows11 .
+The sample templates
+.Pa legacy-alpine ,
+.Pa legacy-debian ,
+.Pa legacy-ubuntu ,
+.Pa legacy-gentoo ,
+and
+.Pa legacy-arch
+boot with Grub.
+The catalog entries for Debian, Ubuntu, Arch, NetBSD, and MidnightBSD boot with UEFI.
+The NetBSD template uses an nvme disk because the install CD does not see virtio disks.
+.Pp
+Steam and the guest package manager update Proton and the guest's Vulkan
+drivers after installation.
+.Xr pkg 8
+updates Vulkan on the FreeBSD host.
+This catalog fetches installer images.
+A newer ISO leaves FreeBSD PCI passthrough gaps in place, including
+No Snoop, the hypervisor CPUID check, the Blackwell GSP reboot hang, and
+FLR timing.
+.Pp
 Windows 11 is listed with the version named on Microsoft's download page.
 The image is saved by hand. This tool does not request the short-lived
-download link. The installer asks for TPM 2.0 and Secure Boot, which
-bhyve does not provide here.
+download link. The windows11 template sets
+.Sy tpm Ns = Ns Sy swtpm
+and
+.Sy uefi_vars Ns = Ns Sy yes .
+Install
+.Pa sysutils/swtpm
+before starting that guest.
+Secure Boot keys are the ones shipped in the bhyve UEFI firmware.
+This tool does not enroll Microsoft keys.
 Tails in a guest is visible to the host. The amnesic path is a USB stick.
 .It Cm clone Ar name[@snapshot] Ar new-name
 Create a clone of the virtual machine
