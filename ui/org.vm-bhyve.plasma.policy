@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig>
+  <vendor>vm-bhyve contributors</vendor>
+  <action id="org.vm-bhyve.plasma.read">
+    <description>Read vm-bhyve guest and host information</description>
+    <message>Authentication is required to read virtual machine information.</message>
+    <icon_name>vm-bhyve</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/vm-bhyve-plasma-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">read</annotate>
+  </action>
+  <action id="org.vm-bhyve.plasma.control">
+    <description>Manage vm-bhyve guests and profiles</description>
+    <message>Authentication is required to change virtual machines and workspace profiles.</message>
+    <icon_name>vm-bhyve</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/vm-bhyve-plasma-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">control</annotate>
+  </action>
+</policyconfig>

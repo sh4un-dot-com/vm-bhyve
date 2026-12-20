@@ -6,6 +6,9 @@ for the parser checks. The window is built offscreen when PySide6 imports.
 import importlib.util
 import os
 import sys
+import tempfile
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 UI = os.path.join(ROOT, "ui")
@@ -53,7 +56,9 @@ eq(mod.parse_table("NAME\n"), [], "header only")
 
 eq(mod.valid_name("myguest"), True, "guest ok")
 eq(mod.valid_name("bazzite-nvidia"), True, "hyphen ok")
-eq(mod.valid_name("Bad"), False, "capitals")
+eq(mod.valid_name("Bad"), True, "CLI supports capitals")
+eq(mod.valid_name("a"), False, "CLI minimum name length")
+eq(mod.valid_name("bad-"), False, "CLI name ending")
 eq(mod.valid_name(""), False, "empty")
 eq(mod.valid_name("-bad"), False, "leading hyphen")
 eq(mod.valid_name("has space"), False, "space")
@@ -72,11 +77,33 @@ eq(mod.valid_snap("bad name"), False, "snap space")
 stopped = mod.guest_actions("Stopped", True)
 eq(stopped["start"], True, "stopped can start")
 eq(stopped["stop"], False, "stopped cannot stop")
-eq(stopped["poweroff"], True, "stopped can power off")
+eq(stopped["poweroff"], False, "stopped cannot power off")
 running = mod.guest_actions("Running", True)
 eq(running["start"], False, "running stays up")
 eq(running["stop"], True, "running can stop")
 eq(running["reset"], True, "running can reset")
+eq(running["destroy"], False, "running cannot destroy")
+eq(running["rollback"], False, "running cannot roll back")
+eq(mod.guest_actions("Bootloader (42)")["poweroff"], True, "bootloader poweroff")
+eq(mod.guest_actions("Locked (remote)")["destroy"], False, "remote lock protected")
+eq(mod.guest_actions("Stopped", zfs=False)["snapshot"], False, "non-ZFS snapshot")
+eq(mod.guest_actions("Running", suspend=False)["suspend"], False, "unsupported suspend")
+eq(mod.valid_snap("2026-12-20-12:30:00"), True, "generated snapshot name")
+eq(mod.vnc_target("0.0.0.0:5901"), "vnc://127.0.0.1:5901", "local display")
+eq(mod.vnc_target("[::1]:5902"), "vnc://[::1]:5902", "IPv6 display")
+eq(mod.vnc_target("host:70000"), "", "invalid port")
+long_name = "a-profile-whose-name-exceeds-the-human-column-width"
+eq(mod.parse_table(f"PROFILE\tDESCRIPTION\n{long_name}\tA\\tB\\\\C\\nD\n"),
+   [{"PROFILE": long_name, "DESCRIPTION": "A\tB\\C\nD"}], "escaped long profile")
+try:
+    mod.parse_table("GROUP\tMEMBERS\ninvalid\n")
+except ValueError:
+    pass
+else:
+    fail("malformed TSV table was accepted")
+eq(mod.parse_table("GROUP            MEMBERS\nbr:0/1/0         1/0/0\n\nPCI topology estimates:\n"),
+   [{"GROUP": "br:0/1/0", "MEMBERS": "1/0/0"}], "legacy footer")
+
 eq(mod.guest_actions("", False)["destroy"], False, "no selection")
 eq(
     mod.columns_for([{"NAME": "a", "STATE": "Stopped", "EXTRA": "x"}], ["STATE", "NAME"]),
@@ -99,6 +126,22 @@ eq(
     ["doas", "/usr/local/sbin/vm", "console", "myguest"],
     "interactive doas",
 )
+
+os.environ["VM_PLASMA_ELEVATE"] = "polkit"
+eq(mod.command_argv(["list", "-T"]),
+   ["pkexec", "--disable-internal-agent", mod.HELPER_PATH, "read", "list", "-T"], "Polkit read")
+eq(mod.command_argv(["destroy", "-f", "myguest"]),
+   ["pkexec", "--disable-internal-agent", mod.HELPER_PATH, "control", "destroy", "-f", "myguest"], "Polkit control")
+loader = SourceFileLoader("plasma_helper", os.path.join(UI, "vm-bhyve-plasma-helper"))
+helper_spec = importlib.util.spec_from_loader(loader.name, loader)
+helper = importlib.util.module_from_spec(helper_spec)
+loader.exec_module(helper)
+eq(helper.validate("read", ["list", "-T"]), True, "helper read list")
+eq(helper.validate("read", ["destroy", "-f", "myguest"]), False, "read permission cannot destroy")
+eq(helper.validate("control", ["configure", "myguest"]), False, "helper rejects arbitrary editor")
+eq(helper.validate("control", ["os", "install", "-k", "/tmp/key.pub", "debian-arm64", "armbox"]), True, "cloud deploy")
+eq(helper.validate("control", ["profile", "apply", "../escape"]), False, "profile path escape")
+eq(helper.validate("control", ["rollback", "-r", "myguest@2026-12-20-12:30:00"]), True, "snapshot timestamp")
 
 menu = open(os.path.join(UI, "vm-bhyve.desktop"), encoding="utf-8").read()
 tray = open(os.path.join(UI, "vm-bhyve-tray.desktop"), encoding="utf-8").read()
@@ -125,29 +168,31 @@ for path in (
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["VM_PLASMA_ELEVATE"] = "none"
-fake = "/tmp/plasma-vm-fake.sh"
-open(fake, "w", encoding="utf-8").write(
+fixture = tempfile.TemporaryDirectory(prefix="plasma-vm-test-")
+fake = os.path.join(fixture.name, "vm")
+calls = Path(fixture.name) / "calls"
+os.environ["VM_FAKE_CALLS"] = str(calls)
+Path(fake).write_text(
     "#!/bin/sh\n"
+    "printf '%s\\n' \"$*\" >> \"$VM_FAKE_CALLS\"\n"
     "case \"$1\" in\n"
     "list)\n"
-    "  printf '%s\\n' \\\n"
-    "    'NAME     DATASTORE  LOADER  CPU  MEMORY  VNC  AUTO  STATE    TAGS' \\\n"
-    "    'cachyos  default    uefi    4    8G      -    No    Stopped  games' \\\n"
-    "    'myguest  default    uefi    2    2G      -    Yes   Running  dev'\n"
+    "  printf '%s\\n' "
+    "'NAME\tDATASTORE\tLOADER\tCPU\tMEMORY\tVNC\tAUTO\tSTATE\tTAGS\tZFS\tSUSPEND' "
+    "'cachyos\tdefault\tuefi\t4\t8G\t-\tNo\tStopped\tgames\tYes\tYes' "
+    "'myguest\tdefault\tuefi\t2\t2G\t127.0.0.1:5901\tYes\tRunning\tdev\tYes\tYes'\n"
     "  ;;\n"
     "profile)\n"
     "  if [ \"$2\" = status ]; then echo desktop; exit 0; fi\n"
-    "  printf '%s\\n' 'PROFILE          DESCRIPTION' \\\n"
-    "    'desktop          Native desktop' \\\n"
-    "    'gaming           Gaming and VR'\n"
+    "  printf '%s\\n' 'PROFILE\tDESCRIPTION' 'desktop\tNative desktop' 'gaming\tGaming and VR'\n"
     "  ;;\n"
     "os)\n"
-    "  printf '%s\\n' \\\n"
-    "    'NAME               TEMPLATE           DISK     DESCRIPTION' \\\n"
-    "    'freebsd            freebsd            32G      FreeBSD RELEASE installer'\n"
+    "  printf '%s\\n' 'NAME\tTEMPLATE\tDISK\tKIND\tDESCRIPTION' 'freebsd\tfreebsd\t32G\tiso\tFreeBSD RELEASE installer'\n"
     "  ;;\n"
+    "fail) printf 'simulated failure\\n' >&2; exit 1 ;;\n"
     "esac\n"
-    "exit 0\n"
+    "exit 0\n",
+    encoding="utf-8",
 )
 os.chmod(fake, 0o755)
 os.environ["VM_PLASMA_VM"] = fake
@@ -203,9 +248,37 @@ window.guests.selectRow(1)
 app.processEvents()
 eq(window._controls["start"]["button"].isEnabled(), False, "running start")
 eq(window._controls["stop"]["button"].isEnabled(), True, "running stop")
-eq(window._controls["destroy"]["action"].isEnabled(), True, "destroy action")
+eq(window._controls["destroy"]["action"].isEnabled(), False, "running guest protected")
+eq(window._controls["display"]["action"].isEnabled(), True, "running guest display")
 window.search.setText("cachy")
 eq(window.guests.isRowHidden(0), False, "filter keeps cachyos")
 eq(window.guests.isRowHidden(1), True, "filter hides myguest")
-os.remove(fake)
+eq(plasma_window.selected_text(window.guests, "NAME"), "", "hidden selection cleared")
+eq(window._controls["destroy"]["action"].isEnabled(), False, "hidden guest protected")
+window.search.clear()
+window.guests.selectRow(0)
+app.processEvents()
+eq(window._controls["destroy"]["action"].isEnabled(), True, "stopped guest can be destroyed")
+
+# Keep explicitly requested operations while coalescing a burst of reads.
+window._run(mod.command_argv(["start", "cachyos"]), mutation=True)
+for _ in range(20):
+    window.refresh_guests(quiet=True)
+eq(sum(job.key == "guests" for job in window._queue), 1, "refresh coalesced")
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline and (window._busy or window._queue):
+    app.processEvents()
+    time.sleep(0.01)
+eq(calls.read_text().splitlines().count("start cachyos"), 1, "mutation executed once")
+
+window._run(mod.command_argv(["fail"]))
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline and (window._busy or window._queue):
+    app.processEvents()
+    time.sleep(0.01)
+eq(window._status.text(), "simulated failure", "failed command status retained")
+
+window._poll_timer.stop()
+window._detail_timer.stop()
+fixture.cleanup()
 print("plasma-ui: ok")

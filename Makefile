@@ -3,15 +3,20 @@
 #
 
 PREFIX?=/usr/local
+PYTHON?=/usr/local/bin/python3
+PYTHON_TEST?=python3
 BINDIR=$(DESTDIR)$(PREFIX)/sbin
 APPDIR=$(DESTDIR)$(PREFIX)/bin
-EXAMPLESDIR=$(DESTDIR)${PREFIX}/share/examples/vm-bhyve
+EXAMPLESDIR=$(DESTDIR)$(PREFIX)/share/examples/vm-bhyve
 LIBDIR=$(DESTDIR)$(PREFIX)/lib/vm-bhyve
+LIBEXECDIR=$(DESTDIR)$(PREFIX)/libexec
 MANDIR=$(DESTDIR)$(PREFIX)/man/man8
 RCDIR=$(DESTDIR)$(PREFIX)/etc/rc.d
 DESKTOPDIR=$(DESTDIR)$(PREFIX)/share/applications
 AUTOSTARTDIR=$(DESTDIR)$(PREFIX)/etc/xdg/autostart
 ICONDIR=$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
+POLICYDIR=$(DESTDIR)$(PREFIX)/share/polkit-1/actions
+RULESDIR=$(DESTDIR)$(PREFIX)/share/polkit-1/rules.d
 
 CP=/bin/cp
 INSTALL=/usr/bin/install
@@ -21,35 +26,61 @@ MKDIR=/bin/mkdir
 PROG=vm
 MAN=$(PROG).8
 
-install:
-	$(MKDIR) -p $(BINDIR)
-	$(INSTALL) -m 544 $(PROG) $(BINDIR)/
-	sed -i '' -e 's|/usr/local/lib/vm-bhyve|$(LIBDIR)|g' $(BINDIR)/$(PROG)
+install: install-core install-ui
 
-	$(MKDIR) -p $(LIBDIR)
-	$(INSTALL) lib/* $(LIBDIR)/
-	$(MKDIR) -p $(LIBDIR)/os
-	$(INSTALL) os/* $(LIBDIR)/os/
+vm-lockfd: src/vm-lockfd.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/vm-lockfd.c
 
-	$(MKDIR) -p $(EXAMPLESDIR)
-	$(INSTALL) sample-templates/* $(EXAMPLESDIR)/
+install-core: vm-lockfd
+	$(MKDIR) -p "$(BINDIR)" "$(LIBDIR)" "$(LIBDIR)/os"
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    sed -e 's|/usr/local/lib/vm-bhyve|$(PREFIX)/lib/vm-bhyve|g' $(PROG) > "$$tmp" && \
+	    $(INSTALL) -m 544 "$$tmp" "$(BINDIR)/$(PROG)"
+	$(INSTALL) lib/* "$(LIBDIR)/"
+	$(INSTALL) -m 555 vm-lockfd "$(LIBDIR)/vm-lockfd"
+	$(INSTALL) os/* "$(LIBDIR)/os/"
 
-	$(MKDIR) -p $(RCDIR)
-	$(INSTALL) -m 555 rc.d/* $(RCDIR)/
+	$(MKDIR) -p "$(EXAMPLESDIR)"
+	$(INSTALL) sample-templates/* "$(EXAMPLESDIR)/"
 
-	$(MKDIR) -p $(MANDIR)
-	gzip -fk $(MAN)
-	$(INSTALL) $(MAN).gz $(MANDIR)/
-	rm -f -- $(MAN).gz
-	$(LN) -sf $(MANDIR)/$(MAN).gz $(MANDIR)/vm-bhyve.8.gz
+	$(MKDIR) -p "$(RCDIR)"
+	@set -e; tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    for script in rc.d/*; do \
+	        sed 's|/usr/local/sbin/|$(PREFIX)/sbin/|g' "$$script" > "$$tmp"; \
+	        $(INSTALL) -m 555 "$$tmp" "$(RCDIR)/$${script##*/}"; \
+	    done
 
-	$(MKDIR) -p $(APPDIR) $(DESKTOPDIR) $(AUTOSTARTDIR) $(ICONDIR)
-	$(INSTALL) -m 444 ui/vm_bhyve_plasma.py ui/plasma_window.py $(LIBDIR)/
-	$(INSTALL) -m 555 ui/vm-bhyve-plasma $(APPDIR)/vm-bhyve-plasma
-	sed -i '' -e 's|@LIBDIR@|$(PREFIX)/lib/vm-bhyve|g' $(APPDIR)/vm-bhyve-plasma
-	$(INSTALL) -m 444 ui/vm-bhyve.desktop $(DESKTOPDIR)/vm-bhyve.desktop
-	$(INSTALL) -m 444 ui/vm-bhyve-tray.desktop $(AUTOSTARTDIR)/vm-bhyve-tray.desktop
-	$(INSTALL) -m 444 ui/vm-bhyve.svg $(ICONDIR)/vm-bhyve.svg
+	$(MKDIR) -p "$(MANDIR)"
+	gzip -c $(MAN) > "$(MANDIR)/$(MAN).gz"
+	$(LN) -sf "$(MAN).gz" "$(MANDIR)/vm-bhyve.8.gz"
+
+install-ui:
+	$(MKDIR) -p "$(LIBDIR)" "$(LIBEXECDIR)" "$(APPDIR)" "$(DESKTOPDIR)" "$(AUTOSTARTDIR)" "$(ICONDIR)" "$(POLICYDIR)" "$(RULESDIR)"
+	$(INSTALL) -m 444 ui/plasma_window.py "$(LIBDIR)/"
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    sed -e 's|/usr/local/sbin/vm|$(PREFIX)/sbin/vm|g' \
+	        -e 's|/usr/local/libexec/vm-bhyve-plasma-helper|$(PREFIX)/libexec/vm-bhyve-plasma-helper|g' \
+	        ui/vm_bhyve_plasma.py > "$$tmp" && \
+	    $(INSTALL) -m 444 "$$tmp" "$(LIBDIR)/vm_bhyve_plasma.py"
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    sed -e 's|@LIBDIR@|$(PREFIX)/lib/vm-bhyve|g' ui/vm-bhyve-plasma > "$$tmp" && \
+	    $(INSTALL) -m 555 "$$tmp" "$(APPDIR)/vm-bhyve-plasma"
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    sed -e 's|/usr/local/sbin/vm|$(PREFIX)/sbin/vm|g' \
+	        -e 's|/usr/local/bin/python3|$(PYTHON)|g' \
+	        ui/vm-bhyve-plasma-helper > "$$tmp" && \
+	    $(INSTALL) -m 555 "$$tmp" "$(LIBEXECDIR)/vm-bhyve-plasma-helper"
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    sed -e 's|/usr/local/libexec/vm-bhyve-plasma-helper|$(PREFIX)/libexec/vm-bhyve-plasma-helper|g' \
+	        ui/org.vm-bhyve.plasma.policy > "$$tmp" && \
+	    $(INSTALL) -m 444 "$$tmp" "$(POLICYDIR)/org.vm-bhyve.plasma.policy"
+	$(INSTALL) -m 444 ui/50-vm-bhyve-plasma.rules "$(RULESDIR)/"
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    sed 's|^Exec=vm-bhyve-plasma|Exec="$(PREFIX)/bin/vm-bhyve-plasma"|' ui/vm-bhyve.desktop > "$$tmp" && \
+	    $(INSTALL) -m 444 "$$tmp" "$(DESKTOPDIR)/vm-bhyve.desktop" && \
+	    sed 's|^Exec=vm-bhyve-plasma|Exec="$(PREFIX)/bin/vm-bhyve-plasma"|' ui/vm-bhyve-tray.desktop > "$$tmp" && \
+	    $(INSTALL) -m 444 "$$tmp" "$(AUTOSTARTDIR)/vm-bhyve-tray.desktop"
+	$(INSTALL) -m 444 ui/vm-bhyve.svg "$(ICONDIR)/vm-bhyve.svg"
 
 vmdir:
 	@if [ -z "${PATH}" ]; then \
@@ -62,4 +93,19 @@ vmdir:
 	fi;
 
 .MAIN: clean
-clean: ;
+clean:
+	rm -f vm-lockfd
+
+test: test-shell test-ui
+
+test-shell:
+	@set -e; case $$(uname -s) in FreeBSD|MidnightBSD) shell=sh ;; *) shell=bash ;; esac; \
+	for script in vm lib/* rc.d/* ui/vm-bhyve-plasma; do "$$shell" -n "$$script"; done; \
+	for script in tests/*.sh; do \
+	    case "$$script" in tests/native.sh) "$$shell" "$$script" ;; *) bash "$$script" ;; esac; \
+	done
+
+test-ui:
+	PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offscreen $(PYTHON_TEST) tests/plasma-ui.py
+
+.PHONY: install install-core install-ui clean vmdir test test-shell test-ui

@@ -1,0 +1,126 @@
+#!/usr/local/bin/python3 -I
+# SPDX-License-Identifier: BSD-2-Clause
+"""Restricted root entry point for the Plasma manager's Polkit actions."""
+
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+VM_PATH = "/usr/local/sbin/vm"
+GUEST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,229}[A-Za-z0-9]")
+IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+SNAPSHOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,254}")
+PUBLIC_KEY = re.compile(rb"(?:ssh-|ecdsa-|sk-)[A-Za-z0-9@._+-]+ [A-Za-z0-9+/=]+(?:[ \t].*)?")
+
+
+def matches(pattern, value):
+    return pattern.fullmatch(value) is not None
+
+
+def snapshot_target(target, required=False):
+    guest, separator, snapshot = target.partition("@")
+    return matches(GUEST, guest) and (
+        (bool(separator) and matches(SNAPSHOT, snapshot))
+        or (not separator and not required)
+    )
+
+
+def validate(mode, args):
+    """Check the exact command and option combinations exposed by the UI."""
+    args = tuple(args)
+    if mode not in ("read", "control"):
+        return False
+    if args in (("version",), ("list", "-T"), ("list", "-T", "-v"),
+                ("profile", "status"), ("profile", "list", "-T"),
+                ("device", "list", "-T"), ("device", "groups", "-T"),
+                ("os", "list", "-T"), ("os", "versions")):
+        return True
+    if len(args) == 2 and args[0] == "info":
+        return matches(GUEST, args[1])
+    if len(args) == 3:
+        if args[:2] in (("profile", "show"), ("profile", "check"), ("os", "show")):
+            return matches(IDENTIFIER, args[2])
+        if args[:2] == ("device", "check"):
+            return matches(GUEST, args[2])
+    if mode != "control":
+        return False
+    if len(args) == 2:
+        if args[0] in ("start", "stop", "restart", "suspend", "console"):
+            return matches(GUEST, args[1])
+        if args[0] == "snapshot":
+            return snapshot_target(args[1])
+        if args[0] == "rollback":
+            return snapshot_target(args[1], required=True)
+    if len(args) == 3:
+        if args[0] in ("reset", "poweroff", "destroy") and args[1] == "-f":
+            return matches(GUEST, args[2])
+        if args[:2] == ("snapshot", "-f"):
+            return snapshot_target(args[2])
+        if args[:2] == ("rollback", "-r"):
+            return snapshot_target(args[2], required=True)
+        if args[:2] in (("profile", "apply"), ("os", "fetch")):
+            return matches(IDENTIFIER, args[2])
+    if len(args) == 4 and args[:2] == ("os", "install"):
+        return matches(IDENTIFIER, args[2]) and matches(GUEST, args[3])
+    if len(args) == 6 and args[:3] == ("os", "install", "-k"):
+        return (os.path.isabs(args[3]) and matches(IDENTIFIER, args[4])
+                and matches(GUEST, args[5]))
+    return False
+
+
+def read_public_keys(path, uid):
+    # Open first, validate the actual file descriptor, and copy only public
+    # keys owned by the authenticated caller. Avoid races with replaced paths.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > 65536:
+            raise ValueError("Choose a regular public key file owned by your user")
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError("Public key file is too large")
+    keys = [line.strip() for line in data.splitlines()
+            if line.strip() and not line.lstrip().startswith(b"#")]
+    if not keys or any(not PUBLIC_KEY.fullmatch(line) for line in keys):
+        raise ValueError("The file must contain OpenSSH public keys")
+    return b"\n".join(keys) + b"\n"
+
+
+def main(argv):
+    if len(argv) < 2 or not validate(argv[0], argv[1:]):
+        print("Unsupported vm-bhyve Plasma operation", file=sys.stderr)
+        return 64
+    if os.geteuid() != 0:
+        print("Run this helper through pkexec", file=sys.stderr)
+        return 1
+
+    args = list(argv[1:])
+    term = os.environ.get("TERM", "xterm")
+    if not re.fullmatch(r"[a-zA-Z0-9._+-]+", term):
+        term = "xterm"
+    environment = {
+        "PATH": "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin",
+        "HOME": "/root", "USER": "root", "LOGNAME": "root", "TERM": term,
+        "LC_ALL": "C",
+    }
+    os.chdir("/")
+    if args[:3] == ["os", "install", "-k"]:
+        try:
+            uid = int(os.environ.get("PKEXEC_UID", "0"))
+            keys = read_public_keys(args[3], uid)
+            with tempfile.NamedTemporaryFile(prefix="vm-bhyve-key-", dir="/tmp") as key:
+                key.write(keys)
+                key.flush()
+                args[3] = key.name
+                return subprocess.run([VM_PATH, *args], env=environment).returncode
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+    os.execve(VM_PATH, [VM_PATH, *args], environment)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

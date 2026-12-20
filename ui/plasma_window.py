@@ -2,8 +2,13 @@
 # SPDX-FileCopyrightText: 2026 vm-bhyve contributors
 """Plasma window, system menu target, and system tray icon."""
 
+import codecs
+import grp
+import os
 import shutil
 import subprocess
+from dataclasses import dataclass
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSize, Qt, QProcess, QTimer
 from PySide6.QtGui import (
@@ -16,6 +21,7 @@ from PySide6.QtGui import (
     QPalette,
     QPixmap,
     QShortcut,
+    QTextCursor,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -24,6 +30,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFrame,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -57,10 +64,12 @@ from vm_bhyve_plasma import (
     row_visible,
     state_kind,
     valid_name,
+    valid_identifier,
     valid_snap,
+    vnc_target,
 )
 
-SERVER_NAME = "vm-bhyve-plasma"
+SERVER_NAME = f"vm-bhyve-plasma-{os.getuid()}"
 
 ABOUT_HTML = """
 <p><b>vm-bhyve</b> manages FreeBSD bhyve guests on a KDE desktop.</p>
@@ -85,6 +94,12 @@ STATE_COLORS = {
     "stopped": ("#57606a", "#8b949e"),
     "suspended": ("#9a6700", "#d4a72c"),
     "locked": ("#cf222e", "#ff7b72"),
+    "stale": ("#cf222e", "#ff7b72"),
+    "orphaned": ("#cf222e", "#ff7b72"),
+    "starting": ("#9a6700", "#d4a72c"),
+    "bootloader": ("#9a6700", "#d4a72c"),
+    "rebooting": ("#9a6700", "#d4a72c"),
+    "stopping": ("#9a6700", "#d4a72c"),
     "other": ("#57606a", "#8b949e"),
 }
 
@@ -101,9 +116,11 @@ GUEST_COLUMNS = [
     "UPTIME",
     "STATE",
     "TAGS",
+    "ZFS",
+    "SUSPEND",
 ]
 PROFILE_COLUMNS = ["PROFILE", "DESCRIPTION"]
-CATALOG_COLUMNS = ["NAME", "TEMPLATE", "DISK", "DESCRIPTION"]
+CATALOG_COLUMNS = ["NAME", "TEMPLATE", "DISK", "CPU", "MEMORY", "KIND", "ARCH", "DESCRIPTION"]
 DEVICE_COLUMNS = ["DEVICE", "BSF", "PPT", "GROUP", "OWNER", "DESCRIPTION"]
 GROUP_COLUMNS = ["GROUP", "MEMBERS"]
 QUICK_PROFILES = ["desktop", "work", "dev", "gaming", "clean"]
@@ -153,18 +170,19 @@ def fill_table(table, rows, columns, select_column=None, select_value=None):
     header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
     if columns:
         header.setSectionResizeMode(len(columns) - 1, QHeaderView.ResizeMode.Stretch)
-    if select_column and select_value and select_column in columns:
-        for r, row in enumerate(rows):
-            if row.get(select_column, "") == select_value:
-                table.selectRow(r)
-                break
     table.setSortingEnabled(True)
+    if select_column and select_value and select_column in columns:
+        index = columns.index(select_column)
+        for row in range(table.rowCount()):
+            if table.item(row, index).text() == select_value:
+                table.selectRow(row)
+                break
     table.blockSignals(False)
 
 
 def selected_text(table, column):
     row = table.currentRow()
-    if row < 0:
+    if row < 0 or table.isRowHidden(row) or not any(index.row() == row for index in table.selectionModel().selectedRows()):
         return ""
     headers = []
     for index in range(table.columnCount()):
@@ -192,10 +210,32 @@ def filter_table(table, query):
             item = table.item(row, column)
             values.append(item.text() if item else "")
         table.setRowHidden(row, not row_visible(values, query))
+    if table.currentRow() >= 0 and table.isRowHidden(table.currentRow()):
+        table.clearSelection()
+        table.setCurrentCell(-1, -1)
+
+
+@dataclass
+class Command:
+    argv: list
+    after: object = None
+    key: str = ""
+    mutation: bool = False
+    quiet: bool = False
+
+
+def automatic_reads():
+    mode = os.environ.get("VM_PLASMA_ELEVATE", "auto")
+    if mode in ("none", "doas") or os.geteuid() == 0:
+        return True
+    try:
+        return grp.getgrnam("wheel").gr_gid in {os.getgid(), *os.getgroups()}
+    except KeyError:
+        return False
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, initial_refresh=True):
         super().__init__()
         self.setWindowTitle("vm-bhyve")
         self.setWindowIcon(app_icon())
@@ -205,12 +245,16 @@ class MainWindow(QMainWindow):
         self._stdout = bytearray()
         self._stderr = bytearray()
         self._busy = False
-        self._start_error = False
-        self._after = None
+        self._job = None
         self._queue = []
+        self._completing = False
         self._current = ""
-        self._chain = False
-        self._keep_guest = ""
+        self._last_status = "Ready"
+        self._auto_poll = automatic_reads()
+        self._poll_allowed = self._auto_poll
+        self._needs_initial_refresh = not initial_refresh
+        self._mutation_controls = []
+        self._last_catalog_name = ""
         self._device_mode = "list"
         self._controls = {}
         self._proc.readyReadStandardOutput.connect(self._read_out)
@@ -310,8 +354,8 @@ class MainWindow(QMainWindow):
         self._status = QLabel("Ready")
         status.addWidget(self._summary)
         status.addWidget(self._status, 1)
-        auth = QPushButton("Authorize doas")
-        auth.setToolTip("Open a terminal so doas can ask for a password once")
+        auth = QPushButton("Authorize")
+        auth.setToolTip("Authenticate using the desktop session’s authorization agent")
         auth.clicked.connect(_ignore_args(self.authorize))
         status.addPermanentWidget(auth)
 
@@ -327,7 +371,12 @@ class MainWindow(QMainWindow):
         self.catalog.itemSelectionChanged.connect(self._catalog_picked)
         self._sync_guest_actions()
         self.nav.setCurrentRow(0)
-        self.refresh_all()
+        if initial_refresh:
+            self.refresh_all()
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(5000)
+        self._poll_timer.timeout.connect(self._poll)
+        self._poll_timer.start()
 
     def _table(self):
         table = QTableWidget()
@@ -350,9 +399,11 @@ class MainWindow(QMainWindow):
         bar.addStretch(1)
         return bar
 
-    def _button(self, label, slot):
+    def _button(self, label, slot, mutation=False):
         button = QPushButton(label)
         button.clicked.connect(_ignore_args(slot))
+        if mutation:
+            self._mutation_controls.append(button)
         return button
 
     def _make_guest_actions(self):
@@ -361,7 +412,8 @@ class MainWindow(QMainWindow):
             ("stop", "Stop", self.stop_guest),
             ("restart", "Restart", self.restart_guest),
             ("suspend", "Suspend", self.suspend_guest),
-            ("console", "Console", self.console_guest),
+            ("console", "Serial", self.console_guest),
+            ("display", "Display", self.display_guest),
             ("info", "Info", self.info_guest),
             ("snapshot", "Snapshot", self.snapshot_guest),
             ("reset", "Reset", self.reset_guest),
@@ -374,7 +426,8 @@ class MainWindow(QMainWindow):
             "stop": "ACPI shutdown. A guest stuck in the bootloader needs Power off",
             "restart": "Stop the guest, then start it",
             "suspend": "Save the guest state",
-            "console": "Open the guest console in a terminal",
+            "console": "Open the guest serial console in a terminal",
+            "display": "Open the graphical console using KRDC or TigerVNC",
             "info": "Show vm info for the guest",
             "snapshot": "ZFS snapshot. A running guest is snapshotted with -f",
             "reset": "Force reset the guest",
@@ -419,6 +472,7 @@ class MainWindow(QMainWindow):
                 self._guest_button("restart"),
                 self._guest_button("suspend"),
                 self._guest_button("console"),
+                self._guest_button("display"),
                 self._guest_button("info"),
                 self._guest_button("snapshot"),
                 self.more,
@@ -446,7 +500,7 @@ class MainWindow(QMainWindow):
                 self._button("Refresh", self.refresh_profiles),
                 self._button("Show", self.show_profile),
                 self._button("Check", self.check_profile),
-                self._button("Apply", self.apply_profile),
+                self._button("Apply", self.apply_profile, mutation=True),
             )
         )
         layout.addWidget(self.profiles, 1)
@@ -461,8 +515,8 @@ class MainWindow(QMainWindow):
                 self._button("Refresh", self.refresh_catalog),
                 self._button("Show", self.show_os),
                 self._button("Versions", self.show_versions),
-                self._button("Fetch", self.fetch_os),
-                self._button("Install", self.install_os),
+                self._button("Fetch", self.fetch_os, mutation=True),
+                self._button("Install", self.install_os, mutation=True),
             )
         )
         name_row = QHBoxLayout()
@@ -559,7 +613,8 @@ class MainWindow(QMainWindow):
             lambda _checked=False: self.apply_named("gaming")
         )
         quit_action = QAction("Quit", self)
-        quit_action.triggered.connect(_ignore_args(QApplication.quit))
+        quit_action.triggered.connect(_ignore_args(self.quit))
+        self._mutation_controls.extend((desktop_action, gaming_action))
         menu.addAction(open_action)
         menu.addAction(refresh_action)
         menu.addSeparator()
@@ -636,6 +691,7 @@ class MainWindow(QMainWindow):
         table = self._current_table()
         if table is not None:
             filter_table(table, self.search.text())
+        self._sync_guest_actions()
 
     def _current_table(self):
         tables = [self.guests, self.profiles, self.catalog, self.devices, None]
@@ -653,25 +709,33 @@ class MainWindow(QMainWindow):
         index = self.stack.currentIndex()
         if index == 0:
             name = selected_text(self.guests, "NAME")
-            if valid_name(name):
-                self._run(
-                    command_argv(["info", name]),
-                    lambda out, guest=name: self._show_detail(guest, out),
-                )
+            args = ["info", name]
+            valid = valid_name(name)
         elif index == 1:
             name = selected_text(self.profiles, "PROFILE")
-            if valid_name(name):
-                self._run(
-                    command_argv(["profile", "show", name]),
-                    lambda out, profile=name: self._show_detail(profile, out),
-                )
+            args = ["profile", "show", name]
+            valid = valid_identifier(name)
+        else:
+            return
+        if valid:
+            def detail(out):
+                if self.stack.currentIndex() != index:
+                    return
+                table = self.guests if index == 0 else self.profiles
+                column = "NAME" if index == 0 else "PROFILE"
+                if selected_text(table, column) == name:
+                    self._show_detail(name, out)
+            self._run(command_argv(args), detail, key="selection-detail", quiet=True)
+        else:
+            self._show_detail("Selection", "")
 
     def _guest_menu(self, pos):
         index = self.guests.indexAt(pos)
-        if index.isValid():
-            self.guests.selectRow(index.row())
+        if not index.isValid():
+            return
+        self.guests.selectRow(index.row())
         menu = QMenu(self)
-        for key in ("start", "stop", "restart", "suspend", "console", "info", "snapshot"):
+        for key in ("start", "stop", "restart", "suspend", "console", "display", "info", "snapshot"):
             menu.addAction(self._controls[key]["action"])
         menu.addSeparator()
         for key in ("reset", "poweroff", "rollback", "destroy"):
@@ -682,7 +746,17 @@ class MainWindow(QMainWindow):
         name = selected_text(self.guests, "NAME")
         selected = valid_name(name)
         state = selected_text(self.guests, "STATE") if selected else ""
-        flags = guest_actions(state, selected)
+        flags = guest_actions(
+            state, selected,
+            zfs=selected_text(self.guests, "ZFS") != "No",
+            suspend=selected_text(self.guests, "SUSPEND") != "No",
+            vnc=vnc_target(selected_text(self.guests, "VNC")),
+        )
+        pending = self._mutation_pending()
+        if pending:
+            for key in flags:
+                if key not in ("info", "console", "display"):
+                    flags[key] = False
         for key, enabled in flags.items():
             entry = self._controls.get(key)
             if entry is None:
@@ -692,6 +766,8 @@ class MainWindow(QMainWindow):
             if button is not None:
                 button.setEnabled(enabled)
         self.more.setEnabled(selected)
+        for control in self._mutation_controls:
+            control.setEnabled(not pending)
 
     def _tray_activated(self, reason):
         if reason in (
@@ -704,38 +780,87 @@ class MainWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+        if self._needs_initial_refresh:
+            self._needs_initial_refresh = False
+            self.refresh_all()
 
     def closeEvent(self, event):
-        if self.tray.isVisible():
+        if QSystemTrayIcon.isSystemTrayAvailable():
             self.hide()
             event.ignore()
             return
+        if self._mutation_pending():
+            self._status.setText("A VM operation is still in progress")
+            event.ignore()
+            return
         event.accept()
+        QApplication.quit()
+
+    def quit(self):
+        if self._mutation_pending():
+            self.present()
+            self._status.setText("Wait for the current VM operation to finish before quitting")
+            return
+        QApplication.quit()
 
     def authorize(self):
-        self._terminal(interactive_argv(["version"]))
+        if os.environ.get("VM_PLASMA_ELEVATE") == "doas":
+            self._terminal(interactive_argv(["version"]))
+        else:
+            self._run(command_argv(["version"], control=True), lambda _out: self.refresh_all())
 
     def console_guest(self):
         name = self._need_guest()
-        if not name:
+        if name and self._controls["console"]["action"].isEnabled():
+            self._terminal(interactive_argv(["console", name]))
+
+    def display_guest(self):
+        name = self._need_guest()
+        if not name or not self._controls["display"]["action"].isEnabled():
             return
-        self._terminal(interactive_argv(["console", name]))
+        target = vnc_target(selected_text(self.guests, "VNC"))
+        if not target:
+            self._status.setText("No graphical console available")
+            return
+        try:
+            if target.startswith("vnc://") and shutil.which("krdc"):
+                subprocess.Popen(["krdc", target])
+            elif shutil.which("vncviewer"):
+                address = target.removeprefix("vnc://")
+                if not target.startswith("/"):
+                    host, _, port = address.rpartition(":")
+                    address = f"{host}::{port}"
+                subprocess.Popen(["vncviewer", address])
+            else:
+                self._status.setText("Install KRDC or TigerVNC to open the graphical console")
+                return
+        except OSError as error:
+            self._status.setText(str(error))
+            return
+        self._status.setText(f"Opened graphical console for {name}")
 
     def _terminal(self, argv):
-        if shutil.which("konsole"):
-            subprocess.Popen(["konsole", "--separate", "-e", *argv])
-            self._status.setText("Opened Konsole")
+        try:
+            if shutil.which("konsole"):
+                subprocess.Popen(["konsole", "--separate", "-e", *argv])
+                self._status.setText("Opened Konsole")
+                return
+            if shutil.which("xterm"):
+                subprocess.Popen(["xterm", "-e", *argv])
+                self._status.setText("Opened xterm")
+                return
+        except OSError as error:
+            self._status.setText(str(error))
             return
-        if shutil.which("xterm"):
-            subprocess.Popen(["xterm", "-e", *argv])
-            self._status.setText("Opened xterm")
-            return
-        self._status.setText("Install konsole or xterm to authorize doas and open a console")
+        self._status.setText("Install Konsole or xterm to open a serial console")
 
     def _catalog_picked(self):
         name = selected_text(self.catalog, "NAME")
-        if valid_name(name) and not self.guest_name.text().strip():
-            self.guest_name.setText(name)
+        if valid_identifier(name):
+            current = self.guest_name.text().strip()
+            if not current or current == self._last_catalog_name:
+                self.guest_name.setText(name)
+            self._last_catalog_name = name
 
     def refresh_current(self):
         index = self.stack.currentIndex()
@@ -750,25 +875,40 @@ class MainWindow(QMainWindow):
             actions[index]()
 
     def refresh_all(self):
-        self._chain = True
         self.refresh_guests()
+        self.refresh_profiles()
+        self.refresh_catalog()
+        if self.stack.currentIndex() == 3:
+            self.refresh_devices()
 
-    def refresh_guests(self):
-        self._keep_guest = selected_text(self.guests, "NAME")
-        args = ["list", "-v"] if self.runtime.isChecked() else ["list"]
-        self._run(command_argv(args), self._got_guests)
+    def refresh_guests(self, quiet=False):
+        args = ["list", "-T"]
+        if self.runtime.isChecked():
+            args.append("-v")
+        self._run(command_argv(args), self._got_guests, key="guests", quiet=quiet)
 
-    def refresh_profiles(self):
-        self._run(command_argv(["profile", "status"]), self._got_profile_status)
+    def refresh_profiles(self, quiet=False):
+        self._run(command_argv(["profile", "status"]), self._got_profile_status, key="profile-status", quiet=quiet)
+        if not quiet:
+            self._run(command_argv(["profile", "list", "-T"]), self._got_profiles, key="profiles")
 
     def refresh_catalog(self):
-        self._run(command_argv(["os", "list"]), self._got_catalog)
+        self._run(command_argv(["os", "list", "-T"]), self._got_catalog, key="catalog")
 
     def refresh_devices(self):
-        if self._device_mode == "groups":
-            self._run(command_argv(["device", "groups"]), self._got_device_groups)
-        else:
-            self._run(command_argv(["device", "list"]), self._got_devices)
+        mode = self._device_mode
+        callback = self._got_device_groups if mode == "groups" else self._got_devices
+        def got_devices(out):
+            if self._device_mode == mode:
+                callback(out)
+        self._run(command_argv(["device", mode, "-T"]), got_devices, key="devices")
+
+    def _poll(self):
+        # Never accumulate automatic reads behind downloads or transitions.
+        if self._busy or self._queue or not self._poll_allowed:
+            return
+        self.refresh_guests(quiet=True)
+        self.refresh_profiles(quiet=True)
 
     def _set_device_mode(self, mode):
         self.dev_list_btn.setChecked(mode == "list")
@@ -779,26 +919,36 @@ class MainWindow(QMainWindow):
         self.refresh_devices()
 
     def start_guest(self):
+        if not self._controls["start"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if name:
-            self._run(command_argv(["start", name]), self._then_refresh_guests)
+            self._run(command_argv(["start", name]), self._then_refresh_guests, mutation=True)
 
     def stop_guest(self):
+        if not self._controls["stop"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if name:
-            self._run(command_argv(["stop", name]), self._then_refresh_guests)
+            self._run(command_argv(["stop", name]), self._then_refresh_guests, mutation=True)
 
     def restart_guest(self):
+        if not self._controls["restart"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if name:
-            self._run(command_argv(["restart", name]), self._then_refresh_guests)
+            self._run(command_argv(["restart", name]), self._then_refresh_guests, mutation=True)
 
     def suspend_guest(self):
+        if not self._controls["suspend"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if name:
-            self._run(command_argv(["suspend", name]), self._then_refresh_guests)
+            self._run(command_argv(["suspend", name]), self._then_refresh_guests, mutation=True)
 
     def poweroff_guest(self):
+        if not self._controls["poweroff"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if not name:
             return
@@ -809,17 +959,21 @@ class MainWindow(QMainWindow):
             danger=True,
         ):
             return
-        self._run(command_argv(["poweroff", "-f", name]), self._then_refresh_guests)
+        self._run(command_argv(["poweroff", "-f", name]), self._then_refresh_guests, mutation=True)
 
     def reset_guest(self):
+        if not self._controls["reset"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if not name:
             return
         if not self._confirm("Reset", f"Force reset {name}?", danger=True):
             return
-        self._run(command_argv(["reset", "-f", name]), self._then_refresh_guests)
+        self._run(command_argv(["reset", "-f", name]), self._then_refresh_guests, mutation=True)
 
     def destroy_guest(self):
+        if not self._controls["destroy"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if not name:
             return
@@ -829,9 +983,11 @@ class MainWindow(QMainWindow):
             danger=True,
         ):
             return
-        self._run(command_argv(["destroy", "-f", name]), self._then_refresh_guests)
+        self._run(command_argv(["destroy", "-f", name]), self._then_refresh_guests, mutation=True)
 
     def snapshot_guest(self):
+        if not self._controls["snapshot"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if not name:
             return
@@ -854,9 +1010,12 @@ class MainWindow(QMainWindow):
         self._run(
             command_argv(args),
             lambda out, guest=name: self._show_detail(guest + " snapshot", out),
+            mutation=True,
         )
 
     def rollback_guest(self):
+        if not self._controls["rollback"]["action"].isEnabled():
+            return
         name = self._need_guest()
         if not name:
             return
@@ -892,6 +1051,7 @@ class MainWindow(QMainWindow):
         self._run(
             command_argv(args),
             lambda out, guest=name: self._show_detail(guest + " rollback", out),
+            mutation=True,
         )
 
     def info_guest(self):
@@ -924,7 +1084,7 @@ class MainWindow(QMainWindow):
             self.apply_named(name)
 
     def apply_named(self, name):
-        if not valid_name(name):
+        if not valid_identifier(name):
             self._status.setText("Select a profile first")
             return
         if not self._confirm(
@@ -933,7 +1093,7 @@ class MainWindow(QMainWindow):
             "PCI devices named in the profile, and starts the next guest.",
         ):
             return
-        self._run(command_argv(["profile", "apply", name]), self._then_refresh_profiles)
+        self._run(command_argv(["profile", "apply", name]), self._then_refresh_profiles, mutation=True)
 
     def show_os(self):
         name = self._need_os()
@@ -955,6 +1115,7 @@ class MainWindow(QMainWindow):
             self._run(
                 command_argv(["os", "fetch", name]),
                 lambda out, os_name=name: self._show_detail(os_name + " fetch", out),
+                mutation=True,
             )
 
     def install_os(self):
@@ -963,21 +1124,26 @@ class MainWindow(QMainWindow):
             return
         guest = self.guest_name.text().strip() or name
         if not valid_name(guest):
-            self._status.setText(
-                "Guest name must be lowercase letters, digits, dot, underscore, or hyphen"
-            )
+            self._status.setText("Guest names must begin and end with a letter or digit (2–231 characters)")
             return
-        if not self._confirm(
-            "Install",
-            f"Create {guest} from {name} and boot the installer?\n\n"
-            "The image downloads first. Windows 11 still needs the ISO saved by hand. "
-            "The window stays open. Other vm commands wait until this one finishes.",
-        ):
+        kind = selected_text(self.catalog, "KIND")
+        args = ["os", "install"]
+        prompt = f"Create {guest} from {name} and boot the installer?"
+        existing = any(self.guests.item(row, 0).text() == guest for row in range(self.guests.rowCount()))
+        if kind == "disk":
+            if existing:
+                self._status.setText("Choose a new guest name for a cloud image")
+                return
+            key, _ = QFileDialog.getOpenFileName(self, "Choose public SSH key", str(Path.home() / ".ssh"), "Public keys (*.pub);;All files (*)")
+            if not key:
+                return
+            args += ["-k", key]
+            prompt = f"Create {guest} from {name} with the selected public SSH key and start it?"
+        elif existing:
+            prompt = f"Boot {guest} from the {name} installer? Its existing virtual disks will be present."
+        if not self._confirm("Install", prompt, danger=existing):
             return
-        self._run(
-            command_argv(["os", "install", name, guest]),
-            self._then_refresh_guests,
-        )
+        self._run(command_argv([*args, name, guest]), self._then_refresh_guests, mutation=True)
 
     def _confirm(self, title, text, danger=False):
         box = QMessageBox(self)
@@ -1001,14 +1167,14 @@ class MainWindow(QMainWindow):
 
     def _need_profile(self):
         name = selected_text(self.profiles, "PROFILE")
-        if not valid_name(name):
+        if not valid_identifier(name):
             self._status.setText("Select a profile first")
             return ""
         return name
 
     def _need_os(self):
         name = selected_text(self.catalog, "NAME")
-        if not valid_name(name):
+        if not valid_identifier(name):
             self._status.setText("Select an operating system first")
             return ""
         return name
@@ -1018,82 +1184,135 @@ class MainWindow(QMainWindow):
         body = (text or "").rstrip()
         self.detail.setPlainText(body or "(no output)")
 
+    def _mutation_pending(self):
+        return bool(
+            (self._job and self._job.mutation)
+            or any(job.mutation for job in self._queue)
+        )
+
     def _busy_text(self):
         extra = f" · {len(self._queue)} queued" if self._queue else ""
         return (self._current or "Running") + extra
 
-    def _run(self, argv, after):
-        if self._busy:
-            if len(self._queue) >= 12:
-                self._queue.pop(0)
-            self._queue.append((list(argv), after))
-            self._status.setText(self._busy_text())
+    def _run(self, argv, after=None, *, key="", mutation=False, quiet=False):
+        if mutation and self._mutation_pending():
+            self._status.setText("Another VM operation is pending")
             return
-        self._start(argv, after)
-
-    def _start(self, argv, after):
-        if not argv or not argv[0]:
-            self._pump()
-            return
-        self._busy = True
-        self._start_error = False
-        self._after = after
-        self._stdout = bytearray()
-        self._stderr = bytearray()
-        self._current = " ".join(argv)
-        self._status.setText(self._busy_text())
-        self.log.appendPlainText("$ " + self._current)
-        self._proc.start(argv[0], argv[1:])
-
-    def _pump(self):
-        if self._busy or not self._queue:
-            if not self._busy and not self._queue:
-                self._status.setText("Ready")
-            return
-        argv, after = self._queue.pop(0)
-        self._start(argv, after)
-
-    def _read_out(self):
-        self._stdout.extend(bytes(self._proc.readAllStandardOutput()))
-
-    def _read_err(self):
-        self._stderr.extend(bytes(self._proc.readAllStandardError()))
-
-    def _failed(self, error):
-        if error != QProcess.ProcessError.FailedToStart or not self._busy:
-            return
-        self._busy = False
-        self._start_error = True
-        self._after = None
-        self._status.setText("Could not start the command. Install doas, or run as root.")
-        self.log.appendPlainText("failed to start")
+        # Repeated refresh/selection requests can replace older reads.
+        # Mutating jobs are never dropped or replaced by a refresh.
+        job = Command(list(argv), after, key, mutation, quiet)
+        if key:
+            for index, queued in enumerate(self._queue):
+                if queued.key == key:
+                    self._queue[index] = job
+                    return
+        self._queue.append(job)
+        self._sync_guest_actions()
         self._pump()
 
-    def _finished(self, code, _status):
-        if self._start_error:
-            self._start_error = False
+    def _start(self, job):
+        self._job = job
+        self._busy = True
+        self._stdout = bytearray()
+        self._stderr = bytearray()
+        self._out_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._err_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._current = " ".join(job.argv)
+        self._status.setText(self._busy_text())
+        if not job.quiet:
+            self.log.appendPlainText("$ " + self._current)
+        self._proc.start(job.argv[0], job.argv[1:])
+        self._proc.closeWriteChannel()
+        self._sync_guest_actions()
+
+    def _pump(self):
+        if not self._busy and not self._completing and self._queue:
+            self._start(self._queue.pop(0))
+
+    def _append_output(self, text):
+        if not text:
             return
-        self._busy = False
+        cursor = self.log.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text.replace("\r\n", "\n").replace("\r", "\n"))
+        self.log.setTextCursor(cursor)
+        self.log.ensureCursorVisible()
+
+    def _read_out(self):
+        data = bytes(self._proc.readAllStandardOutput())
+        self._stdout.extend(data)
+        if self._job and not self._job.quiet:
+            self._append_output(self._out_decoder.decode(data))
+
+    def _read_err(self):
+        data = bytes(self._proc.readAllStandardError())
+        self._stderr.extend(data)
+        if self._job and not self._job.quiet:
+            self._append_output(self._err_decoder.decode(data))
+
+    def _failed(self, error):
+        if error != QProcess.ProcessError.FailedToStart or not self._job:
+            return
+        self._complete(False, "", self._proc.errorString(), refresh=False)
+        # Wait for Qt to finish emitting error notifications before reuse.
+        QTimer.singleShot(0, self._pump)
+
+    def _finished(self, code, status):
+        if not self._job:
+            return
+        self._read_out()
+        self._read_err()
         out = self._stdout.decode("utf-8", "replace")
         err = self._stderr.decode("utf-8", "replace")
-        if out.strip():
-            self.log.appendPlainText(out.rstrip())
-        if err.strip():
-            self.log.appendPlainText(err.rstrip())
-        body = out.rstrip()
-        if err.strip():
-            body = (body + "\n" + err.rstrip()).strip()
-        callback = self._after
-        self._after = None
-        if code == 0 and callback is not None:
-            callback(out)
-        elif code != 0:
-            self._status.setText(
-                f"Command exited {code}. Authorize doas if this was a permission prompt."
-            )
-            self._show_detail("Command failed", body or f"exit {code}")
+        if not self._job.quiet:
+            self._append_output(self._out_decoder.decode(b"", final=True))
+            self._append_output(self._err_decoder.decode(b"", final=True))
+        success = code == 0 and status == QProcess.ExitStatus.NormalExit
+        if not success and not err.strip():
+            err = f"Command exited {code}"
+        authorization_failed = code in (126, 127)
+        if authorization_failed:
+            # A cancelled authorization or missing helper should not lead
+            # to a succession of automatic authentication dialogs.
+            self._queue = [job for job in self._queue if job.mutation]
+        self._complete(success, out, err, refresh=not authorization_failed)
+        QTimer.singleShot(0, self._pump)
+
+    def _complete(self, success, out, err, refresh=True):
+        job = self._job
+        self._job = None
+        self._busy = False
+        self._completing = True
+        if success and job.after:
+            try:
+                job.after(out)
+            except (ValueError, RuntimeError) as error:
+                success = False
+                err = str(error)
+        if not success:
+            self._poll_allowed = False
+            message = err.strip() or "Command failed"
+            self._last_status = message.splitlines()[-1]
+            self._show_detail("Command failed", (out + "\n" + err).strip())
+            if job.quiet:
+                self.log.appendPlainText(message)
+        elif not job.quiet and not self._busy:
+            self._poll_allowed = self._auto_poll
+            self._last_status = "Completed" if job.mutation else "Ready"
+        if job.mutation:
+            # A failed operation can also have changed guest state.
+            if refresh and not self._busy:
+                self.refresh_guests(quiet=True)
+                self.refresh_profiles(quiet=True)
+                if self.stack.currentIndex() == 3:
+                    self.refresh_devices()
+            if QSystemTrayIcon.isSystemTrayAvailable() and not self.isVisible():
+                icon = QSystemTrayIcon.MessageIcon.Information if success else QSystemTrayIcon.MessageIcon.Warning
+                self.tray.showMessage("vm-bhyve", "VM operation complete" if success else self._last_status, icon)
         if not self._busy:
-            self._pump()
+            self._status.setText(self._last_status)
+        self._completing = False
+        self._sync_guest_actions()
 
     def _fill(self, table, rows, columns, select_column=None, select_value=None):
         fill_table(table, rows, columns, select_column, select_value)
@@ -1101,6 +1320,7 @@ class MainWindow(QMainWindow):
             self.paint_states(table)
         if table is self._current_table():
             filter_table(table, self.search.text())
+        self._sync_guest_actions()
 
     def _got_guests(self, out):
         rows = parse_table(out)
@@ -1109,42 +1329,39 @@ class MainWindow(QMainWindow):
             rows,
             columns_for(rows, GUEST_COLUMNS),
             "NAME",
-            self._keep_guest,
+            selected_text(self.guests, "NAME"),
         )
         running = sum(1 for row in rows if state_kind(row.get("STATE", "")) == "running")
         self._summary.setText(f"{running} running · {len(rows)} guests")
         self._sync_guest_actions()
-        if self._chain:
-            self.refresh_profiles()
 
     def _got_profile_status(self, out):
         text = out.strip() or "no profile is active"
         line = text.splitlines()[-1]
         self.profile_label.setText(line)
         self.tray.setToolTip("vm-bhyve — " + line)
-        self._run(command_argv(["profile", "list"]), self._got_profiles)
 
     def _got_profiles(self, out):
         rows = parse_table(out)
-        self._fill(self.profiles, rows, columns_for(rows, PROFILE_COLUMNS))
+        self._fill(self.profiles, rows, columns_for(rows, PROFILE_COLUMNS), "PROFILE", selected_text(self.profiles, "PROFILE"))
         self._rebuild_quick(rows)
-        if self._chain:
-            self._chain = False
-            self.refresh_catalog()
 
     def _rebuild_quick(self, rows):
         while self.quick_row.count():
             item = self.quick_row.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                if widget in self._mutation_controls:
+                    self._mutation_controls.remove(widget)
                 widget.deleteLater()
         by_name = {row.get("PROFILE", ""): row.get("DESCRIPTION", "") for row in rows}
         for name in QUICK_PROFILES:
-            if name not in by_name or not valid_name(name):
+            if name not in by_name or not valid_identifier(name):
                 continue
             button = self._button(
                 name.capitalize(),
                 lambda _checked=False, profile=name: self.apply_named(profile),
+                mutation=True,
             )
             tip = by_name.get(name) or ""
             if tip and tip != "-":
@@ -1154,7 +1371,7 @@ class MainWindow(QMainWindow):
 
     def _got_catalog(self, out):
         rows = parse_table(out)
-        self._fill(self.catalog, rows, columns_for(rows, CATALOG_COLUMNS))
+        self._fill(self.catalog, rows, columns_for(rows, CATALOG_COLUMNS), "NAME", selected_text(self.catalog, "NAME"))
 
     def _got_devices(self, out):
         rows = parse_table(out)
@@ -1165,10 +1382,11 @@ class MainWindow(QMainWindow):
         self._fill(self.devices, rows, columns_for(rows, GROUP_COLUMNS))
 
     def _then_refresh_guests(self, _out):
-        self.refresh_guests()
+        self.refresh_guests(quiet=True)
 
     def _then_refresh_profiles(self, _out):
-        self.refresh_profiles()
+        self.refresh_guests(quiet=True)
+        self.refresh_profiles(quiet=True)
 
 
 def _wake_running():
@@ -1191,11 +1409,17 @@ def run(argv):
     if _wake_running():
         return 0
     server = QLocalServer()
-    QLocalServer.removeServer(SERVER_NAME)
-    server.listen(SERVER_NAME)
-    window = MainWindow()
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    if not server.listen(SERVER_NAME):
+        if _wake_running():
+            return 0
+        QLocalServer.removeServer(SERVER_NAME)
+        if not server.listen(SERVER_NAME):
+            raise RuntimeError(server.errorString())
+    tray_only = "--tray" in argv and QSystemTrayIcon.isSystemTrayAvailable()
+    window = MainWindow(initial_refresh=not tray_only or automatic_reads())
     server.newConnection.connect(lambda: _accept(server, window))
-    if "--tray" in argv and window.tray.isVisible():
+    if tray_only:
         window.hide()
     else:
         window.show()

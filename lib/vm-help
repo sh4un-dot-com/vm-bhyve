@@ -121,8 +121,8 @@ Usage:
 _hs_device="
 Usage:
     vm device
-    vm device list
-    vm device groups
+    vm device list [-T]
+    vm device groups [-T]
     vm device check <guest>
 
 list    PCI devices, the IOMMU group this tool derived, the owning guest
@@ -134,7 +134,7 @@ check   run the passthrough checks for a guest without starting it
 
 _hs_profile="
 Usage:
-    vm profile list
+    vm profile list [-T]
     vm profile show <name>
     vm profile init
     vm profile check <name>
@@ -163,12 +163,13 @@ controller in the handoff list, not an emulated HID device.
 #
 _hs_list="
 Usage:
-    vm list [-rv] [-t <tag>]
+    vm list [-rvT] [-t <tag>]
 
 Options:
     -r      List running guests only
     -t      Filter guests by a specified tag
     -v      Verbose mode
+    -T      Escaped TSV output with headers
 "
 
 #------------------------------------------------------------------------------
@@ -434,12 +435,12 @@ Options:
 _hs_os="
 Usage:
     vm os
-    vm os list
+    vm os list [-T]
     vm os versions
     vm os latest
     vm os show <name>
     vm os fetch <name>
-    vm os install <name> [guest]
+    vm os install [-k <public-key>] <name> [guest]
     vm os menu
 
 list      names, templates, and disk sizes; no network

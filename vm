@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # SPDX-FileCopyrightText: 2016 Matt Churchyard <churchers@gmail.com>
 
+# Test fixtures source the libraries directly. The installed privileged
+# CLI must never enter fixture mode from its environment.
+unset VM_TEST_ROOT VM_TEST_QUIRKS VM_TEST_CFG_FAILS VM_OS_DIR VM_EXAMPLES
+unset DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE DEVICE_DESCRIPTIONS
+
 # get libs
 if [ -e "/usr/local/lib/vm-bhyve" ]; then
     LIB="/usr/local/lib/vm-bhyve"

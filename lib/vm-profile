@@ -27,6 +27,10 @@ profile::examples_dir(){
         return 0
     fi
 
+    if [ -n "${LIB}" ] && [ -d "${LIB%/lib/vm-bhyve}/share/examples/vm-bhyve" ]; then
+        printf '%s\n' "${LIB%/lib/vm-bhyve}/share/examples/vm-bhyve"
+        return 0
+    fi
     for _d in /usr/local/share/examples/vm-bhyve /usr/share/examples/vm-bhyve; do
         if [ -d "${_d}" ]; then
             echo "${_d}"
@@ -36,10 +40,18 @@ profile::examples_dir(){
     return 1
 }
 
+profile::valid_name(){
+    case "$1" in
+        ""|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) return 1 ;;
+    esac
+    return 0
+}
+
 profile::load(){
     local _name="$1"
     local _file
 
+    profile::valid_name "${_name}" || return 1
     _file="$(profile::dir)/${_name}.conf"
     [ -f "${_file}" ] || return 1
 
@@ -73,7 +85,7 @@ profile::active_file(){
 }
 
 profile::mark_active(){
-    echo "$1" > "$(profile::active_file)"
+    util::write_record "$(profile::active_file)" "$1"
 }
 
 profile::active_name(){
@@ -116,19 +128,20 @@ profile::init(){
 }
 
 profile::list(){
-    local _dir _file _name _desc _saved
+    local _dir _file _name _desc _saved _tsv
+    [ "$1" = "-T" ] && _tsv=1
 
     mkdir -p "$(profile::dir)"
-    printf "%-16s %s\n" "PROFILE" "DESCRIPTION"
+    util::table_row "${_tsv}" "%-16s %s\n" "PROFILE" "DESCRIPTION"
 
     _dir="$(profile::dir)"
-    for _file in ${_dir}/*.conf; do
+    for _file in "${_dir}"/*.conf; do
         [ -f "${_file}" ] || continue
         _name=$(basename "${_file}" .conf)
         _saved="${PROFILE_CONFIG}"
         profile::load "${_name}" || continue
         profile::get "_desc" "description" "" || true
-        printf "%-16s %s\n" "${_name}" "${_desc:--}"
+        util::table_row "${_tsv}" "%-16s %s\n" "${_name}" "${_desc:--}"
         PROFILE_CONFIG="${_saved}"
     done
     return 0
@@ -139,6 +152,7 @@ profile::show(){
     local _file
 
     [ -n "${_name}" ] || help::show "profile" 1
+    profile::valid_name "${_name}" || util::err "invalid profile name"
     _file="$(profile::dir)/${_name}.conf"
     [ -f "${_file}" ] || util::err "no profile named ${_name}"
     cat "${_file}"
@@ -154,7 +168,7 @@ profile::run_hook(){
         echo "hook ${_label}: ${_cmd}" >> "${VM_TEST_ROOT}/actions.log"
         return 0
     fi
-    sh -c "${_cmd}"
+    sh -c "${_cmd}" 9>&-
 }
 
 profile::snapshot_guest(){
@@ -196,10 +210,11 @@ profile::jail_stop(){
     [ -n "${_jail}" ] || return 0
     if [ -n "${VM_TEST_ROOT}" ]; then
         echo "jail-stop ${_jail}" >> "${VM_TEST_ROOT}/actions.log"
+        rm -f "${VM_TEST_ROOT}/jails/${_jail}"
         return 0
     fi
     jls -j "${_jail}" >/dev/null 2>&1 || return 0
-    jail -r "${_jail}"
+    jail -r "${_jail}" 9>&-
 }
 
 profile::jail_start(){
@@ -208,82 +223,111 @@ profile::jail_start(){
     [ -n "${_jail}" ] || return 0
     if [ -n "${VM_TEST_ROOT}" ]; then
         echo "jail-start ${_jail}" >> "${VM_TEST_ROOT}/actions.log"
+        mkdir -p "${VM_TEST_ROOT}/jails"
+        touch "${VM_TEST_ROOT}/jails/${_jail}"
         return 0
     fi
-    jail -cm "${_jail}"
+    jail -cm "${_jail}" 9>&-
+}
+
+# Serialize user-initiated lifecycle operations and profile transitions.
+# Background workers close descriptor 9, and take the separate PCI lock
+# during claims and cleanup.
+profile::guard(){
+    local _dir
+    _dir=$(device::rundir) || return 1
+    (
+        util::lock_fd 9 0 || {
+            echo "  ! another VM lifecycle operation or profile transition is in progress" >&2
+            exit 1
+        }
+        "$@"
+    ) 9>>"${_dir}/profile.lock"
+}
+
+profile::guest_started(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        device::guest_has_vm "$1"
+    else
+        vm::vmm_exists "$1" &&
+            [ -n "$(vm::bhyve_pid "$1")" ]
+    fi
 }
 
 profile::wait_started(){
-    local _guest="$1"
-    local _i=0 _lock
-
-    datastore::get_guest "${_guest}" || return 1
-    _lock="${VM_DS_PATH}/${_guest}/run.lock"
-
-    while [ "${_i}" -lt 20 ]; do
-        [ -f "${_lock}" ] && return 0
-        _i=$((_i + 1))
-        # The worker reaches vm::lock quickly. Once it has had a moment
-        # and neither the lock nor the process exists, start failed.
-        if [ "${_i}" -gt 4 ] && ! pgrep -f "[v]m _run .*${_guest}" >/dev/null 2>&1; then
-            return 1
+    local _guest="$1" _i=0 _ready=0 _timeout="${PROF_START_TIMEOUT:-30}"
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        profile::guest_started "${_guest}"
+        return $?
+    fi
+    while [ "${_i}" -lt $((_timeout * 4)) ]; do
+        if vm::local_worker_active "${_guest}" && profile::guest_started "${_guest}"; then
+            _ready=$((_ready + 1))
+            [ "${_ready}" -ge 3 ] && return 0
+        else
+            _ready=0
+            if [ "${_i}" -ge 4 ] && ! vm::local_worker_active "${_guest}"; then
+                return 1
+            fi
         fi
+        _i=$((_i + 1))
         sleep 0.25
-    done
-
-    [ -f "${_lock}" ]
-}
-
-profile::guest_holds_owner(){
-    local _guest="$1"
-    local _dir _file _cur
-
-    _dir="$(device::rundir)/owners"
-    for _file in ${_dir}/*; do
-        [ -f "${_file}" ] || continue
-        _cur=$(head -n 1 "${_file}")
-        [ "${_cur}" = "${_guest}" ] && return 0
     done
     return 1
 }
 
 profile::wait_stopped(){
-    local _guest="$1"
-    local _i=0
-
-    if [ -n "${VM_TEST_ROOT}" ]; then
-        rm -f "${VM_TEST_ROOT}/vmm/${_guest}"
-        return 0
-    fi
-
+    local _guest="$1" _i=0 _limit="${PROF_STOP_TIMEOUT:-45}" _force="${PROF_FORCE_POWEROFF:-no}"
     while device::guest_is_running "${_guest}"; do
-        _i=$((_i + 1))
-        if [ "${_i}" -ge 45 ]; then
-            echo "  * ${_guest} did not exit; forcing power off"
-            bhyvectl --force-poweroff --vm="${_guest}" >/dev/null 2>&1
-            bhyvectl --destroy --vm="${_guest}" >/dev/null 2>&1
-            break
+        if [ "${_i}" -ge "${_limit}" ]; then
+            if ! util::yesno "${_force}"; then
+                echo "  ! ${_guest} did not shut down in ${_limit}s; profile change aborted" >&2
+                return 1
+            fi
+            echo "  * forcing power off ${_guest}"
+            core::poweroff -f "${_guest}" || return 1
+            _i=0
+            _limit=10
+            # Wait once after the configured forced shutdown.
+            _force=no
         fi
         sleep 1
-    done
-
-    # The worker drops ownership after bhyve exits. Wait so the next
-    # handoff cannot race that restore. If the worker was killed, drop
-    # the lock here once the guest is confirmed down.
-    _i=0
-    while profile::guest_holds_owner "${_guest}" || device::guest_is_running "${_guest}"; do
-        if device::guest_is_running "${_guest}" && [ "${_i}" -ge 10 ]; then
-            echo "  ! ${_guest} is still running" >&2
-            return 1
-        fi
         _i=$((_i + 1))
-        if [ "${_i}" -ge 25 ]; then
-            device::release_guest "${_guest}"
-            return 0
-        fi
-        sleep 0.2
     done
-    return 0
+    # A worker that exited unexpectedly may have left a handoff record.
+    # Retry restoration only after the worker and VMM have both gone.
+    datastore::get_guest "${_guest}" || return 1
+    config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
+    device::release_guest "${_guest}"
+}
+
+profile::stop_guest(){
+    local _guest="$1"
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        echo "stop ${_guest}" >> "${VM_TEST_ROOT}/actions.log"
+        rm -f "${VM_TEST_ROOT}/vmm/${_guest}"
+    else
+        core::stop_one "${_guest}" profile || return 1
+    fi
+    profile::wait_stopped "${_guest}"
+}
+
+profile::start_guest(){
+    local _guest="$1"
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        datastore::get_guest "${_guest}" || return 1
+        config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
+        device::claim_all "${_guest}" || return 1
+        echo "start ${_guest}" >> "${VM_TEST_ROOT}/actions.log"
+        mkdir -p "${VM_TEST_ROOT}/vmm"
+        touch "${VM_TEST_ROOT}/vmm/${_guest}"
+    else
+        core::start "${_guest}" || return 1
+    fi
+    if ! profile::wait_started "${_guest}"; then
+        echo "  ! ${_guest} did not stay up. See its vm-bhyve.log." >&2
+        return 1
+    fi
 }
 
 profile::guest_bsfs(){
@@ -304,10 +348,11 @@ profile::check_handoff(){
     local _allow="$1"
     local _console="$2"
     local _bsf _gap _g _fail=0
+    local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE
 
     [ -n "${_allow}" ] || return 0
 
-    if ! device::inventory >/dev/null; then
+    if ! device::load_topology; then
         echo "  ! cannot read PCI inventory (pciconf)" >&2
         return 1
     fi
@@ -336,21 +381,39 @@ profile::check_handoff(){
     return ${_fail}
 }
 
+profile::jail_running(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        [ -e "${VM_TEST_ROOT}/jails/$1" ]
+    else
+        jls -j "$1" >/dev/null 2>&1
+    fi
+}
+
 profile::already_active(){
-    local _name="$1"
-    local _start="$2"
-    local _stop="$3"
-    local _g _cur
+    local _name="$1" _cur _g _bsf _owner _drv _file _keep=""
 
     _cur=$(profile::active_name 2>/dev/null || true)
     [ "${_cur}" = "${_name}" ] || return 1
-
-    for _g in ${_start}; do
-        device::guest_is_running "${_g}" || return 1
+    for _g in ${PROF_START}; do
+        profile::guest_started "${_g}" || return 1
+        _keep="${_keep} $(profile::guest_bsfs "${_g}" | tr '\n' ' ')"
     done
-    for _g in ${_stop}; do
+    for _g in ${PROF_STOP}; do
         device::guest_is_running "${_g}" && return 1
     done
+    for _bsf in ${PROF_HANDOFF}; do
+        _owner=$(device::owner_get "${_bsf}" 2>/dev/null || true)
+        [ -n "${_owner}" ] && util::contains_word "${PROF_START}" "${_owner}" || return 1
+        util::contains_word "$(profile::guest_bsfs "${_owner}" | tr '\n' ' ')" "${_bsf}" || return 1
+        _drv=$(device::driver_of "${_bsf}") || return 1
+        case "${_drv}" in ppt*) ;; *) return 1 ;; esac
+    done
+    for _file in "$(device::rundir)/handoff"/*; do
+        [ -f "${_file}" ] || continue
+        util::contains_word "${_keep}" "$(device::file_get "${_file}" bsf)" || return 1
+    done
+    for _g in ${PROF_JAIL_START}; do profile::jail_running "${_g}" || return 1; done
+    for _g in ${PROF_JAIL_STOP}; do profile::jail_running "${_g}" && return 1; done
     return 0
 }
 
@@ -371,61 +434,90 @@ profile::read_fields(){
     profile::get "PROF_DISPLAY" "display_hook" "" || true
     profile::get "PROF_JAIL_START" "jail_start" "" || true
     profile::get "PROF_JAIL_STOP" "jail_stop" "" || true
+    profile::get "PROF_START_TIMEOUT" "start_timeout" "30" || true
+    profile::get "PROF_STOP_TIMEOUT" "stop_timeout" "45" || true
+    profile::get "PROF_FORCE_POWEROFF" "force_poweroff" "no" || true
 }
 
+# Validate the complete plan before stopping a guest or binding devices.
+# Build a per-device owner map from each target guest's actual config.
 profile::validate(){
-    local _name="$1"
-    local _g _s _bsf _hit _union="" _fail=0
+    local _g _bsf _entry _fail=0 _file _owner _timeout
+    PROF_DEVICE_MAP=""
+    PROF_KEEP=""
+
+    for _timeout in "${PROF_START_TIMEOUT}" "${PROF_STOP_TIMEOUT}"; do
+        case "${_timeout}" in ""|*[!0-9]*) echo "  ! invalid profile timeout" >&2; return 1 ;; esac
+        if [ "${_timeout}" -lt 1 ] || [ "${_timeout}" -gt 600 ]; then
+            echo "  ! profile timeouts must be between 1 and 600 seconds" >&2
+            return 1
+        fi
+    done
+
+    for _g in ${PROF_START} ${PROF_STOP}; do
+        if ! util::check_name "${_g}" || ! datastore::get_guest "${_g}"; then
+            echo "  ! guest ${_g} does not exist" >&2
+            _fail=1
+        elif [ -f "${VM_DS_PATH}/${_g}/run.lock" ] &&
+            [ "$(head -n 1 "${VM_DS_PATH}/${_g}/run.lock")" != "$(hostname)" ]; then
+            echo "  ! guest ${_g} is locked by another host" >&2
+            _fail=1
+        fi
+    done
+    [ "${_fail}" -eq 0 ] || return 1
 
     for _g in ${PROF_START}; do
-        for _s in ${PROF_STOP}; do
-            if [ "${_g}" = "${_s}" ]; then
-                echo "  ! ${_g} is in both start and stop" >&2
+        if util::contains_word "${PROF_STOP}" "${_g}"; then
+            echo "  ! ${_g} is in both start and stop" >&2
+            _fail=1
+        fi
+        datastore::get_guest "${_g}" || return 1
+        config::load "${VM_DS_PATH}/${_g}/${_g}.conf"
+        device::preflight "${_g}" "${PROF_HANDOFF}" "${PROF_STOP}" "${PROF_CONSOLE}" || _fail=1
+        for _bsf in $(device::guest_bsfs); do
+            if util::contains_word "${PROF_KEEP}" "${_bsf}"; then
+                echo "  ! ${_bsf} is assigned to multiple target guests or slots" >&2
                 _fail=1
+            else
+                PROF_KEEP="${PROF_KEEP}${PROF_KEEP:+ }${_bsf}"
+                PROF_DEVICE_MAP="${PROF_DEVICE_MAP}${PROF_DEVICE_MAP:+ }${_bsf}=${_g}"
             fi
         done
-        if [ -z "${VM_TEST_ROOT}" ]; then
-            datastore::get_guest "${_g}" || {
-                echo "  ! start guest ${_g} does not exist" >&2
-                _fail=1
-            }
-        fi
     done
 
-    for _g in ${PROF_STOP}; do
-        if [ -z "${VM_TEST_ROOT}" ]; then
-            datastore::get_guest "${_g}" || {
-                echo "  ! stop guest ${_g} does not exist" >&2
-                _fail=1
-            }
+    for _bsf in ${PROF_HANDOFF}; do
+        if ! util::contains_word "${PROF_KEEP}" "${_bsf}"; then
+            echo "  ! handoff ${_bsf} is not a passthru device of any guest in start" >&2
+            _fail=1
         fi
     done
-
     if [ -z "${PROF_START}" ] && [ -n "${PROF_HANDOFF}" ]; then
-        echo "  ! handoff is set but no guest is started; the devices would leave the host with nowhere to go" >&2
+        echo "  ! handoff has nowhere to go; the profile starts no guest" >&2
         _fail=1
     fi
-
-    # Every handed-off device must appear in some guest this profile starts,
-    # otherwise bhyve will not open it and the host has lost it.
-    if [ -n "${PROF_START}" ] && [ -z "${VM_TEST_ROOT}" ]; then
-        for _g in ${PROF_START}; do
-            _union="${_union} $(profile::guest_bsfs "${_g}" | tr '\n' ' ')"
-        done
-        for _bsf in ${PROF_HANDOFF}; do
-            _hit=0
-            for _g in ${_union}; do
-                [ "${_g}" = "${_bsf}" ] && _hit=1
-            done
-            if [ "${_hit}" -eq 0 ]; then
-                echo "  ! handoff ${_bsf} is not a passthru device of any guest in start" >&2
-                _fail=1
-            fi
-        done
-    fi
-
     profile::check_handoff "${PROF_HANDOFF}" "${PROF_CONSOLE}" || _fail=1
-    return ${_fail}
+
+    # A desktop transition must not detach a device still in use by a
+    # guest outside its stop set.
+    for _file in "$(device::rundir)/handoff"/*; do
+        [ -f "${_file}" ] || continue
+        _bsf=$(device::file_get "${_file}" bsf)
+        util::contains_word "${PROF_KEEP}" "${_bsf}" && continue
+        _owner=$(device::owner_get "${_bsf}" 2>/dev/null || device::file_get "${_file}" guest)
+        if device::guest_is_running "${_owner}" && ! util::contains_word "${PROF_STOP}" "${_owner}"; then
+            echo "  ! ${_bsf} is in use by ${_owner}, which is outside the stop set" >&2
+            _fail=1
+        fi
+    done
+    return "${_fail}"
+}
+
+profile::target_owner(){
+    local _entry
+    for _entry in ${PROF_DEVICE_MAP}; do
+        [ "${_entry%%=*}" = "$1" ] && { echo "${_entry#*=}"; return 0; }
+    done
+    return 1
 }
 
 profile::check(){
@@ -449,131 +541,192 @@ profile::check(){
     return 1
 }
 
-profile::rollback_handoff(){
-    local _keep="$1"
-
-    echo "  * returning handed-off devices to the host" >&2
-    device::restore_except "${_keep}"
+profile::apply(){
+    profile::guard profile::apply_locked "$@"
 }
 
-profile::apply(){
-    local _name="$1"
-    local _g _snap _be _now _owner
+# Keep a copy of the original handoff records. Recovery uses these to
+# restart guests stopped by this transition with their original devices.
+profile::save_handoffs(){
+    local _destination="$1" _file
+    for _file in "$(device::rundir)/handoff"/*; do
+        [ -f "${_file}" ] || continue
+        cp "${_file}" "${_destination}/" || return 1
+    done
+    return 0
+}
+
+profile::apply_locked(){
+    local _name="$1" _now _snap _be _g _previous _journal _transition _profile_pid
+    local _started="" _stopped="" _jails_started="" _jails_stopped=""
 
     [ -n "${_name}" ] || help::show "profile" 1
     profile::load "${_name}" || util::err "no profile named ${_name}"
     profile::read_fields
-
     echo "Applying profile ${_name}: ${PROF_DESC:--}"
 
-    if profile::already_active "${_name}" "${PROF_START}" "${PROF_STOP}"; then
+    profile::validate "${_name}" || return 1
+    if profile::already_active "${_name}"; then
         echo "  * ${_name} is already active"
         return 0
     fi
 
-    profile::validate "${_name}" || return 1
-
     _now=$(date +"%Y%m%d-%H%M%S")
     _snap="profile-${_name}-${_now}"
     _be="vm-${_name}-${_now}"
-
     if util::yesno "${PROF_SNAPSHOT}"; then
         for _g in ${PROF_START} ${PROF_STOP}; do
             echo "  * snapshot ${_g}@${_snap}"
             profile::snapshot_guest "${_g}" "${_snap}" || return 1
         done
     fi
-
     if util::yesno "${PROF_BOOTENV}"; then
-        echo "  * boot environment ${_be}"
         profile::bootenv "${_be}" || return 1
     fi
+
+    _previous=$(profile::active_name 2>/dev/null || true)
+    _journal=$(mktemp -d "$(device::rundir)/transition.XXXXXX") || return 1
+    _transition="${_journal##*/}"
+    # $$ refers to the original script even in a subshell. Record the PID
+    # of the guard that actually holds the profile lock.
+    _profile_pid=$(exec /bin/sh -c 'printf "%s\n" "$PPID"')
+    if [ -z "$(util::process_start "${_profile_pid}")" ]; then
+        rm -rf "${_journal}"
+        return 1
+    fi
+    if ! device::locked profile::save_handoffs "${_journal}"; then
+        rm -rf "${_journal}"
+        return 1
+    fi
+
+    # A failed or interrupted transition can never leave a success marker.
+    rm -f "$(profile::active_file)" || { rm -rf "${_journal}"; return 1; }
+    trap 'trap - EXIT HUP INT TERM; profile::recover && rm -rf "${_journal}"; exit 1' EXIT HUP INT TERM
+    if profile::transition && profile::mark_active "${_name}"; then
+        trap - EXIT HUP INT TERM
+        rm -rf "${_journal}"
+        if util::yesno "${PROF_SNAPSHOT}"; then
+            echo "Rollback with: vm rollback <guest>@${_snap}"
+        fi
+        echo "Profile ${_name} is active"
+        return 0
+    fi
+    trap - EXIT HUP INT TERM
+    if profile::recover; then
+        rm -rf "${_journal}"
+    fi
+    return 1
+}
+
+profile::transition(){
+    local _g _owner
 
     for _g in ${PROF_STOP}; do
         if device::guest_is_running "${_g}"; then
             echo "  * stopping ${_g}"
-            if [ -n "${VM_TEST_ROOT}" ]; then
-                echo "stop ${_g}" >> "${VM_TEST_ROOT}/actions.log"
-            else
-                core::stop "${_g}" || return 1
-            fi
-            profile::wait_stopped "${_g}" || return 1
+            _stopped="${_stopped} ${_g}"
+            profile::stop_guest "${_g}" || return 1
         fi
     done
-
     for _g in ${PROF_JAIL_STOP}; do
-        echo "  * stopping jail ${_g}"
-        profile::jail_stop "${_g}" || return 1
-    done
-
-    # Drop devices this profile does not keep, then bind the ones it does.
-    # restore_except is a no-op when the previous guest already returned them.
-    device::restore_except "${PROF_HANDOFF}" || return 1
-
-    _owner="${PROF_START%% *}"
-    for _g in ${PROF_HANDOFF}; do
-        echo "  * handing ${_g} to ppt for ${_owner}"
-        if ! device::handoff_one "${_g}" "${_owner}" "${_name}"; then
-            echo "  ! failed to hand ${_g} to ppt" >&2
-            profile::rollback_handoff ""
-            return 1
+        if profile::jail_running "${_g}"; then
+            _jails_stopped="${_jails_stopped} ${_g}"
+            profile::jail_stop "${_g}" || return 1
         fi
+    done
+    device::restore_except "${PROF_KEEP}" || return 1
+
+    for _g in ${PROF_HANDOFF}; do
+        _owner=$(profile::target_owner "${_g}") || return 1
+        echo "  * handing ${_g} to ppt for ${_owner}"
+        device::handoff_one "${_g}" "${_owner}" "${_name}" "${_transition}" "${_profile_pid}" || return 1
     done
 
     for _g in ${PROF_JAIL_START}; do
-        echo "  * starting jail ${_g}"
-        if ! profile::jail_start "${_g}"; then
-            profile::rollback_handoff ""
-            return 1
+        if ! profile::jail_running "${_g}"; then
+            _jails_started="${_jails_started} ${_g}"
+            profile::jail_start "${_g}" || return 1
         fi
     done
-
-    if ! profile::run_hook "pre_hook" "${PROF_PRE}"; then
-        profile::rollback_handoff ""
-        return 1
-    fi
+    profile::run_hook "pre_hook" "${PROF_PRE}" || return 1
 
     for _g in ${PROF_START}; do
-        if device::guest_is_running "${_g}"; then
-            echo "  * ${_g} is already running"
-            continue
-        fi
-        echo "  * starting ${_g}"
-        if [ -n "${VM_TEST_ROOT}" ]; then
-            echo "start ${_g}" >> "${VM_TEST_ROOT}/actions.log"
-            mkdir -p "${VM_TEST_ROOT}/vmm"
-            touch "${VM_TEST_ROOT}/vmm/${_g}"
-        else
-            if ! core::start "${_g}"; then
-                profile::rollback_handoff ""
-                return 1
-            fi
-            if ! profile::wait_started "${_g}"; then
-                echo "  ! ${_g} did not stay up. See its vm-bhyve.log." >&2
-                profile::rollback_handoff ""
-                return 1
-            fi
+        if ! profile::guest_started "${_g}"; then
+            echo "  * starting ${_g}"
+            _started="${_started} ${_g}"
+            profile::start_guest "${_g}" || return 1
         fi
     done
+    for _g in ${PROF_START}; do profile::guest_started "${_g}" || return 1; done
+    for _g in ${PROF_STOP}; do device::guest_is_running "${_g}" && return 1; done
 
-    profile::run_hook "display_hook" "${PROF_DISPLAY}" || \
-        echo "  * display hook failed; the guest is up and its own outputs are unaffected" >&2
-    profile::run_hook "post_hook" "${PROF_POST}" || \
-        echo "  * post hook failed" >&2
-
-    profile::mark_active "${_name}"
-    if util::yesno "${PROF_SNAPSHOT}"; then
-        echo "Rollback with: vm rollback <guest>@${_snap}"
-    fi
-    echo "Profile ${_name} is active"
+    profile::run_hook "display_hook" "${PROF_DISPLAY}" || echo "  * display hook failed" >&2
+    profile::run_hook "post_hook" "${PROF_POST}" || echo "  * post hook failed" >&2
     return 0
+}
+
+# Recover only resources touched by this attempt. Leave devices held by
+# running guests reserved, and report any incomplete recovery.
+profile::recover(){
+    local _g _file _bsf _old_profile _rc=0
+    local PROF_FORCE_POWEROFF=no
+    echo "  * recovering from unsuccessful profile transition" >&2
+
+    for _g in ${_started}; do
+        if device::guest_is_running "${_g}"; then
+            profile::stop_guest "${_g}" || _rc=1
+        fi
+    done
+    for _g in ${_jails_started}; do
+        profile::jail_stop "${_g}" || _rc=1
+    done
+    device::restore_except "" "${_transition}" || _rc=1
+
+    for _g in ${_stopped}; do
+        if device::guest_is_running "${_g}"; then
+            # A timed-out shutdown may complete asynchronously.
+            _rc=1
+            continue
+        fi
+        for _file in "${_journal}"/*; do
+            [ -f "${_file}" ] || continue
+            [ "$(device::file_get "${_file}" guest)" = "${_g}" ] || continue
+            _bsf=$(device::file_get "${_file}" bsf)
+            _old_profile=$(device::file_get "${_file}" profile)
+            device::handoff_one "${_bsf}" "${_g}" "${_old_profile}" "" "${_profile_pid}" || _rc=1
+        done
+        profile::start_guest "${_g}" || _rc=1
+    done
+    for _g in ${_jails_stopped}; do
+        profile::jail_running "${_g}" || profile::jail_start "${_g}" || _rc=1
+    done
+    if [ "${_rc}" -eq 0 ] && [ -n "${_previous}" ] && profile::load "${_previous}"; then
+        profile::read_fields
+        profile::mark_active "${_previous}"
+        if ! profile::already_active "${_previous}"; then
+            rm -f "$(profile::active_file)"
+            _rc=1
+        else
+            profile::run_hook "display_hook" "${PROF_DISPLAY}" || _rc=1
+        fi
+    fi
+    if [ "${_rc}" -ne 0 ]; then
+        echo "  ! recovery incomplete; check vm list, vm device, and guest logs. Saved handoffs: ${_journal}" >&2
+    fi
+    return "${_rc}"
 }
 
 profile::status(){
     local _name
-
     if _name=$(profile::active_name); then
-        echo "${_name}"
+        if profile::load "${_name}"; then
+            profile::read_fields
+            if profile::already_active "${_name}"; then
+                echo "${_name}"
+                return 0
+            fi
+        fi
+        echo "${_name} (degraded)"
     else
         echo "no profile is active"
     fi
@@ -588,7 +741,7 @@ profile::dispatch(){
     shift
 
     case "${_cmd}" in
-        list) profile::list ;;
+        list) profile::list "$@" ;;
         show) profile::show "$@" ;;
         init) profile::init ;;
         check) profile::check "$@" ;;

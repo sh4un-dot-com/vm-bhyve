@@ -8,18 +8,49 @@ applies a workspace profile, and shows the install catalog by running vm.
 make install places a menu entry and a tray autostart file for KDE.
 """
 
+import ipaddress
 import os
 import re
 import sys
 
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+VM_PATH = "/usr/local/sbin/vm"
+HELPER_PATH = "/usr/local/libexec/vm-bhyve-plasma-helper"
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,229}[A-Za-z0-9]")
+IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+TSV_ESCAPE = re.compile(r"\\([\\trn])")
+
+
+def unescape_field(value):
+    characters = {"\\": "\\", "t": "\t", "r": "\r", "n": "\n"}
+    return TSV_ESCAPE.sub(lambda match: characters[match.group(1)], value)
+
 
 
 def parse_table(text):
-    """Parse column-aligned vm output. The header row names the fields."""
-    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    """Read the CLI's escaped TSV format, with legacy table support."""
+    lines = text.splitlines()
     if not lines:
         return []
+    if "\t" in lines[0]:
+        names = lines[0].split("\t")
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate table headers")
+        rows = []
+        for line in lines[1:]:
+            values = line.split("\t")
+            if len(values) != len(names):
+                raise ValueError("Malformed vm table row")
+            rows.append(dict(zip(names, map(unescape_field, values))))
+        return rows
+
+    lines = [line.rstrip() for line in lines]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines:
+        return []
+    # Human-formatted group output has a footer after a blank line.
+    if "" in lines:
+        lines = lines[:lines.index("")]
     header = lines[0]
     starts = []
     index = 0
@@ -48,7 +79,11 @@ def parse_table(text):
 
 
 def valid_name(value):
-    return bool(value) and NAME_RE.match(value) is not None
+    return bool(value) and NAME_RE.fullmatch(value) is not None
+
+
+def valid_identifier(value):
+    return bool(value) and IDENTIFIER_RE.fullmatch(value) is not None
 
 
 def state_kind(state):
@@ -60,8 +95,11 @@ def state_kind(state):
         return "stopped"
     if text.startswith("suspended"):
         return "suspended"
-    if text.startswith("locked"):
-        return "locked"
+    if text.startswith("stale lock"):
+        return "stale"
+    for kind in ("locked", "starting", "bootloader", "rebooting", "stopping", "orphaned"):
+        if text.startswith(kind):
+            return kind
     return "other"
 
 
@@ -73,11 +111,11 @@ def row_visible(values, query):
     return needle in " ".join(values).lower()
 
 
-SNAP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$")
+SNAP_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,254}")
 
 
 def valid_snap(value):
-    return bool(value) and SNAP_RE.match(value) is not None
+    return bool(value) and SNAP_RE.fullmatch(value) is not None
 
 
 _GUEST_ACTIONS = (
@@ -88,6 +126,7 @@ _GUEST_ACTIONS = (
     "reset",
     "poweroff",
     "console",
+    "display",
     "info",
     "snapshot",
     "rollback",
@@ -95,29 +134,55 @@ _GUEST_ACTIONS = (
 )
 
 
-def guest_actions(state, selected=True):
-    """Which guest buttons apply. Power off stays available so a bootloader can be cleared."""
+def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False):
+    """Actions are enabled only for eligible guest states and capabilities."""
     flags = {name: False for name in _GUEST_ACTIONS}
     if not selected:
         return flags
     kind = state_kind(state)
     running = kind == "running"
+    idle = kind in ("stopped", "suspended")
     flags.update(
         {
-            "start": kind in ("stopped", "suspended"),
-            "stop": running,
+            "start": idle or kind == "stale",
+            "stop": running or kind in ("starting", "rebooting"),
             "restart": running,
-            "suspend": running,
+            "suspend": running and suspend,
             "reset": running,
-            "poweroff": True,
-            "console": True,
+            "poweroff": running or kind in ("bootloader", "orphaned", "stopping"),
+            "console": running or kind == "bootloader",
+            "display": bool(vnc) and running,
             "info": True,
-            "snapshot": True,
-            "rollback": True,
-            "destroy": True,
+            "snapshot": zfs and (running or idle),
+            "rollback": zfs and idle,
+            "destroy": idle,
         }
     )
     return flags
+
+
+def vnc_target(endpoint):
+    """Return a VNC URL or an absolute Unix socket path from vm list."""
+    endpoint = (endpoint or "").strip()
+    if endpoint.startswith("/"):
+        return endpoint
+    host, separator, port = endpoint.rpartition(":")
+    if not separator or not port.isascii() or not port.isdigit():
+        return ""
+    if not 1 <= int(port) <= 65535:
+        return ""
+    host = host.strip("[]")
+    if host in ("", "0.0.0.0", "*"):
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    try:
+        if ipaddress.ip_address(host).version == 6:
+            host = f"[{host}]"
+    except ValueError:
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", host):
+            return ""
+    return f"vnc://{host}:{int(port)}"
 
 
 def columns_for(rows, preferred):
@@ -129,9 +194,23 @@ def columns_for(rows, preferred):
     return present + extra
 
 
-def command_argv(args):
-    """Build a vm command. Root runs vm. Everyone else uses doas -n."""
-    vm = os.environ.get("VM_PLASMA_VM", "vm")
+def read_command(args):
+    if not args:
+        return False
+    if args[0] in ("version", "list", "info"):
+        return True
+    if len(args) < 2:
+        return False
+    return args[1] in {
+        "profile": ("status", "list", "show", "check"),
+        "device": ("list", "groups", "check"),
+        "os": ("list", "show", "versions"),
+    }.get(args[0], ())
+
+
+def command_argv(args, control=False, interactive=False):
+    """Keep the desktop process unprivileged and use the session's Polkit agent."""
+    vm = os.environ.get("VM_PLASMA_VM", VM_PATH)
     mode = os.environ.get("VM_PLASMA_ELEVATE", "auto")
     if mode == "none":
         return [vm, *args]
@@ -141,22 +220,17 @@ def command_argv(args):
         root = False
     if mode == "auto" and root:
         return [vm, *args]
-    return ["doas", "-n", vm, *args]
+    if mode == "doas":
+        return ["doas", *([] if interactive else ["-n"]), vm, *args]
+    operation = "control" if control or not read_command(args) else "read"
+    pkexec = ["pkexec"]
+    if not interactive:
+        pkexec.append("--disable-internal-agent")
+    return [*pkexec, HELPER_PATH, operation, *args]
 
 
 def interactive_argv(args):
-    """A vm command that may ask for a doas password. No -n flag."""
-    vm = os.environ.get("VM_PLASMA_VM", "vm")
-    mode = os.environ.get("VM_PLASMA_ELEVATE", "auto")
-    if mode == "none":
-        return [vm, *args]
-    try:
-        root = os.geteuid() == 0
-    except AttributeError:
-        root = False
-    if mode == "auto" and root:
-        return [vm, *args]
-    return ["doas", vm, *args]
+    return command_argv(args, interactive=True)
 
 
 def main(argv=None):

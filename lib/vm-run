@@ -26,15 +26,20 @@ vm::run(){
     # try to load datstore details
     datastore::get_guest "${_name}" || exit 5
 
-    # bail out immediately if guest running
-    vm::confirm_stopped "${_name}" "1" || exit 10
+    # Acquire the guest lock before creating any resources or claiming PCI
+    # devices. The record stays live throughout startup, reboot and cleanup.
+    vm::lock || exit 10
+    trap 'vm::finish "$?"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
 
     if [ -d "${VM_DS_PATH}/${_name}/.cloud-init" ] && [ ! -f "${VM_DS_PATH}/${_name}/seed.iso" ]; then
       makefs -t cd9660 -o R,L=cidata "${VM_DS_PATH}/${_name}/seed.iso" "${VM_DS_PATH}/${_name}/.cloud-init" || util::err "Can't write seed.iso for cloud-init"
       util::log "guest" "${_name}" "created ${VM_DS_PATH}/${_name}/seed.iso for cloud-init"
     fi
 
-    config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
     config::get "_memory" "memory"
     config::get "_loader" "loader"
     config::get "_bootdisk" "disk0_name"
@@ -126,6 +131,13 @@ vm::run(){
         exit 15
     fi
 
+    # Reserve PCI devices before allocating TAPs, graphics ports and
+    # other per-guest resources. This claim repeats preflight under lock.
+    if ! device::claim_all "${_name}"; then
+        util::log "guest" "${_name}" "fatal; pci passthrough check or claim failed"
+        exit 15
+    fi
+
     # wired memory?
     if config::yesno "wired_memory"; then
         _wiredmem="1"
@@ -165,21 +177,15 @@ vm::run(){
     vm::bhyve_device_sound
     vm::bhyve_device_console
 
-    # A failure here must still reach the tap cleanup below. exit would
-    # leak the tap interfaces created while the device string was built.
-    _exit=0
-    if ! device::preflight "${_name}"; then
-        util::log "guest" "${_name}" "fatal; pci passthrough check failed"
-        _exit=15
-    elif ! device::claim_all "${_name}"; then
-        util::log "guest" "${_name}" "fatal; pci device is owned by another guest"
-        _exit=15
-    else
-    vm::lock
     util::log "guest" "${_name}" "booting"
     cd /
 
     while true; do
+        if [ -f "${VM_DS_PATH}/${_name}/stop.request" ]; then
+            _exit=0
+            break
+        fi
+        vm::set_state Starting
 
         # destroy existing vmm
         # freebsd seems happy to run a bhyveload/bhyve loop
@@ -231,9 +237,14 @@ vm::run(){
         # reasonably ugly hack to remove wait option after first run
         [ "${_run}" -eq "2" ] && vm::bhyve_device_fbuf_clear_wait
 
+        if [ -f "${VM_DS_PATH}/${_name}/stop.request" ]; then
+            _exit=0
+            break
+        fi
+
         # load guest
         if [ -z "${_firmware}" ]; then
-
+            vm::set_state Bootloader
             guest::load "${_iso}"
             _exit=$?
 
@@ -276,6 +287,13 @@ vm::run(){
         [ -n "${_iso_dev}" ] && util::log "guest" "${_name}" " [bhyve iso device: ${_iso_dev}]"
         util::log "guest" "${_name}" "starting bhyve (run ${_run})"
 
+        if [ -f "${VM_DS_PATH}/${_name}/stop.request" ]; then
+            _exit=0
+            break
+        fi
+        # A process check supplies Running once bhyve actually starts.
+        vm::set_state Starting
+
         # call rctl now as next line will block until bhyve exits
         rctl::set &
 
@@ -300,26 +318,56 @@ vm::run(){
         # suspend
         [ -f "${VM_DS_PATH}/${_name}/suspending.lock" ] && break
 
+        # A stop request wins over on_restart/on_fault. Restart uses its
+        # existing flag and wakes the worker without releasing its devices.
+        if [ -f "${VM_DS_PATH}/${_name}/stop.request" ]; then
+            break
+        fi
+
         # decide what to do with exit code
         vm::handle_exit "_action" ${_exit}
         [ "${_action}" != "restart" ] && break
 
         util::log "guest" "${_name}" "restarting"
+        vm::set_state Rebooting
 
         # remove install iso so guest reboots from disk
-        # after install non-uefi guests will still get install cd until a full shutdown+restart
-        # as we don't reset _iso_dev
         _iso=""
+        _iso_dev=""
         _run=$((_run + 1))
     done
+
+    exit ${_exit}
+}
+
+# The EXIT trap also covers errors from the loader, firmware, and device
+# setup routines. Never destroy resources belonging to a live bhyve process.
+vm::finish(){
+    local _status="$1"
+    trap - EXIT HUP INT TERM
+    if ! vm::cleanup && [ "${_status}" -eq 0 ]; then
+        _status=1
+    fi
+    exit "${_status}"
+}
+
+vm::cleanup(){
+    local _device _rc=0
+    vm::set_state Stopping
+
+    if [ -n "$(vm::bhyve_pid "${_name}")" ] || [ -n "$(vm::loader_pids "${_name}")" ]; then
+        util::log "guest" "${_name}" "guest process remains active; preserving resources and ownership"
+        return 1
+    fi
+    if vm::vmm_exists "${_name}" && ! bhyvectl --destroy --vm="${_name}" >/dev/null 2>&1; then
+        util::log "guest" "${_name}" "unable to destroy VMM; preserving resources and ownership"
+        return 1
     fi
 
     vm::tpm_stop
-
-    # destroy taps
-    for _devices in ${_taplist}; do
-        util::log "guest" "${_name}" "destroying network device ${_devices}"
-        ifconfig "${_devices}" destroy
+    for _device in ${_taplist}; do
+        util::log "guest" "${_name}" "destroying network device ${_device}"
+        ifconfig "${_device}" destroy || _rc=1
     done
 
     if [ -e "${VM_DS_PATH}/${_name}/suspending.lock" ]; then
@@ -327,10 +375,8 @@ vm::run(){
     else
         util::log "guest" "${_name}" "stopped"
     fi
-    [ -e "/dev/vmm/${_name}" ] && bhyvectl --destroy --vm=${_name} >/dev/null 2>&1
-
-    vm::unlock
-    exit ${_exit}
+    vm::unlock || _rc=1
+    return "${_rc}"
 }
 
 # check the configured loader can run on this host architecture
@@ -580,29 +626,138 @@ vm::handle_exit(){
 # @param string - the name of the guest to lock
 #
 vm::lock(){
-    hostname > "${VM_DS_PATH}/${_name}/run.lock"
+    device::locked vm::lock_locked
 }
 
-# unlock a vm
-#
-# @param string - the name of the guest to unlock
-#
-vm::unlock(){
-    local _vnc_sock
-
-    # Return dynamically handed-off devices before dropping the run lock,
-    # unless this guest set passthru_rebind="no".
-    if [ -n "${_name}" ]; then
-        device::release_guest "${_name}"
+vm::lock_locked(){
+    local _file="${VM_DS_PATH}/${_name}/run.lock" _tmp _start
+    if [ -e "${_file}" ]; then
+        vm::confirm_stopped "${_name}" "1" || return 1
+        rm -f "${_file}" || return 1
+    else
+        vm::confirm_stopped "${_name}" "1" || return 1
     fi
+    _start=$(util::process_start "$$") || return 1
+    [ -n "${_start}" ] || return 1
+    _tmp=$(mktemp "${_file}.XXXXXX") || return 1
+    # Keep the host on the first line for shared datastore compatibility.
+    if ! printf '%s\n' "$(hostname)" "pid=$$" "start=${_start}" > "${_tmp}" ||
+        ! ln "${_tmp}" "${_file}"; then
+        rm -f "${_tmp}"
+        return 1
+    fi
+    rm -f "${_tmp}" "${VM_DS_PATH}/${_name}/stop.request"
+    if ! vm::set_state Starting; then
+        rm -f "${_file}"
+        return 1
+    fi
+}
 
-    # cleanup vnc socket file
-    _vnc_sock=$(grep -oE '^vnc=[^[:space:]]+' "${VM_DS_PATH}/${_name}/console" | cut -d'=' -f2)
+vm::set_state(){
+    util::write_record "${VM_DS_PATH}/${_name}/run.state" "$1"
+}
+
+# A remote host's lock must be respected, even when this host sees no
+# VMM node. Local legacy locks without a PID are checked by the VMM test.
+vm::lock_active(){
+    local _file="$1" _host _pid _start
+    [ -f "${_file}" ] || return 1
+    _host=$(head -n 1 "${_file}")
+    [ "${_host}" != "$(hostname)" ] && return 0
+    _pid=$(device::file_get "${_file}" pid)
+    _start=$(device::file_get "${_file}" start)
+    if [ -z "${_pid}" ]; then
+        # Guests started by an older installation only record a hostname.
+        # Recognize their live _run workers during loader/reboot gaps.
+        [ -z "${VM_TEST_ROOT}" ] || return 1
+        vm::legacy_worker_active "$(basename "$(dirname "${_file}")")"
+        return $?
+    fi
+    util::process_matches "${_pid}" "${_start}"
+}
+
+vm::legacy_worker_active(){
+    pgrep -fl '[v]m _run' 2>/dev/null | awk -v guest="$1" '
+        {
+            for (i=2;i<=NF;i++) if ($i=="_run" && $(i-1) ~ /(^|\/)vm$/) {
+                i++; while (i<=NF && $i ~ /^-/) i++
+                if ($i==guest) found=1
+            }
+        }
+        END { exit !found }
+    '
+}
+
+vm::worker_active(){
+    (
+        datastore::get_guest "$1" || exit 1
+        vm::lock_active "${VM_DS_PATH}/$1/run.lock"
+    )
+}
+
+vm::local_worker_active(){
+    (
+        datastore::get_guest "$1" || exit 1
+        [ "$(head -n 1 "${VM_DS_PATH}/$1/run.lock" 2>/dev/null)" = "$(hostname)" ] &&
+            vm::lock_active "${VM_DS_PATH}/$1/run.lock"
+    )
+}
+
+# Asynchronous start reports success once its worker has acquired the
+# lifecycle lock. Profile switching additionally waits for bhyve itself.
+vm::wait_for_worker(){
+    local _name="$1" _expected="$2" _i=0 _pid
+    datastore::get_guest "${_name}" || return 1
+    while [ "${_i}" -lt 40 ]; do
+        if vm::local_worker_active "${_name}"; then
+            _pid=$(device::file_get "${VM_DS_PATH}/${_name}/run.lock" pid)
+            if [ -z "${_expected}" ] || [ "${_expected}" = "${_pid}" ]; then
+                return 0
+            fi
+            echo "  ! another worker acquired the guest lock for ${_name}" >&2
+            return 1
+        fi
+        if [ -n "${_expected}" ] && ! kill -0 "${_expected}" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+        _i=$((_i + 1))
+    done
+    echo "  ! ${_name} did not acquire its run lock; see vm-bhyve.log" >&2
+    return 1
+}
+
+vm::vmm_exists(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        [ -e "${VM_TEST_ROOT}/vmm/$1" ]
+    else
+        [ -e "/dev/vmm/$1" ]
+    fi
+}
+
+vm::bhyve_pid(){
+    local _escaped
+    _escaped=$(printf '%s' "$1" | sed 's/\./\\./g')
+    pgrep -fx "bhyve: ${_escaped}" 2>/dev/null
+}
+
+vm::loader_pids(){
+    pgrep -fl 'grub-bhyve|bhyveload' 2>/dev/null | awk -v guest="$1" '$NF == guest && $2 ~ /(^|\/)(grub-bhyve|bhyveload)$/ {print $1}'
+}
+
+vm::unlock(){
+    device::locked vm::unlock_locked
+}
+
+vm::unlock_locked(){
+    local _dir="${VM_DS_PATH}/${_name}" _vnc_sock _rc=0
+    [ "$(device::file_get "${_dir}/run.lock" pid)" = "$$" ] || return 1
+    device::release_guest_locked "${_name}" || _rc=1
+
+    _vnc_sock=$(sed -n 's/^vnc=//p' "${_dir}/console" 2>/dev/null)
     [ -S "${_vnc_sock}" ] && unlink "${_vnc_sock}" >/dev/null 2>&1
-
-    unlink "${VM_DS_PATH}/${_name}/run.lock" >/dev/null 2>&1
-    unlink "${VM_DS_PATH}/${_name}/suspending.lock" >/dev/null 2>&1
-    unlink "${VM_DS_PATH}/${_name}/console" >/dev/null 2>&1
+    rm -f "${_dir}/run.state" "${_dir}/stop.request" "${_dir}/suspending.lock" "${_dir}/console" "${_dir}/run.lock" || _rc=1
+    return "${_rc}"
 }
 
 # create string for guest com ports
@@ -938,8 +1093,8 @@ vm::bhyve_device_fbuf(){
                 util::log "guest" "${_name}" "dynamically allocated port ${_port} for vnc connections"
             fi
 
-            _fbuf_conf="rfb=${_listen:-0.0.0.0}:${_port}"
-            _console_vnc="vnc=${_listen:-0.0.0.0}:${_port}"
+            _fbuf_conf="rfb=${_listen:-127.0.0.1}:${_port}"
+            _console_vnc="vnc=${_listen:-127.0.0.1}:${_port}"
             ;;
     esac
 
@@ -1071,7 +1226,7 @@ vm::bhyve_device_passthru(){
         if echo "${_dev}" | grep -qs "="; then
             _devices="${_devices} -s ${_bus}:${_dev##*=},passthru,${_dev%%=*}${_options:+,${_options}}"
         else
-            _orig_slot=${_dev%%/*}
+            _orig_slot=${_dev%/*}
 
             # only move to new slot if the original device is on a different slot to the last one.
             # if user wants to passthru a device that has multiple functions which must stay together
@@ -1185,12 +1340,17 @@ vm::running_check(){
     local _var="$1"
     local _var2="$2"
     local _name="$3"
+    local _entry _stopping="" _found=""
+
+    if datastore::get_guest "${_name}"; then
+        _found=1
+        [ ! -f "${VM_DS_PATH}/${_name}/stop.request" ] || _stopping="Stopping"
+    fi
     local IFS=$'\n'
-    local _entry
 
     for _entry in ${VM_RUN_BHYVE}; do
         if [ "${_entry##* }" = "${_name}" ]; then
-            setvar "${_var}" "Running (${_entry%% *})"
+            setvar "${_var}" "${_stopping:-Running} (${_entry%% *})"
             setvar "${_var2}" "${_entry%% *}"
             return 0
         fi
@@ -1198,15 +1358,21 @@ vm::running_check(){
 
     for _entry in ${VM_RUN_LOAD}; do
         if [ "${_entry##* }" = "${_name}" ]; then
-            setvar "${_var}" "Bootloader (${_entry%% *})"
+            setvar "${_var}" "${_stopping:-Bootloader} (${_entry%% *})"
             setvar "${_var2}" "${_entry%% *}"
             return 0
         fi
     done
 
-    datastore::get_guest "${_name}"
+    if [ -n "${_found}" ] && vm::lock_active "${VM_DS_PATH}/${_name}/run.lock"; then
+        if [ "$(head -n 1 "${VM_DS_PATH}/${_name}/run.lock")" = "$(hostname)" ]; then
+            _entry=$(cat "${VM_DS_PATH}/${_name}/run.state" 2>/dev/null)
+            setvar "${_var}" "${_stopping:-${_entry:-Starting}}"
+            return 0
+        fi
+    fi
 
-    if vm::has_saved_state "${_name}"; then
+    if [ -n "${_found}" ] && vm::has_saved_state "${_name}"; then
         setvar "${_var}" "Suspended"
     else
         setvar "${_var}" "Stopped"
@@ -1237,14 +1403,15 @@ vm::confirm_stopped(){
     if [ -e "${VM_DS_PATH}/${_name}/run.lock" ]; then
         _host=$(head -n 1 "${VM_DS_PATH}/${_name}/run.lock")
 
-        if [ "${_host}" != "${_our_host}" -o "${_skip_lock}" != "1" ]; then
+        if [ "${_host}" != "${_our_host}" ] || [ "${_skip_lock}" != "1" ] ||
+            vm::lock_active "${VM_DS_PATH}/${_name}/run.lock"; then
             util::warn "${_name} appears to be running on ${_host} (locked)"
             return 2
         fi
     fi
 
     # check local machine, just in case guest run manually
-    if [ -e "/dev/vmm/${_name}" ]; then
+    if device::guest_has_vm "${_name}"; then
         util::warn "${_name} appears to be running locally (vmm exists)"
         return 1
     fi

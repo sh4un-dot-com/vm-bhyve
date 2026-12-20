@@ -21,14 +21,26 @@ device::rundir(){
 
     if [ -n "${VM_TEST_ROOT}" ]; then
         _d="${VM_TEST_ROOT}/run"
-    elif mkdir -p /var/run/vm-bhyve 2>/dev/null; then
-        _d="/var/run/vm-bhyve"
     else
-        _d="${vm_dir}/.run"
+        _d="/var/run/vm-bhyve"
     fi
 
-    mkdir -p "${_d}/owners" "${_d}/handoff" 2>/dev/null
+    ( umask 077; mkdir -p "${_d}/owners" "${_d}/handoff" ) || return 1
     echo "${_d}"
+}
+
+# Device reservations, driver changes and guest lock acquisition use the
+# same host-local lock. Keep the lock file so waiters share the same inode.
+device::locked(){
+    local _lock_dir
+    _lock_dir=$(device::rundir) || return 1
+    (
+        util::lock_fd 8 30 || {
+            echo "  ! unable to acquire the PCI and guest lifecycle lock" >&2
+            exit 1
+        }
+        "$@"
+    ) 8>>"${_lock_dir}/devices.lock"
 }
 
 # pci0:1:0:0 or 1/0/0 -> 1-0-0
@@ -43,11 +55,15 @@ device::key_of(){
 }
 
 device::owner_file(){
-    echo "$(device::rundir)/owners/$(device::key_of "$1")"
+    local _dir
+    _dir=$(device::rundir) || return 1
+    echo "${_dir}/owners/$(device::key_of "$1")"
 }
 
 device::handoff_file(){
-    echo "$(device::rundir)/handoff/$(device::key_of "$1")"
+    local _dir
+    _dir=$(device::rundir) || return 1
+    echo "${_dir}/handoff/$(device::key_of "$1")"
 }
 
 device::pause(){
@@ -68,36 +84,22 @@ device::devctl(){
 # Echo "driver selector bsf class bus slot func" for every PCI device.
 #
 device::inventory(){
-    local _src
-
-    if [ -n "${VM_TEST_ROOT}" ]; then
-        _src="${VM_TEST_ROOT}/pciconf-l"
-        [ -f "${_src}" ] || return 1
-        awk '
-            {
-                at = index($1, "@")
-                if (at == 0) next
-                driver = substr($1, 1, at - 1)
-                loc = substr($1, at + 1)
-                sub(/:$/, "", loc)
-                n = split(loc, p, ":")
-                if (n < 4) next
-                class = ""
-                for (i = 1; i <= NF; i++) {
-                    if (index($i, "class=") == 1) {
-                        split($i, c, "=")
-                        class = c[2]
-                    }
-                }
-                printf "%s %s %s/%s/%s %s %s %s %s\n", \
-                    driver, loc, p[2], p[3], p[4], class, p[2], p[3], p[4]
-            }
-        ' "${_src}"
+    if [ -n "${DEVICE_INVENTORY_CACHE}" ]; then
+        printf '%s\n' "${DEVICE_INVENTORY_CACHE}"
         return 0
     fi
+    device::inventory_live
+}
 
-    which pciconf >/dev/null 2>&1 || return 1
-    pciconf -l | awk '
+device::inventory_live(){
+    local _src
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        _src=$(cat "${VM_TEST_ROOT}/pciconf-l") || return 1
+    else
+        _src=$(pciconf -l) || return 1
+    fi
+
+    printf '%s\n' "${_src}" | awk '
         {
             at = index($1, "@")
             if (at == 0) next
@@ -150,6 +152,9 @@ device::selector(){
 device::driver_of(){
     local _bsf="$1"
     local _sel _drv _line
+    # Driver assignments can change during a handoff. Do not consult the
+    # topology snapshot for a live driver check.
+    local DEVICE_INVENTORY_CACHE=""
 
     _sel=$(device::selector "${_bsf}") || return 1
 
@@ -158,6 +163,7 @@ device::driver_of(){
     if [ -n "${VM_TEST_ROOT}" ] && [ -f "${VM_TEST_ROOT}/devctl.log" ]; then
         _drv=$(awk -v s="${_sel}" '
             $1 == "set" && $2 == "driver" && $3 == "-f" && $4 == s { d = $5 }
+            $1 == "clear" && $2 == "driver" && $3 == "-f" && $4 == s { d = "" }
             END { print d }
         ' "${VM_TEST_ROOT}/devctl.log")
         if [ -n "${_drv}" ]; then
@@ -206,20 +212,33 @@ device::bridge_window(){
     local _raw _val _sec _sub
 
     _raw=$(device::read_cfg "${_sel}" 18)
-    case "${_raw}" in
-        0x*|0X*) _val=$((_raw)) ;;
-        "") return 1 ;;
-        *) _val=$((0x${_raw})) ;;
-    esac
+    _raw=$(device::hex_register "${_raw}") || return 1
+    [ "${_raw}" != "ffffffff" ] || return 1
+    _val=$((0x${_raw}))
 
     _sec=$(((_val >> 8) & 0xff))
     _sub=$(((_val >> 16) & 0xff))
+    [ "${_sec}" -gt 0 ] && [ "${_sec}" -le "${_sub}" ] || return 1
     echo "${_sec} ${_sub}"
+}
+
+device::hex_register(){
+    local _hex
+    _hex=$(printf '%s' "$1" | tr -d '[:space:]' | tr 'A-FX' 'a-fx')
+    _hex="${_hex#0x}"
+    case "${_hex}" in
+        ????????) ;;
+        *) return 1 ;;
+    esac
+    case "${_hex}" in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    printf '%s\n' "${_hex}"
 }
 
 device::bridge_acs(){
     local _bsf="$1"
-    local _sel
+    local _sel _caps
 
     _sel=$(device::selector "${_bsf}") || return 1
 
@@ -228,76 +247,78 @@ device::bridge_acs(){
         return $?
     fi
 
-    pciconf -lc "${_sel}" 2>/dev/null | grep -q -e 'ecap 000d' -e 'ACS'
+    # An advertised capability alone does not isolate transactions.
+    _caps=$(pciconf -lc "${_sel}" 2>/dev/null) || return 1
+    printf '%s\n' "${_caps}" | tr '\n' ' ' | grep -q 'P2P Req Redirect enabled.*P2P Cmpl Redirect enabled'
 }
 
-# Group id for a BSF.
-#   br:<bridge>   downstream bridge has no ACS; the whole window is one group
-#   acs:<b/s>     bridge advertises ACS; the slot is the group
-#   slot:<b/s>    no downstream bridge found (typical of root-bus devices)
-#
-device::group_of(){
-    local _bsf="$1"
-    local _line _drv _sel _class _bus _slot _func
-    local _bb _bsel _bclass _win _sec _sub _span
-    local _best_span="" _best_sec="" _best_bsf="" _best_sel=""
+# Capture inventory and bridge topology once for each list or validation.
+# Use the outermost non-isolating bridge to group downstream devices.
+# These are conservative PCI topology estimates, not kernel IOMMU group IDs.
+device::load_topology(){
+    local _drv _sel _bsf _class _bus _slot _func _window _acs _bridges=""
+    DEVICE_INVENTORY_CACHE=$(device::inventory_live) || return 1
+    [ -n "${DEVICE_INVENTORY_CACHE}" ] || return 1
 
-    _line=$(device::lookup "${_bsf}") || return 1
-    set -- ${_line}
-    _bus="$5"
-    _slot="$6"
-
-    while read -r _drv _sel _bb _bclass _busx _slotx _funcx; do
-        case "${_bclass}" in
+    while read -r _drv _sel _bsf _class _bus _slot _func; do
+        case "${_class}" in
             0x0604*) ;;
             *) continue ;;
         esac
-
-        _win=$(device::bridge_window "${_sel}") || continue
-        set -- ${_win}
-        _sec="$1"
-        _sub="$2"
-        if [ "${_bus}" -lt "${_sec}" ] || [ "${_bus}" -gt "${_sub}" ]; then
-            continue
-        fi
-
-        _span=$((_sub - _sec))
-        if [ -z "${_best_span}" ] \
-            || [ "${_span}" -lt "${_best_span}" ] \
-            || { [ "${_span}" -eq "${_best_span}" ] && [ "${_sec}" -gt "${_best_sec}" ]; }; then
-            _best_span="${_span}"
-            _best_sec="${_sec}"
-            _best_bsf="${_bb}"
-            _best_sel="${_sel}"
-        fi
+        _window=$(device::bridge_window "${_sel}") || continue
+        _acs=0
+        device::bridge_acs "${_bsf}" && _acs=1
+        _bridges="${_bridges}
+B ${_bsf} ${_sel%%:*} ${_window} ${_acs}"
     done << EOF
-$(device::inventory)
+${DEVICE_INVENTORY_CACHE}
 EOF
 
-    if [ -z "${_best_bsf}" ]; then
-        echo "slot:${_bus}/${_slot}"
-        return 0
-    fi
+    DEVICE_GROUP_CACHE=$(
+        {
+            printf '%s\n' "${_bridges}"
+            printf '%s\n' "${DEVICE_INVENTORY_CACHE}" | awk '{ print "D", $3, $2, $5, $6 }'
+        } | awk '
+            $1 == "B" {
+                n++; id[n]=$2; domain[n]=$3; sec[n]=$4; subbus[n]=$5; acs[n]=$6
+            }
+            $1 == "D" {
+                split($3, selector, ":")
+                group="slot:" $4 "/" $5
+                broken=0; span=-1
+                for (i=1; i<=n; i++) {
+                    if (domain[i] != selector[1] || $4 < sec[i] || $4 > subbus[i])
+                        continue
+                    if (!broken) group="acs:" $4 "/" $5
+                    if (!acs[i] && subbus[i]-sec[i] > span) {
+                        broken=1; span=subbus[i]-sec[i]; group="br:" id[i]
+                    }
+                }
+                print $2, group
+            }
+        '
+    )
+}
 
-    if device::bridge_acs "${_best_bsf}"; then
-        echo "acs:${_bus}/${_slot}"
-    else
-        echo "br:${_best_bsf}"
+device::group_of(){
+    local _bsf="$1"
+    if [ -z "${DEVICE_GROUP_CACHE}" ]; then
+        local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE
+        device::load_topology || return 1
     fi
+    printf '%s\n' "${DEVICE_GROUP_CACHE}" | awk -v b="${_bsf}" '
+        $1 == b { group=$2; count++ }
+        END { if (count != 1) exit 1; print group }
+    '
 }
 
 device::group_members(){
     local _want="$1"
-    local _drv _sel _bsf _class _bus _slot _func _g
-
-    while read -r _drv _sel _bsf _class _bus _slot _func; do
-        [ -n "${_bsf}" ] || continue
-        _g=$(device::group_of "${_bsf}") || continue
-        [ "${_g}" = "${_want}" ] && echo "${_bsf}"
-    done << EOF
-$(device::inventory)
-EOF
-    return 0
+    if [ -z "${DEVICE_GROUP_CACHE}" ]; then
+        local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE
+        device::load_topology || return 1
+    fi
+    printf '%s\n' "${DEVICE_GROUP_CACHE}" | awk -v g="${_want}" '$2 == g { print $1 }'
 }
 
 # Members of this device's group that are not in the allowed word list.
@@ -323,7 +344,7 @@ device::is_storage(){
     local _drv="$2"
 
     case "${_class}" in
-        0x0104*|0x0106*|0x0107*|0x0108*) return 0 ;;
+        0x01*) return 0 ;;
     esac
     case "${_drv}" in
         nvme*|nda*|nvd*|ahci*|mfi*|mrsas*|isci*|smartpqi*) return 0 ;;
@@ -372,20 +393,63 @@ device::describe(){
         return 0
     fi
 
-    _desc=$(pciconf -lv 2>/dev/null | grep -A2 "^${_drv}@" | tail -n1 | grep device | cut -d\' -f2)
+    _desc=$(printf '%s\n' "${DEVICE_DESCRIPTIONS}" | awk -v d="${_drv}" '
+        index($0,"@") { split($1, fields, "@"); matchdev=(fields[1]==d) }
+        matchdev && /^[[:space:]]*device[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            sub(/[[:space:]]*$/, "")
+            quote=sprintf("%c",39)
+            if (substr($0,1,1)==quote) $0=substr($0,2)
+            if (substr($0,length($0),1)==quote) $0=substr($0,1,length($0)-1)
+            print; exit
+        }
+    ')
     echo "${_desc:--}"
 }
 
-device::guest_is_running(){
+# Physical VM activity and the worker's lifetime are separate. The worker
+# owns its devices while loading, rebooting, or returning them to the host.
+device::guest_has_vm(){
     local _name="$1"
-
     if [ -n "${VM_TEST_ROOT}" ]; then
         [ -e "${VM_TEST_ROOT}/vmm/${_name}" ]
         return $?
     fi
 
-    [ -e "/dev/vmm/${_name}" ] && return 0
-    pgrep -fx "bhyve: ${_name}" >/dev/null 2>&1
+    vm::vmm_exists "${_name}" && return 0
+    [ -n "$(vm::bhyve_pid "${_name}")" ] || [ -n "$(vm::loader_pids "${_name}")" ]
+}
+
+device::guest_is_running(){
+    device::guest_has_vm "$1" && return 0
+    vm::worker_active "$1"
+}
+
+# A managed guest started by an older vm-bhyve may have no owner record.
+# Inspect live configurations before reassigning or restoring its devices.
+device::live_owner(){
+    local _bsf="$1" _except="$2" _guest _guests _file
+    (
+        if [ -n "${VM_TEST_ROOT}" ]; then
+            _guests=""
+            for _file in "${VM_TEST_ROOT}/vmm"/*; do
+                [ -e "${_file}" ] && _guests="${_guests} ${_file##*/}"
+            done
+        else
+            vm::running_load
+            _guests=$(printf '%s\n%s\n' "${VM_RUN_BHYVE}" "${VM_RUN_LOAD}" | awk 'NF>=2 {print $NF}')
+        fi
+        for _guest in ${_guests}; do
+            [ "${_guest}" != "${_except}" ] || continue
+            datastore::get_guest "${_guest}" || continue
+            config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
+            if util::contains_word "$(device::guest_bsfs | tr '\n' ' ')" "${_bsf}"; then
+                echo "${_guest}"
+                exit 0
+            fi
+        done
+        exit 1
+    )
 }
 
 # BSF values from the loaded guest configuration, one per line.
@@ -405,29 +469,57 @@ device::guest_bsfs(){
 
 device::owner_get(){
     local _file
-
-    _file=$(device::owner_file "$1")
+    _file=$(device::owner_file "$1") || return 1
     [ -f "${_file}" ] || return 1
     head -n 1 "${_file}"
 }
 
 device::owner_clear(){
-    rm -f "$(device::owner_file "$1")"
+    local _file
+    _file=$(device::owner_file "$1") || return 1
+    rm -f "${_file}"
+}
+
+# A reservation can precede creation of the guest's VMM node. Keep it
+# while the reserving profile/worker is alive, including across reboots.
+device::owner_busy(){
+    local _file="$1"
+    local _guest _pid _start
+    [ -f "${_file}" ] || return 1
+    _guest=$(head -n 1 "${_file}")
+    [ -n "${_guest}" ] && device::guest_is_running "${_guest}" && return 0
+    _pid=$(device::file_get "${_file}" pid)
+    _start=$(device::file_get "${_file}" start)
+    util::process_matches "${_pid}" "${_start}"
+}
+
+device::write_owner(){
+    local _guest="$1"
+    local _file="$2"
+    local _pid="${3:-$$}" _start
+    _start=$(util::process_start "${_pid}") || return 1
+    [ -n "${_start}" ] || return 1
+    util::write_record "${_file}" "${_guest}" "pid=${_pid}" "start=${_start}"
 }
 
 device::owner_claim(){
+    device::locked device::claim_owner "$@"
+}
+
+# Call while holding devices.lock.
+device::claim_owner(){
     local _guest="$1"
     local _bsf="$2"
     local _file _cur
 
-    _file=$(device::owner_file "${_bsf}")
+    _file=$(device::owner_file "${_bsf}") || return 1
     if [ -f "${_file}" ]; then
         _cur=$(head -n 1 "${_file}")
-        [ "${_cur}" = "${_guest}" ]
-        return $?
+        if [ "${_cur}" != "${_guest}" ] && device::owner_busy "${_file}"; then
+            return 1
+        fi
     fi
-
-    ( set -C; echo "${_guest}" > "${_file}" )
+    device::write_owner "${_guest}" "${_file}" "$3"
 }
 
 device::quirk_file(){
@@ -510,32 +602,21 @@ device::reset_to_ppt(){
 
     _sel=$(device::selector "${_bsf}") || return 1
 
-    device::devctl clear driver -f "${_sel}" >/dev/null 2>&1
     device::devctl reset -d "${_sel}" >/dev/null 2>&1 || return 1
 
     _i=0
-    _id=""
     while [ "${_i}" -lt 50 ]; do
-        _id=$(device::read_cfg "${_sel}" 00)
+        _id=$(device::hex_register "$(device::read_cfg "${_sel}" 00)") || _id=""
         case "${_id}" in
-            0xffffffff|0xFFFFFFFF|"") device::pause ;;
+            ""|????ffff|????0000) ;;
             *) break ;;
         esac
         _i=$((_i + 1))
+        device::pause
     done
+    [ "${_i}" -lt 50 ] || return 1
 
-    case "${_id}" in
-        0xffffffff|0xFFFFFFFF|"") return 1 ;;
-    esac
-
-    device::devctl detach -f "${_sel}" >/dev/null 2>&1
-    device::devctl set driver -f "${_sel}" ppt >/dev/null 2>&1 || return 1
-
-    _drv=$(device::driver_of "${_bsf}") || return 1
-    case "${_drv}" in
-        ppt*) return 0 ;;
-    esac
-    return 1
+    device::bind_ppt "${_sel}" "${_bsf}"
 }
 
 device::reset_for_guest(){
@@ -569,74 +650,154 @@ device::reset_for_guest(){
     return 0
 }
 
-device::handoff_one(){
-    local _bsf="$1"
-    local _guest="$2"
-    local _profile="$3"
-    local _sel _drv _file
-
-    _sel=$(device::selector "${_bsf}") || return 1
-    _drv=$(device::driver_of "${_bsf}") || return 1
-    _file=$(device::handoff_file "${_bsf}")
-
-    if [ ! -f "${_file}" ]; then
-        printf 'bsf=%s\nselector=%s\nguest=%s\nprofile=%s\ndriver=%s\n' \
-            "${_bsf}" "${_sel}" "${_guest}" "${_profile}" "${_drv}" > "${_file}"
-    else
-        # Keep the driver recorded the first time the device left the host.
-        _drv=$(device::file_get "${_file}" driver)
-    fi
-
-    case "${_drv}" in
-        ppt*) return 0 ;;
-    esac
-
-    device::devctl detach -f "${_sel}" >/dev/null 2>&1
-    device::devctl set driver -f "${_sel}" ppt >/dev/null 2>&1 || return 1
-    _drv=$(device::driver_of "${_bsf}") || return 1
-    case "${_drv}" in
-        ppt*) return 0 ;;
-    esac
-    return 1
+# pciconf reports device names with unit numbers (vgapci1, xhci0).
+# devctl set driver expects a driver class. noneN means unbound.
+device::driver_class(){
+    printf '%s\n' "$1" | sed 's/[0-9]*$//'
 }
 
-device::restore_file(){
-    local _file="$1"
-    local _bsf _sel _driver _now
+device::driver_ready(){
+    local _sel="$1" _driver="$2" _actual="$3"
+    [ "$(device::driver_class "${_actual}")" = "${_driver}" ] || return 1
+    [ "${_driver}" = "none" ] && return 0
+    [ -n "${VM_TEST_ROOT}" ] || pciconf -a "${_sel}" >/dev/null 2>&1
+}
 
-    [ -f "${_file}" ] || return 0
-    _bsf=$(device::file_get "${_file}" bsf)
-    _sel=$(device::file_get "${_file}" selector)
-    _driver=$(device::file_get "${_file}" driver)
+device::bind_ppt(){
+    local _sel="$1" _bsf="$2" _now
+    _now=$(device::driver_of "${_bsf}") || return 1
+    if ! device::driver_ready "${_sel}" ppt "${_now}"; then
+        if [ "$(device::driver_class "${_now}")" = "ppt" ]; then
+            device::devctl attach "${_sel}" >/dev/null 2>&1 || return 1
+        else
+            device::devctl set driver -f "${_sel}" ppt >/dev/null 2>&1 || return 1
+        fi
+        _now=$(device::driver_of "${_bsf}") || return 1
+    fi
+    device::driver_ready "${_sel}" ppt "${_now}"
+}
 
-    case "${_driver}" in
-        ""|ppt*)
-            rm -f "${_file}"
-            return 0
-            ;;
+# Preserve the original host driver through retries and profile changes.
+device::record_handoff(){
+    local _file="$1" _bsf="$2" _sel="$3" _guest="$4" _profile="$5" _driver="$6"
+    util::write_record "${_file}" "bsf=${_bsf}" "selector=${_sel}" \
+        "guest=${_guest}" "profile=${_profile}" "driver=${_driver}" "transition=$7"
+}
+
+device::handoff_one(){
+    device::locked device::handoff_locked "$@"
+}
+
+device::handoff_locked(){
+    local _bsf="$1" _guest="$2" _profile="$3"
+    local _transition="$4" _pid="${5:-$$}"
+    local _sel _drv _original _file _owner_file _owner _live _record_guest
+
+    _sel=$(device::selector "${_bsf}") || return 1
+    case "${_sel}" in
+        pci0:*) ;;
+        *) echo "  ! ${_bsf} is outside the supported host PCI domain" >&2; return 1 ;;
     esac
-
-    device::devctl detach -f "${_sel}" >/dev/null 2>&1
-    if ! device::devctl set driver -f "${_sel}" "${_driver}" >/dev/null 2>&1; then
-        util::log "system" "${_bsf} stayed off ${_driver} after the guest released it. A host reboot may be required."
-        echo "  ! ${_bsf} stayed off ${_driver} after the guest released it. A host reboot may be required." >&2
+    _drv=$(device::driver_of "${_bsf}") || return 1
+    _file=$(device::handoff_file "${_bsf}") || return 1
+    _owner_file=$(device::owner_file "${_bsf}") || return 1
+    _owner=$(device::owner_get "${_bsf}" 2>/dev/null || true)
+    if _live=$(device::live_owner "${_bsf}" "${_guest}"); then
+        echo "  ! ${_bsf} is in use by ${_live}" >&2
         return 1
     fi
 
-    _now=$(device::driver_of "${_bsf}")
-    case "${_now}" in
-        "${_driver}"*) rm -f "${_file}"; return 0 ;;
-    esac
-
-    # Test and live both accept the driver name we just requested when
-    # driver_of can see it. A card that cannot rebind keeps the file.
-    if [ "${_now}" = "${_driver}" ]; then
-        rm -f "${_file}"
-        return 0
+    if device::owner_busy "${_owner_file}"; then
+        # A guest already using its device requires no driver change.
+        if [ "${_owner}" = "${_guest}" ]; then
+            case "${_drv}" in ppt*) return 0 ;; esac
+        fi
+        echo "  ! ${_bsf} is reserved by ${_owner}" >&2
+        return 1
+    fi
+    if [ -n "${_owner}" ] && device::guest_has_vm "${_owner}"; then
+        return 1
     fi
 
-    util::log "system" "${_bsf} is ${_now:-unknown} after restore, wanted ${_driver}. A host reboot may be required."
-    echo "  ! ${_bsf} is ${_now:-unknown} after restore, wanted ${_driver}. A host reboot may be required." >&2
+    if [ -f "${_file}" ]; then
+        _record_guest=$(device::file_get "${_file}" guest) || return 1
+        if [ "${_record_guest}" != "${_guest}" ] && device::guest_is_running "${_record_guest}"; then
+            echo "  ! ${_bsf} is retained by ${_record_guest}" >&2
+            return 1
+        fi
+        _original=$(device::file_get "${_file}" driver) || return 1
+    else
+        _original="${_drv}"
+    fi
+
+    # Reserve before making changes. A second worker can neither claim
+    # nor restore this device until this profile hands the reservation on.
+    device::claim_owner "${_guest}" "${_bsf}" "${_pid}" || return 1
+    if ! device::record_handoff "${_file}" "${_bsf}" "${_sel}" "${_guest}" "${_profile}" "${_original}" "${_transition}"; then
+        device::owner_clear "${_bsf}"
+        return 1
+    fi
+    device::bind_ppt "${_sel}" "${_bsf}"
+}
+
+# Restore only an idle device. The optional guest is the current worker
+# releasing its own reservation during cleanup.
+device::restore_file(){
+    local _file="$1" _releasing="$2"
+    local _bsf _sel _driver _want _now _guest _owner _owner_file _live
+
+    [ -f "${_file}" ] || return 0
+    _bsf=$(device::file_get "${_file}" bsf) || return 1
+    _sel=$(device::file_get "${_file}" selector) || return 1
+    _driver=$(device::file_get "${_file}" driver) || return 1
+    _guest=$(device::file_get "${_file}" guest) || return 1
+    _owner_file=$(device::owner_file "${_bsf}") || return 1
+    _owner=$(device::owner_get "${_bsf}" 2>/dev/null || true)
+
+    if _live=$(device::live_owner "${_bsf}"); then
+        echo "  ! cannot restore ${_bsf}; in use by ${_live}" >&2
+        return 1
+    fi
+    if device::guest_has_vm "${_guest}" || { [ -n "${_owner}" ] && device::guest_has_vm "${_owner}"; }; then
+        echo "  ! cannot restore ${_bsf} while its guest is running" >&2
+        return 1
+    fi
+    if device::owner_busy "${_owner_file}" && [ "${_owner}" != "${_releasing}" ]; then
+        echo "  ! cannot restore ${_bsf}; reserved by ${_owner}" >&2
+        return 1
+    fi
+    if [ "${_guest}" != "${_releasing}" ] && device::guest_is_running "${_guest}"; then
+        echo "  ! cannot restore ${_bsf}; ${_guest} is still changing state" >&2
+        return 1
+    fi
+
+    # Verify the selector still describes the recorded device.
+    [ "$(device::selector "${_bsf}")" = "${_sel}" ] || return 1
+    _want=$(device::driver_class "${_driver}")
+    [ -n "${_want}" ] || return 1
+
+    _now=$(device::driver_of "${_bsf}") || return 1
+    if ! device::driver_ready "${_sel}" "${_want}" "${_now}"; then
+        case "${_want}" in
+            none) device::devctl clear driver -f "${_sel}" >/dev/null 2>&1 || true ;;
+            *)
+                if [ "$(device::driver_class "${_now}")" = "${_want}" ]; then
+                    device::devctl attach "${_sel}" >/dev/null 2>&1 || true
+                else
+                    device::devctl set driver -f "${_sel}" "${_want}" >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
+        _now=$(device::driver_of "${_bsf}") || _now=""
+    fi
+    if device::driver_ready "${_sel}" "${_want}" "${_now}"; then
+        rm -f "${_file}" || return 1
+        device::owner_clear "${_bsf}"
+        return $?
+    fi
+
+    util::log "system" "${_bsf} is ${_now:-unknown} after restore, wanted ${_want}. A host reboot may be required."
+    echo "  ! ${_bsf} is ${_now:-unknown} after restore, wanted ${_want}. A host reboot may be required." >&2
     return 1
 }
 
@@ -645,67 +806,99 @@ device::restore_guest(){
     local _dir _file _g _rc=0
 
     _dir="$(device::rundir)/handoff"
-    for _file in ${_dir}/*; do
+    for _file in "${_dir}"/*; do
         [ -f "${_file}" ] || continue
         _g=$(device::file_get "${_file}" guest)
         [ "${_g}" = "${_guest}" ] || continue
-        device::restore_file "${_file}" || _rc=1
+        device::restore_file "${_file}" "${_guest}" || _rc=1
     done
     return ${_rc}
 }
 
-# Return every handed-off device whose BSF is not in the keep list.
-#
+# Return idle handed-off devices outside the requested set. A failed
+# profile may restrict recovery to the records created by that profile.
 device::restore_except(){
-    local _keep="$1"
-    local _dir _file _bsf _a _hit _rc=0
+    device::locked device::restore_except_locked "$@"
+}
 
+device::restore_except_locked(){
+    local _keep="$1" _transition="$2"
+    local _dir _file _bsf _guest _rc=0
     _dir="$(device::rundir)/handoff"
-    for _file in ${_dir}/*; do
+    for _file in "${_dir}"/*; do
         [ -f "${_file}" ] || continue
         _bsf=$(device::file_get "${_file}" bsf)
-        _hit=0
-        for _a in ${_keep}; do
-            [ "${_a}" = "${_bsf}" ] && _hit=1
-        done
-        [ "${_hit}" -eq 1 ] && continue
-        device::restore_file "${_file}" || _rc=1
+        case " ${_keep} " in *" ${_bsf} "*) continue ;; esac
+        _guest=""
+        if [ -n "${_transition}" ]; then
+            [ "$(device::file_get "${_file}" transition)" = "${_transition}" ] || continue
+            _guest=$(device::file_get "${_file}" guest)
+            device::guest_is_running "${_guest}" && { _rc=1; continue; }
+        fi
+        device::restore_file "${_file}" "${_guest}" || _rc=1
     done
     return ${_rc}
 }
 
 device::rebind_wanted(){
     local _v
-
     config::get "_v" "passthru_rebind" "yes"
     util::yesno "${_v}"
 }
 
 device::release_guest(){
+    device::locked device::release_guest_locked "$@"
+}
+
+device::release_guest_locked(){
     local _guest="$1"
-    local _dir _file _cur
+    local _dir _file _cur _rc=0
+
+    device::guest_has_vm "${_guest}" && return 1
+    if vm::worker_active "${_guest}"; then
+        (
+            datastore::get_guest "${_guest}" || exit 1
+            [ "$(device::file_get "${VM_DS_PATH}/${_guest}/run.lock" pid)" = "$$" ]
+        ) || return 1
+    fi
+    # Owners remain reserved until the driver has been restored.
+    if device::rebind_wanted; then
+        device::restore_guest "${_guest}" || _rc=1
+    fi
+    [ "${_rc}" -eq 0 ] || return 1
 
     _dir="$(device::rundir)/owners"
-    for _file in ${_dir}/*; do
+    for _file in "${_dir}"/*; do
         [ -f "${_file}" ] || continue
         _cur=$(head -n 1 "${_file}")
-        [ "${_cur}" = "${_guest}" ] && rm -f "${_file}"
+        [ "${_cur}" = "${_guest}" ] || continue
+        rm -f "${_file}" || _rc=1
     done
-
-    if device::rebind_wanted; then
-        device::restore_guest "${_guest}"
-    fi
+    return "${_rc}"
 }
 
 device::claim_all(){
+    device::locked device::claim_all_locked "$@"
+}
+
+device::claim_all_locked(){
     local _guest="$1"
-    local _bsf
+    local _bsf _file _sel _driver _profile _transition
+    device::preflight "${_guest}" || return 1
 
     for _bsf in $(device::guest_bsfs); do
-        if ! device::owner_claim "${_guest}" "${_bsf}"; then
-            echo "  ! ${_bsf} is owned by $(device::owner_get "${_bsf}")" >&2
-            device::release_guest "${_guest}"
+        if ! device::claim_owner "${_guest}" "${_bsf}"; then
+            echo "  ! unable to reserve ${_bsf} for ${_guest}" >&2
+            device::release_guest_locked "${_guest}"
             return 1
+        fi
+        _file=$(device::handoff_file "${_bsf}") || return 1
+        if [ -f "${_file}" ] && [ "$(device::file_get "${_file}" guest)" != "${_guest}" ]; then
+            _sel=$(device::file_get "${_file}" selector)
+            _driver=$(device::file_get "${_file}" driver)
+            _profile=$(device::file_get "${_file}" profile)
+            _transition=$(device::file_get "${_file}" transition)
+            device::record_handoff "${_file}" "${_bsf}" "${_sel}" "${_guest}" "${_profile}" "${_driver}" "${_transition}" || return 1
         fi
     done
     return 0
@@ -719,24 +912,30 @@ device::allow_console(){
 #
 device::preflight(){
     local _name="$1"
-    local _allow _bsf _gap _g _owner _drv _fail=0
+    local _handoff="$2" _stopping="$3" _profile_console="$4"
+    local _allow _bsf _gap _g _owner _drv _fail=0 _live
+    local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE
 
     _allow=$(device::guest_bsfs | tr '\n' ' ')
     [ -n "${_allow}" ] || return 0
 
-    if ! device::inventory >/dev/null; then
+    if ! device::load_topology; then
         echo "  ! cannot read PCI inventory (pciconf)" >&2
         return 1
     fi
 
     for _bsf in ${_allow}; do
-        if ! device::lookup "${_bsf}" >/dev/null; then
-            echo "  ! passthru ${_bsf} is not a single device on this host" >&2
-            _fail=1
-            continue
-        fi
+        case "$(device::selector "${_bsf}")" in
+            pci0:*) ;;
+            *)
+                echo "  ! passthru ${_bsf} does not resolve to one device in PCI domain 0" >&2
+                _fail=1
+                continue
+                ;;
+        esac
 
-        if device::is_console_bsf "${_bsf}" && ! device::allow_console; then
+        if device::is_console_bsf "${_bsf}" && ! device::allow_console &&
+            ! util::yesno "${_profile_console}"; then
             echo "  ! ${_bsf} is a host console GPU. Leave the desktop on another GPU, or set passthru_console=yes." >&2
             _fail=1
         fi
@@ -751,7 +950,8 @@ device::preflight(){
             if device::bsf_is_storage "${_g}"; then
                 echo "  ! ${_bsf} shares IOMMU group $(device::group_of "${_bsf}") with storage device ${_g}" >&2
                 _fail=1
-            elif config::yesno "passthru_strict"; then
+            elif config::yesno "passthru_strict" ||
+                util::contains_word "${_handoff}" "${_bsf}"; then
                 echo "  ! ${_bsf} shares IOMMU group $(device::group_of "${_bsf}") with ${_g}, which this guest does not pass through" >&2
                 _fail=1
             else
@@ -761,22 +961,32 @@ device::preflight(){
 
         _drv=$(device::driver_of "${_bsf}") || _drv=""
         case "${_drv}" in
-            ppt*) ;;
+            ppt*)
+                if ! util::contains_word "${_handoff}" "${_bsf}" &&
+                    ! device::driver_ready "$(device::selector "${_bsf}")" ppt "${_drv}"; then
+                    echo "  ! ${_bsf} is not attached to ppt" >&2
+                    _fail=1
+                fi
+                ;;
             *)
-                echo "  ! ${_bsf} is attached to ${_drv:-nothing}, not ppt. Reserve it in pptdevs or hand it off with 'vm profile apply'." >&2
-                _fail=1
+                if ! util::contains_word "${_handoff}" "${_bsf}"; then
+                    echo "  ! ${_bsf} is attached to ${_drv:-nothing}, not ppt. Reserve it in pptdevs or hand it off with 'vm profile apply'." >&2
+                    _fail=1
+                fi
                 ;;
         esac
 
         _owner=$(device::owner_get "${_bsf}" 2>/dev/null || true)
-        if [ -n "${_owner}" ] && [ "${_owner}" != "${_name}" ]; then
-            if device::guest_is_running "${_owner}"; then
-                echo "  ! ${_bsf} is in use by running guest ${_owner}" >&2
-                _fail=1
-            else
-                echo "  * clearing stale owner ${_owner} on ${_bsf}" >&2
-                device::owner_clear "${_bsf}"
-            fi
+        if [ -n "${_owner}" ] && [ "${_owner}" != "${_name}" ] &&
+            device::owner_busy "$(device::owner_file "${_bsf}")" &&
+            ! util::contains_word "${_stopping}" "${_owner}"; then
+            echo "  ! ${_bsf} is reserved by guest ${_owner}" >&2
+            _fail=1
+        fi
+        if _live=$(device::live_owner "${_bsf}" "${_name}") &&
+            ! util::contains_word "${_stopping}" "${_live}"; then
+            echo "  ! ${_bsf} is in use by live guest ${_live}" >&2
+            _fail=1
         fi
     done
 
@@ -785,14 +995,17 @@ device::preflight(){
 
 device::list(){
     local _drv _sel _bsf _class _bus _slot _func
-    local _ppt _group _owner _desc
+    local _ppt _group _owner _desc _tsv
+    [ "$1" = "-T" ] && _tsv=1
     local _format="%-12s %-10s %-5s %-16s %-12s %s\n"
+    local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE DEVICE_DESCRIPTIONS
 
-    if ! device::inventory >/dev/null; then
+    if ! device::load_topology; then
         util::err "pciconf is required; device inventory runs on the FreeBSD host"
     fi
 
-    printf "${_format}" "DEVICE" "BSF" "PPT" "GROUP" "OWNER" "DESCRIPTION"
+    [ -n "${VM_TEST_ROOT}" ] || DEVICE_DESCRIPTIONS=$(pciconf -lv 2>/dev/null)
+    util::table_row "${_tsv}" "${_format}" "DEVICE" "BSF" "PPT" "GROUP" "OWNER" "DESCRIPTION"
     while read -r _drv _sel _bsf _class _bus _slot _func; do
         [ -n "${_bsf}" ] || continue
         case "${_drv}" in
@@ -802,7 +1015,7 @@ device::list(){
         _group=$(device::group_of "${_bsf}")
         _owner=$(device::owner_get "${_bsf}" 2>/dev/null || true)
         _desc=$(device::describe "${_drv}")
-        printf "${_format}" "${_drv}" "${_bsf}" "${_ppt}" "${_group}" "${_owner:--}" "${_desc}"
+        util::table_row "${_tsv}" "${_format}" "${_drv}" "${_bsf}" "${_ppt}" "${_group}" "${_owner:--}" "${_desc}"
     done << EOF
 $(device::inventory)
 EOF
@@ -811,13 +1024,15 @@ EOF
 
 device::groups(){
     local _drv _sel _bsf _class _bus _slot _func
-    local _g _seen="" _members _tags _m
+    local _g _seen="" _members _tags _m _tsv
+    [ "$1" = "-T" ] && _tsv=1
+    local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE
 
-    if ! device::inventory >/dev/null; then
+    if ! device::load_topology; then
         util::err "pciconf is required; device inventory runs on the FreeBSD host"
     fi
 
-    printf "%-16s %s\n" "GROUP" "MEMBERS"
+    util::table_row "${_tsv}" "%-16s %s\n" "GROUP" "MEMBERS"
     while read -r _drv _sel _bsf _class _bus _slot _func; do
         [ -n "${_bsf}" ] || continue
         _g=$(device::group_of "${_bsf}")
@@ -832,17 +1047,20 @@ device::groups(){
             device::is_console_bsf "${_m}" && _tags="${_tags},console"
             _members="${_members} ${_m}${_tags}"
         done
-        printf "%-16s %s\n" "${_g}" "${_members# }"
+        util::table_row "${_tsv}" "%-16s %s\n" "${_g}" "${_members# }"
     done << EOF
 $(device::inventory)
 EOF
 
-    cat << 'EOT'
+    if [ -z "${_tsv}" ]; then
+        cat << 'EOT'
 
-br:  bridge without ACS. Every device behind it is one group.
-acs: bridge advertises ACS. The slot is the group.
-slot: no downstream bridge found. This is a hint, not a measured group.
+PCI topology estimates:
+br:  bridge without confirmed ACS isolation.
+acs: bridge with peer transaction redirects enabled.
+slot: no downstream bridge found.
 EOT
+    fi
     return 0
 }
 
@@ -871,8 +1089,8 @@ device::dispatch(){
 
     shift
     case "${_cmd}" in
-        list) device::list ;;
-        groups) device::groups ;;
+        list) device::list "$@" ;;
+        groups) device::groups "$@" ;;
         check) device::check_guest "$@" ;;
         help) help::show "device" ;;
         *) help::show "device" 1 ;;

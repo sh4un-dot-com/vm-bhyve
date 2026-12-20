@@ -48,7 +48,7 @@ Some additional packages may be required in certain circumstances:
 * `sysutils/tmux` is needed to use tmux console access instead of cu/nmdm
 * `net-mgmt/gnu-ipcalc` performs stricter CIDR notation validation when available
 * `devel/pyside6` (for example `py311-pyside6`) is required for the KDE Plasma window. A Plasma desktop already provides `plasma6-plasma-integration`, which places the icon in the system tray.
-* `security/doas` is how the Plasma window runs `vm` as root
+* `sysutils/polkit` and the Plasma Polkit authentication agent are used by the graphical manager. `net/krdc` or TigerVNC provides graphical guest consoles.
 
 ## KDE Plasma
 
@@ -63,15 +63,31 @@ Both desktop files set `OnlyShowIn=KDE`. Log out and back in once after install 
 
 The window is the daily manager. Guests can be started, stopped, restarted, suspended, snapshotted, and opened in a console. Search filters the page you are on. Selecting a guest or a profile shows its details. The catalog fetches and installs images. Devices shows PCI ownership and the IOMMU groups. The tray can open the window, refresh, or apply the desktop or gaming profile. Closing the window leaves the tray icon running. Quit is on the tray menu.
 
-The tray runs as the desktop user and calls `doas -n vm`. Give that user permission to run vm:
+The application runs as the desktop user. A restricted Polkit helper authorizes
+guest management and accepts only the commands exposed by the window. Local
+active members of the `wheel` group can refresh guest information without
+repeated password prompts. The Authorize button uses the KDE authentication
+dialog for administrative operations. A root session can run `vm` directly.
 
-    permit persist keepenv youruser as root cmd /usr/local/sbin/vm
+For installations using an existing trusted administrator doas policy, set
+`VM_PLASMA_ELEVATE=doas` before launching the application. The default is
+Polkit. The standard FreeBSD doas port does not provide the persistence needed
+by a terminal-less tray process.
 
-The Authorize button opens Konsole for `doas vm version`. After that password, the persist ticket covers later clicks. A root session runs `vm` directly.
+The Guests page provides separate Serial and Display actions. Display connects
+to a guest's VNC endpoint using KRDC or TigerVNC. The bundled graphical
+installer templates turn graphics on and bind to localhost. Existing guest
+configurations use the new localhost default when `graphics_listen` is unset.
+Set an explicit address for intentionally remote consoles.
+
+The tray and window refresh guest state automatically. Pending operations,
+command output and failures remain visible in the manager.
 
 Install the Qt binding that matches the system Python:
 
-    pkg install py311-pyside6
+    pkg install py311-pyside6 polkit plasma6-polkit-kde-agent-1
+
+For a headless installation use `make install-core`. Install the desktop component later with `make install-ui`.
 
 ### See the GitHub wiki for more information and examples
 
@@ -404,7 +420,16 @@ Linux guests work as well, using the `linux-arm64.conf` template. U-Boot looks
 for `/efi/boot/bootaa64.efi` on the first virtio-blk device, which is the
 removable media path distribution cloud images already carry, so writing such an
 image into `disk0` is enough to boot it. A Debian 13 arm64 cloud image boots
-this way without any guest-side changes.
+this way without any guest-side changes. The installer catalog filters entries
+by the host architecture. On arm64 it provides a Debian cloud disk with the
+appropriate U-Boot template:
+
+    pkg install u-boot-bhyve-arm64 qemu-tools
+    vm os fetch debian-arm64
+    vm os install -k /path/to/id_ed25519.pub debian-arm64 myguest
+
+The public key is injected through cloud-init so the guest can be accessed over
+SSH.
 
 The `bhyveload`, `grub` and `uefi` loaders have no arm64 equivalent and are
 rejected on these hosts. `bhyve` also provides a single console device rather
@@ -414,7 +439,7 @@ untested on arm64.
 
 ## Desktop profiles and GPU handoff
 
-`vm device` shows PCI devices, the IOMMU group derived from bridge windows and ACS, and which guest currently owns a device. `vm device check <guest>` runs the same checks a start will run: one owner, the device is bound to `ppt`, the group does not contain a disk, and (when `passthru_strict="yes"`) every other member of the group is in the guest's `passthru` list.
+`vm device` shows PCI devices, a conservative PCI topology group derived from bridge windows and enabled ACS redirects, and which guest currently owns a device. `vm device check <guest>` runs the same checks a start will run: one owner, the device is bound to `ppt`, the group does not contain a disk, and (when `passthru_strict="yes"`) every other member of the group is in the guest's `passthru` list.
 
 `vm profile apply <name>` is the switch between a FreeBSD desktop and a Linux guest that owns a real GPU. A profile stops one set of guests, snapshots their ZFS datasets, moves the named PCI devices onto `ppt`, and starts the next guest. Stopping that guest gives dynamically attached devices back to the host driver that had them. Devices reserved with `pptdevs` in `loader.conf` stay on `ppt`.
 
@@ -427,11 +452,21 @@ vm profile apply desktop
 
 Sample profiles are `desktop`, `work`, `dev`, `gaming`, and `clean`. They are copied into `$vm_dir/.config/profiles/` by `vm init`. Edit the guest names and the `handoff` BSF list before applying them. Reset of a passed-through card runs only when the guest sets `passthru_reset="yes"` and `$vm_dir/.config/pci-quirks.conf` marks that BSF `yes`.
 
+Profile transitions are serialized. Startup is verified against a live bhyve
+process, and PCI reservations remain in effect while the guest starts, reboots
+and releases its devices. If a transition fails, the manager attempts to
+restore the previous running guests and driver assignments. `vm profile status`
+reports a degraded profile if its live state has drifted.
+
+Optional profile settings are `start_timeout` (30 seconds by default),
+`stop_timeout` (45 seconds), and `force_poweroff` (default `no`). A slow
+shutdown aborts the switch unless forced shutdown was explicitly enabled.
+
 The gaming guest's picture comes from the GPU's own outputs. `display_hook` in the profile is a shell command for a monitor input switch. A whole USB controller in `handoff` is the low-latency path for a Quest headset, a gamepad, or a joystick. bhyve does not pass through a single USB device, and it does not provide the shared-memory device Looking Glass needs.
 
 ## Guest operating systems
 
-The install list is FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, Ubuntu, CachyOS, Arch, Fedora, Bazzite, Bazzite with NVIDIA drivers, Tails, Windows 11, openSUSE Tumbleweed, and openSUSE Leap. `vm os list` prints it with no network. `vm os versions` asks each upstream for the current image. `vm os fetch <name>` downloads that image into the ISO store and checks the published checksum. `vm os install <name> [guest]` creates the guest when it is missing and boots the installer.
+The amd64 install list is FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, Ubuntu, CachyOS, Arch, Fedora, Bazzite, Bazzite with NVIDIA drivers, Tails, Windows 11, openSUSE Tumbleweed, and openSUSE Leap. `vm os list` prints it with no network. `vm os versions` asks each upstream for the current image. `vm os fetch <name>` downloads that image into the ISO store and checks the published checksum. `vm os install <name> [guest]` creates the guest when it is missing and boots the installer.
 
 ```
 vm os list
@@ -484,6 +519,14 @@ MidnightBSD is the newest numbered bootonly ISO from the discovery mirror. The g
 
 A file at `$vm_dir/.config/os/<name>.conf` replaces settings for that name. A new file there is another operating system. The built-in catalog is read on each run, so a later vm-bhyve update can change an upstream address. The override file keeps only the keys you set.
 
+Downloads are written to temporary files, matched against the selected image's
+published checksum and then atomically moved into the image store. A missing
+or incorrect declared checksum stops the download. For a trusted custom entry
+with no checksum source, set `allow_unverified=yes` explicitly. Windows media
+is supplied manually and should be verified using Microsoft's published hash.
+Disk-image entries use `kind=disk`, a compatible `arch` and template, and a
+public SSH key supplied with `vm os install -k`.
+
 ```
 name=My image
 summary=A local install ISO
@@ -505,6 +548,17 @@ Vulkan for a program on the FreeBSD desktop, including llama.cpp, comes from Fre
 A current guest ISO leaves the FreeBSD bhyve passthrough gaps in place. On stock 15.x those include No Snoop together with the BAR0 config mirror, the hypervisor CPUID check in the NVIDIA Linux driver, the Blackwell GSP reboot hang ("unexpected WPR2 already up"), and PCI config being snapshotted before FLR finishes. IRQ delivery for passthrough is fixed in 14 and 15. Display passthrough is behind compute passthrough. The catalog does not patch the kernel. Passing an NVIDIA GPU through to a Linux guest is usable where that guest already survives it, and it is not a promise for every card.
 
 The windows11 swtpm process is a guest TPM. It leaves those PCI gaps as they are. A headless compute guest can blacklist `nvidia_drm` and `nvidia_modeset` inside Linux. The comments in the `linux-gpu` template give that file. A gaming guest that drives a monitor keeps those modules. Forced poweroff while the guest driver is loaded can leave the Blackwell GSP firmware running.
+
+## Machine-readable output and tests
+
+Use `vm list -T` (optionally `-v`), `vm profile list -T`, `vm os list -T`,
+`vm device list -T`, and `vm device groups -T` for tab-separated tables with
+headers. Tabs, backslashes, carriage returns and newlines inside fields are
+escaped. The Plasma manager consumes this output.
+
+Run `make test-shell` for the shell fixtures and native file-lock checks.
+Run `make test-ui` with PySide6 installed for the offscreen desktop checks.
+The CI workflow runs the fixtures and checks installation staging on FreeBSD.
 
 ## Autocomplete
 

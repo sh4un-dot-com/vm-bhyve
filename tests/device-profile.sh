@@ -17,6 +17,8 @@ help::show() { echo "help: $*" >&2; return 1; }
 . ./lib/vm-util
 # shellcheck disable=SC1091
 . ./lib/vm-config
+. ./lib/vm-datastore
+. ./lib/vm-run
 # shellcheck disable=SC1091
 . ./lib/vm-device
 # shellcheck disable=SC1091
@@ -34,6 +36,7 @@ eq() {
 
 vm_dir="${ROOT}/vm"
 VM_DS_PATH="${vm_dir}"
+VM_DATASTORE_LIST=default
 VM_TEST_ROOT="${ROOT}"
 mkdir -p "${vm_dir}/.config/profiles" "${vm_dir}/cachyos" "${ROOT}/cfg" "${ROOT}/acs" "${ROOT}/vmm"
 
@@ -130,18 +133,27 @@ if device::owner_claim fedora 1/0/0; then
 fi
 eq "$(device::owner_get 1/0/0)" "cachyos" "owner unchanged after rejected claim"
 
-# Stale owner is cleared when that guest is not running. Clear the locks
-# directly so this does not also return the card to the host driver.
+# Preflight is read-only. A stale reservation is replaced only by the
+# worker's locked claim operation.
 device::owner_clear 1/0/0
 device::owner_clear 1/0/1
 echo fedora > "$(device::owner_file 1/0/0)"
 if ! device::preflight cachyos 2>"${ROOT}/pre4.err"; then
     fail "stale owner should be cleared: $(cat "${ROOT}/pre4.err")"
 fi
-grep -q "stale owner" "${ROOT}/pre4.err" || fail "stale owner was not reported"
-if device::owner_get 1/0/0 >/dev/null 2>&1; then
-    fail "stale owner file still present"
+eq "$(device::owner_get 1/0/0)" "fedora" "preflight preserved stale record"
+device::claim_all cachyos || fail "claim should replace stale owner"
+eq "$(device::owner_get 1/0/0)" "cachyos" "claim replaced stale record"
+
+# A live reservation must also block a competing start before /dev/vmm
+# exists. A stopped check cannot clear it.
+if device::owner_claim fedora 1/0/0; then
+    fail "second guest took a startup reservation"
 fi
+if device::preflight fedora 2>"${ROOT}/reserved.err"; then
+    fail "preflight ignored startup reservation"
+fi
+eq "$(device::owner_get 1/0/0)" "cachyos" "startup owner preserved"
 
 # Reset runs only for a quirk that says yes, and only after config space answers.
 cat > "${ROOT}/quirks" << 'EOF'
@@ -169,6 +181,13 @@ if device::reset_to_ppt 1/0/0; then
     fail "reset should fail while config space is 0xffffffff"
 fi
 unset VM_TEST_CFG_FAILS
+printf 'ffffffff \n' > "${ROOT}/cfg/1-0-0.00"
+if device::reset_to_ppt 1/0/0; then
+    fail "reset accepted the bare all-ones register returned by pciconf"
+fi
+printf '10de2484 \n' > "${ROOT}/cfg/1-0-0.00"
+device::reset_to_ppt 1/0/0 || fail "valid bare register was rejected"
+device::is_storage 0x010000 mps0 || fail "SCSI controller must be protected"
 
 # Storage in the same bridge group is refused even after a successful bind.
 cp "${ROOT}/pciconf-l" "${ROOT}/pciconf-l.ok"
@@ -180,6 +199,20 @@ if device::preflight cachyos 2>"${ROOT}/pre5.err"; then
 fi
 grep -q "storage" "${ROOT}/pre5.err" || fail "storage group was not reported: $(cat "${ROOT}/pre5.err")"
 mv "${ROOT}/pciconf-l.ok" "${ROOT}/pciconf-l"
+
+cat > "${vm_dir}/cachyos/cachyos.conf" << 'EOF'
+passthru0=1/0/0
+passthru1=1/0/1
+passthru_strict=yes
+passthru_rebind=yes
+EOF
+mkdir -p "${vm_dir}/fedora" "${vm_dir}/usbbox"
+cp "${vm_dir}/cachyos/cachyos.conf" "${vm_dir}/fedora/fedora.conf"
+cat > "${vm_dir}/usbbox/usbbox.conf" << 'EOF'
+passthru0=2/0/0
+passthru_strict=yes
+passthru_rebind=yes
+EOF
 
 # Profile apply hands the group over, and applying it twice does not flap.
 cat > "${vm_dir}/.config/profiles/gaming.conf" << 'EOF'
@@ -209,6 +242,17 @@ profile::apply gaming >"${ROOT}/apply1.out"
 grep -q "Profile gaming is active" "${ROOT}/apply1.out" || fail "gaming apply did not finish: $(cat "${ROOT}/apply1.out")"
 [ -f "${ROOT}/vmm/cachyos" ] || fail "gaming guest was not marked running"
 eq "$(profile::active_name)" "gaming" "active profile"
+lines=$(wc -l < "${ROOT}/devctl.log")
+if device::restore_except "" 2>/dev/null; then
+    fail "restore should refuse devices owned by a running guest"
+fi
+eq "$(wc -l < "${ROOT}/devctl.log")" "${lines}" "live guest was left attached"
+# Protect guests started by older releases even when no owner file exists.
+device::owner_clear 1/0/0
+if device::handoff_one 1/0/0 fedora dev 2>/dev/null; then
+    fail "live legacy guest lost its GPU"
+fi
+device::owner_claim cachyos 1/0/0 || fail "restore simulated owner"
 grep -q "set driver -f pci0:1:0:0 ppt" "${ROOT}/devctl.log" || fail "profile did not bind the gpu"
 
 # Console and storage handoff are refused before any start.
@@ -244,7 +288,7 @@ eq "$(wc -l < "${ROOT}/devctl.log")" "${lines}" "second apply issued devctl"
 
 profile::apply desktop >"${ROOT}/apply3.out"
 grep -q "Profile desktop is active" "${ROOT}/apply3.out" || fail "desktop apply failed: $(cat "${ROOT}/apply3.out")"
-grep -q "set driver -f pci0:1:0:0 vgapci1" "${ROOT}/devctl.log" || fail "gpu was not returned to the host"
+grep -q "set driver -f pci0:1:0:0 vgapci$" "${ROOT}/devctl.log" || fail "gpu was not returned to the host"
 [ ! -f "$(device::handoff_file 1/0/0)" ] || fail "handoff record left behind"
 eq "$(profile::active_name)" "desktop" "desktop is active"
 
@@ -259,5 +303,55 @@ if profile::check orphan >"${ROOT}/check3.out" 2>"${ROOT}/check3.err"; then
     fail "handoff without a guest should fail"
 fi
 grep -q "nowhere to go" "${ROOT}/check3.err" || fail "orphan handoff was not explained"
+
+# A failed switch must restore the previous guest's devices and state.
+profile::apply gaming >/dev/null
+cat > "${vm_dir}/.config/profiles/dev.conf" << 'EOF'
+start="fedora"
+stop="cachyos"
+handoff="1/0/0 1/0/1"
+snapshot="no"
+EOF
+eval "$(declare -f profile::start_guest | sed '1s/profile::start_guest/profile::start_guest_real/')"
+profile::start_guest() {
+    [ "$1" = fedora ] && return 1
+    profile::start_guest_real "$@"
+}
+if profile::apply dev >"${ROOT}/failed.out" 2>"${ROOT}/failed.err"; then
+    fail "profile reported success after guest startup failed"
+fi
+eq "$(profile::active_name)" "gaming" "previous profile recovered"
+[ -e "${ROOT}/vmm/cachyos" ] || fail "previous guest not restarted"
+eq "$(device::owner_get 1/0/0)" "cachyos" "previous GPU owner recovered"
+
+# The map must record each start guest's actual PCI devices.
+profile::apply desktop >/dev/null
+cat > "${vm_dir}/.config/profiles/multi.conf" << 'EOF'
+start="cachyos usbbox"
+stop=""
+handoff="1/0/0 1/0/1 2/0/0"
+snapshot="no"
+EOF
+profile::apply multi >/dev/null
+eq "$(device::owner_get 1/0/0)" "cachyos" "GPU owner"
+eq "$(device::owner_get 2/0/0)" "usbbox" "USB owner"
+eq "$(device::file_get "$(device::handoff_file 2/0/0)" guest)" "usbbox" "USB handoff target"
+
+# A lock file alone must never satisfy startup readiness.
+rm -f "${ROOT}/vmm/fedora"
+touch "${vm_dir}/fedora/run.lock"
+if profile::wait_started fedora; then
+    fail "run.lock was accepted as a started guest"
+fi
+rm -f "${vm_dir}/fedora/run.lock"
+
+# PCI slot calculation distinguishes slots on the same host bus.
+_slot=4 _bus=0 _maxslots=31 _opts="" _devices=""
+VM_CONFIG=$'passthru0=1/0/0\npassthru1=1/1/0'
+vm::bhyve_device_passthru || fail "build passthrough devices"
+case "${_devices}" in
+    *"0:4:0,passthru,1/0/0"*"0:5:0,passthru,1/1/0"*) ;;
+    *) fail "separate physical slots must map to separate virtual slots" ;;
+esac
 
 echo "device-profile: ok"

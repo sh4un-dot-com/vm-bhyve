@@ -60,6 +60,8 @@ util::tap_module(){
 # make sure we have the right environment
 #
 util::setup(){
+    local _examples
+
     util::load_module "nmdm"
     util::load_module "if_bridge"
 
@@ -70,8 +72,9 @@ util::setup(){
 
     # do we have the default template example, but no default in our .templates?
     # if so, get a copy, this at least allows a simple "vm create" to work out of the box
-    if [ -e "/usr/local/share/examples/vm-bhyve/default.conf" -a ! -e "${vm_dir}/.templates/default.conf" ]; then
-        cp "/usr/local/share/examples/vm-bhyve/default.conf" "${vm_dir}/.templates/" >/dev/null 2>&1
+    _examples=$(profile::examples_dir) || _examples=""
+    if [ -n "${_examples}" ] && [ -e "${_examples}/default.conf" ] && [ ! -e "${vm_dir}/.templates/default.conf" ]; then
+        cp "${_examples}/default.conf" "${vm_dir}/.templates/" >/dev/null 2>&1
     fi
 
     # Seed workspace profiles and the PCI reset allow-list once.
@@ -464,6 +467,100 @@ util::yesno(){
     esac
 }
 
+# Lock an already-open file descriptor. FreeBSD's lockf(1) and flock(1)
+# (used by the Linux fixtures) both hold the lock until the descriptor closes.
+util::lock_fd(){
+    local _fd="$1"
+    local _timeout="${2:-30}"
+
+    if [ -x "${LIB}/vm-lockfd" ]; then
+        "${LIB}/vm-lockfd" "${_fd}" "${_timeout}"
+    elif command -v lockf >/dev/null 2>&1; then
+        lockf -s -t "${_timeout}" "${_fd}"
+    else
+        flock -w "${_timeout}" "${_fd}"
+    fi
+}
+
+# Identify a live process even if its PID has been reused. Use the same
+# locale when writing and reading runtime records.
+util::process_start(){
+    LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null
+}
+
+util::process_matches(){
+    local _pid="$1"
+    local _start="$2"
+    local _actual
+
+    case "${_pid}" in
+        ""|*[!0-9]*|0) return 1 ;;
+    esac
+    [ -n "${_start}" ] || return 1
+    _actual=$(util::process_start "${_pid}") || return 1
+    [ "${_actual}" = "${_start}" ]
+}
+
+# Replace a runtime record atomically. Readers never see a half-written file.
+util::write_record(){
+    local _file="$1"
+    local _tmp
+    shift
+
+    _tmp=$(mktemp "${_file}.XXXXXX") || return 1
+    if printf '%s\n' "$@" > "${_tmp}" && mv -f "${_tmp}" "${_file}"; then
+        return 0
+    fi
+    rm -f "${_tmp}"
+    return 1
+}
+
+# Membership in a whitespace-separated configuration list.
+util::contains_word(){
+    local _word
+    for _word in $1; do
+        [ "${_word}" = "$2" ] && return 0
+    done
+    return 1
+}
+
+# A stable, tab-separated table format for programmatic consumers. Escape
+# field separators and backslashes while leaving ordinary spaces untouched.
+util::tsv_row(){
+    local _value _separator=""
+    for _value in "$@"; do
+        printf '%s' "${_separator}"
+        case "${_value}" in
+            *\\*|*$'\t'*|*$'\r'*|*$'\n'*)
+                printf '%s' "${_value}" | awk '
+                    NR > 1 { printf "%s", "\\n" }
+                    {
+                        for (i=1; i<=length($0); i++) {
+                            c=substr($0,i,1)
+                            if (c == "\\") printf "%s", "\\\\"
+                            else if (c == "\t") printf "%s", "\\t"
+                            else if (c == "\r") printf "%s", "\\r"
+                            else printf "%s", c
+                        }
+                    }'
+                ;;
+            *) printf '%s' "${_value}" ;;
+        esac
+        _separator=$'\t'
+    done
+    printf '\n'
+}
+
+util::table_row(){
+    local _tsv="$1" _format="$2"
+    shift 2
+    if [ -n "${_tsv}" ]; then
+        util::tsv_row "$@"
+    else
+        printf "${_format}" "$@"
+    fi
+}
+
 # 'vm check name'
 # check name of virtual machine
 #
@@ -479,7 +576,10 @@ util::check_name(){
         : ${_maxlen:=229}
     fi
 
-    echo "${_name}" | egrep -iqs "^[a-z0-9][.a-z0-9_-]{0,${_maxlen}}[a-z0-9]\$"
+    case "${_name}" in
+        *[!a-zA-Z0-9._-]*|"") return 1 ;;
+    esac
+    printf '%s\n' "${_name}" | grep -Eiqs "^[a-z0-9][.a-z0-9_-]{0,${_maxlen}}[a-z0-9]\$"
 }
 
 # check if the specified string is a valid core configuration

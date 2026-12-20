@@ -38,6 +38,7 @@ fix() {
 }
 
 vm_dir="${ROOT}/vm"
+VM_HOST_ARCH=amd64
 VM_OS_DIR="$(pwd)/os"
 VM_TEST_ROOT="${ROOT}"
 mkdir -p "${ROOT}/http" "${vm_dir}/.config/os" "${vm_dir}/.iso"
@@ -86,6 +87,7 @@ eq "${dispatched}" "${listed}" "dispatch list"
 os::load arch || fail "load arch"
 arch_iso="${OS_ISO_URL}"
 fix "${OS_SUM_URL}" << 'EOF'
+1111111111111111111111111111111111111111111111111111111111111111  unrelated.iso
 f8afaefe7db7f33017f6b510526f565867b4482977c68e8b2d3b6471f274f468  archlinux-2026.12.01-x86_64.iso
 f8afaefe7db7f33017f6b510526f565867b4482977c68e8b2d3b6471f274f468  archlinux-x86_64.iso
 9aae9261f3cbbbec396f73ca0173834f0f451e33679ad753f1a80a0dec7eeb0c  archlinux-bootstrap-2026.12.01-x86_64.tar.zst
@@ -424,7 +426,7 @@ grep -q "microsoft.com/software-download/windows11" "${ROOT}/win.out" || fail "w
 grep -q "windows11.iso" "${ROOT}/win.out" || fail "windows save path missing"
 grep -q "TPM 2.0" "${ROOT}/win.out" || fail "windows TPM note missing"
 grep -q "software-download-connector" "${ROOT}/win.out" && fail "windows invented an API url"
-touch "${vm_dir}/.iso/windows11.iso"
+printf 'manual fixture\n' > "${vm_dir}/.iso/windows11.iso"
 os::fetch windows11 >"${ROOT}/win2.out"
 grep -q "already stored" "${ROOT}/win2.out" || fail "windows did not see the saved ISO"
 os::install windows11 winbox >"${ROOT}/wininst.out"
@@ -455,7 +457,7 @@ sum_url=https://example.test/demo.iso.sha256
 sum_kind=sha256
 EOF
 printf 'demo-iso\n' > "${ROOT}/demo-body"
-demo_sha=$(sha256sum "${ROOT}/demo-body" | awk '{print $1}')
+demo_sha=$(os::hash_file sha256 "${ROOT}/demo-body")
 os::load demo || fail "load demo"
 fix "${OS_ISO_URL}" < "${ROOT}/demo-body"
 fix "${OS_SUM_URL}" << EOF
@@ -478,6 +480,68 @@ case "$(os::list | awk 'NR>1 {print $1}')" in
     *demo*) ;;
     *) fail "demo missing from list" ;;
 esac
+
+# Missing or mismatched checksums fail closed, and a failed download
+# preserves the previously published image.
+os::load demo
+fix "${OS_SUM_URL}" << EOF
+${demo_sha}  other.iso
+EOF
+if os::fetch demo >"${ROOT}/bad.out" 2>&1; then
+    fail "checksum for another filename was accepted"
+fi
+rm -f "${ROOT}/http/$(os::http_key "${OS_SUM_URL}")"
+if os::fetch demo >"${ROOT}/bad.out" 2>&1; then
+    fail "missing declared checksum was accepted"
+fi
+fix "${OS_SUM_URL}" << EOF
+$(printf '%064d' 1)  demo.iso
+EOF
+if os::fetch demo >"${ROOT}/bad.out" 2>&1; then
+    fail "incorrect image checksum was accepted"
+fi
+cmp -s "${ROOT}/demo-body" "${vm_dir}/.iso/demo.iso" || fail "failed download replaced the previous image"
+if find "${vm_dir}/.iso" -name '*.part.*' | grep -q .; then
+    fail "partial download was left in the ISO store"
+fi
+fix "${OS_SUM_URL}" << EOF
+${demo_sha}  demo.iso
+EOF
+
+# Explicit opt-in permits checksum-less custom media, but never trusts
+# an existing potentially incomplete file.
+cat > "${vm_dir}/.config/os/unchecked.conf" << 'EOF'
+name=Unchecked
+resolver=static
+iso_url=https://example.test/unchecked.iso
+EOF
+if os::fetch unchecked >"${ROOT}/unchecked.out" 2>&1; then
+    fail "unverified download without opt-in"
+fi
+printf 'allow_unverified=yes\n' >> "${vm_dir}/.config/os/unchecked.conf"
+printf partial > "${vm_dir}/.iso/unchecked.iso"
+fix https://example.test/unchecked.iso < "${ROOT}/demo-body"
+os::fetch unchecked >"${ROOT}/unchecked.out" 2>&1
+cmp -s "${ROOT}/demo-body" "${vm_dir}/.iso/unchecked.iso" || fail "cached partial image reused"
+
+# A compatible arm64 image uses a disk template and the verified image
+# store, while x86-only installers are rejected.
+VM_HOST_ARCH=arm64
+eq "$(os::list | awk 'NR>1 {print $1}')" "debian-arm64" "arm64 catalog"
+if os::fetch arch >"${ROOT}/arm.out" 2>&1; then
+    fail "x86 installer accepted on arm64"
+fi
+os::load debian-arm64
+arm_sha=$(os::hash_file sha512 "${ROOT}/demo-body")
+fix "${OS_ISO_URL}" < "${ROOT}/demo-body"
+fix "${OS_SUM_URL}" << EOF
+${arm_sha}  debian-13-generic-arm64.qcow2
+EOF
+printf 'ssh-ed25519 AAAAB3NzaC1lZDI1NTE5AAAAIFixtureKey test\n' > "${ROOT}/key.pub"
+os::install -k "${ROOT}/key.pub" debian-arm64 armguest >"${ROOT}/arm.out"
+grep -q 'create -t linux-arm64.*-i .*debian-13-generic-arm64.qcow2 armguest' "${ROOT}/actions.log" || fail "arm64 disk template"
+grep -q '^start armguest$' "${ROOT}/actions.log" || fail "arm64 guest was not started"
+VM_HOST_ARCH=amd64
 
 os::menu >"${ROOT}/menu.out" 2>"${ROOT}/menu.err" </dev/null
 case "$(cat "${ROOT}/menu.out")" in

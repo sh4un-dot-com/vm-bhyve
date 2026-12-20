@@ -92,7 +92,7 @@
 .Ar name
 .Nm
 .Cm list
-.Op Fl rv
+.Op Fl rvT
 .Op Fl t Ar tag
 .Nm
 .Cm info
@@ -166,11 +166,13 @@
 .Nm
 .Cm device
 .Op Cm list | groups
+.Op Fl T
 .Nm
 .Cm device check
 .Ar guest
 .Nm
 .Cm profile list
+.Op Fl T
 .Nm
 .Cm profile show
 .Ar name
@@ -187,6 +189,7 @@
 .Nm
 .Cm os
 .Op Cm list
+.Op Fl T
 .Nm
 .Cm os Cm versions
 .Nm
@@ -199,6 +202,7 @@
 .Ar name
 .Nm
 .Cm os Cm install
+.Op Fl k Ar public-key
 .Ar name
 .Op Ar guest
 .Nm
@@ -285,11 +289,10 @@ The menu file is
 and the tray autostart file is
 .Pa PREFIX/etc/xdg/autostart/vm-bhyve-tray.desktop .
 Both are limited to KDE.
-The program runs
-.Nm
-through
-.Xr doas 1
-when it is not already root.
+The program uses Polkit and the KDE authentication agent to authorize
+a restricted privileged helper. Use
+.Ic make install-core
+for a headless installation.
 .Pp
 Networking is handled by creating one or more virtual switches.
 Each switch has a simple name which is referenced in the virtual machine
@@ -1144,7 +1147,7 @@ to the guest's configuration file.
 should be an integer starting at 0 for the first passthrough device.
 .Pp
 More details can be found in the bhyve wiki.
-.It Cm device Op Cm list | groups
+.It Cm device Op Cm list | groups Op Fl T
 .It Cm device check Ar guest
 List PCI devices
 .Pq Cm list ,
@@ -1157,12 +1160,13 @@ without starting it
 .Pp
 A group id prefixed with
 .Sy br:
-is every device behind a bridge that does not advertise ACS.
+contains devices behind a bridge without ACS peer-to-peer redirects enabled.
 .Sy acs:
-is one slot behind a bridge that does.
+identifies a slot behind a bridge with the redirects enabled.
 .Sy slot:
 is a device for which no downstream bridge was found, which is normal on
 the root bus and is only a hint.
+These groups are inferred from PCI topology and ACS controls.
 A storage device in the same group as a passed-through device always
 blocks
 .Cm start .
@@ -1177,7 +1181,7 @@ it is not bound to the
 .Xr ppt 4
 driver, or when it is the host console GPU.
 Two guests that list the same device cannot run together.
-.It Cm profile list
+.It Cm profile list Op Fl T
 .It Cm profile show Ar name
 .It Cm profile init
 .It Cm profile check Ar name
@@ -1205,7 +1209,17 @@ and runs
 .Sy display_hook
 afterwards.
 .Cm status
-prints the profile last applied on this boot.
+prints the profile last applied on this boot and reports when live state
+has drifted. Transitions are serialized, and failures attempt to restore
+the previous guest and device state.
+The profile settings
+.Sy start_timeout
+and
+.Sy stop_timeout
+default to 30 and 45 seconds.
+Set
+.Sy force_poweroff Ns = Ns Sy yes
+to allow forced shutdown on timeout.
 .Pp
 A second
 .Cm apply
@@ -1237,12 +1251,12 @@ It is not a frame-copying display path.
 Low-latency input is a whole USB controller in the handoff list.
 Per-device USB passthrough, a virtio HID fast path, Looking Glass, and a
 mediated GPU are not provided by this tool.
-.It Cm os Op Cm list
+.It Cm os Op Cm list Op Fl T
 .It Cm os Cm versions
 .It Cm os Cm latest
 .It Cm os Cm show Ar name
 .It Cm os Cm fetch Ar name
-.It Cm os Cm install Ar name Op Ar guest
+.It Cm os Cm install Op Fl k Ar public-key Ar name Op Ar guest
 .It Cm os Cm menu
 List guest operating systems, ask each upstream for the current image,
 and download it into the ISO store.
@@ -1253,15 +1267,30 @@ and
 .Cm latest
 print the current version.
 .Cm fetch
-downloads the image and checks the published checksum.
+downloads the image to a temporary file and checks its published checksum
+before making it available in the image store.
+An explicit
+.Sy allow_unverified Ns = Ns Sy yes
+is required for custom images without a checksum source.
 .Cm install
 creates the guest when it does not exist and then boots the installer.
+The catalog filters entries by host architecture.
+On arm64 the
+.Cm debian-arm64
+entry deploys a cloud disk using U-Boot and requires
+.Fl k Ar public-key .
+The public key is provided to the guest through cloud-init.
 .Cm menu
 uses
 .Nm bsddialog
 or
 .Nm dialog
 when one of them is installed and standard output is a terminal.
+.Pp
+The list commands for guests, profiles, devices, groups and the catalog
+accept
+.Fl T
+for escaped tab-separated output with headers.
 .Pp
 The catalog is installed with the libraries. A file
 .Pa $vm_dir/.config/os/ Ns Ar name Ns Pa .conf
@@ -2036,7 +2065,7 @@ device for this guest.
 If set to yes, a frame buffer is added to the guest.
 This provides a graphical console that is accessible using VNC.
 By default the console is 800x600, and will listen on
-.Sy 0.0.0.0:5900 .
+.Sy 127.0.0.1:5900 .
 If port 5900 is not available, the next available port will be used.
 The active address and port can be viewed in
 .Sy vm list
@@ -2049,11 +2078,10 @@ listen on.
 Please remember that all guests should ideally use a unique port to avoid any
 problems.
 .It graphics_listen
-By default the graphical VNC console will listen on
-.Sy 0.0.0.0 ,
-so is accessible by connecting to any IP address assigned to the bhyve host.
-Use this option to specify a specific IP address that the VNC service should
-bind to.
+By default the graphical VNC console listens on
+.Sy 127.0.0.1 .
+Use this option to specify a different listening address when remote
+connections are intended.
 .It graphics_res
 Specify the resolution of the graphical console in
 .Pa WxH

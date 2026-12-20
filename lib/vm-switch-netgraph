@@ -27,7 +27,7 @@ switch::netgraph::create(){
 
 # remove a netgraph switch
 #
-switch::netgraph::remove(){ }
+switch::netgraph::remove(){ :; }
 
 # add a new interface to this switch
 # at the moment we require the user to manually

@@ -19,6 +19,8 @@ help::show() { echo "help: $*" >&2; return 1; }
 . ./lib/vm-cmd
 # shellcheck disable=SC1091
 . ./lib/vm-core
+. ./lib/vm-run
+. ./lib/vm-device
 
 # Loaded after the libraries so the real confirm cannot block the test.
 util::confirm() { echo "confirm $*" >> "${ROOT}/cmds"; return 1; }
@@ -50,22 +52,34 @@ pgrep() {
 
 bhyvectl() {
     printf 'bhyvectl %s\n' "$*" >> "${ROOT}/cmds"
-    return 0
+    return "${BHYVECTL_STATUS:-0}"
 }
 
 kill() {
     printf 'kill %s\n' "$*" >> "${ROOT}/cmds"
-    return 0
-}
-
-core::discard() {
-    printf 'discard %s\n' "$*" >> "${ROOT}/cmds"
-    return 0
+    return "${KILL_STATUS:-0}"
 }
 
 VM_TEST_ROOT="${ROOT}"
-mkdir -p "${ROOT}/vmm"
+VM_DS_PATH="${ROOT}"
+mkdir -p "${ROOT}/vmm" "${ROOT}/win"
 touch "${ROOT}/vmm/win"
+datastore::get_guest() { [ "$1" = win ]; }
+
+# A real discard must return to its caller and keep option state local.
+touch "${ROOT}/win/win.save"
+(
+    core::discard -f win || fail "discard failed"
+    [ -z "${VM_OPT_FOREGROUND}" ] || fail "discard leaked foreground option"
+    [ ! -e "${ROOT}/win/win.save" ] || fail "saved state was not discarded"
+    touch "${ROOT}/discard-returned"
+)
+[ -f "${ROOT}/discard-returned" ] || fail "discard exited its caller"
+
+core::discard_state() {
+    printf 'discard-state %s\n' "$*" >> "${ROOT}/cmds"
+    return "${DISCARD_STATUS:-0}"
+}
 
 # Production vm does not use set -e. cmd::parse_args returns the shift
 # count, and a non-zero count is success. Turn set -e off for the call.
@@ -89,7 +103,7 @@ eq "$(cat "${ROOT}/cmds")" "pgrep -fx bhyve: win
 pgrep -fl grub-bhyve|bhyveload
 kill 4242
 bhyvectl --destroy --vm=win
-discard -f win" "bootloader poweroff"
+discard-state win force" "bootloader poweroff"
 
 # A running bhyve process still takes force-poweroff.
 # The loader line is present so the pipeline succeeds under pipefail.
@@ -101,7 +115,26 @@ eq "$(cat "${ROOT}/cmds")" "pgrep -fx bhyve: win
 pgrep -fl grub-bhyve|bhyveload
 bhyvectl --force-poweroff --vm=win
 bhyvectl --destroy --vm=win
-discard -f win" "bhyve poweroff"
+discard-state win force" "bhyve poweroff"
+
+# Force poweroff must propagate failed bootloader termination, failed
+# VMM destruction and saved-state cleanup.
+BHYVE_PID=
+KILL_STATUS=1
+if core::poweroff -f win; then
+    fail "failed loader kill was reported as success"
+fi
+unset KILL_STATUS
+BHYVECTL_STATUS=1
+if core::poweroff -f win; then
+    fail "failed destroy was reported as success"
+fi
+unset BHYVECTL_STATUS
+DISCARD_STATUS=1
+if core::poweroff -f win; then
+    fail "failed discard was reported as success"
+fi
+unset DISCARD_STATUS
 
 # No vmm device. set +e so the shift count from parse_args is not a failure.
 rm -f "${ROOT}/vmm/win"

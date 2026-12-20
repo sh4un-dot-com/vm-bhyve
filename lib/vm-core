@@ -6,17 +6,19 @@
 # list virtual machines
 #
 core::list(){
-    local _running_only
+    local _running_only _tsv _zfs _suspend=""
+    local OPTIND=1 VM_OPT_VERBOSE=""
     local _name _loader _cpu _our_host
     local _memory _run _vm _auto _num _vnc _pid
     local _state _pcpu _rss _uptime _tags _filter_tag
     local _format="%s^%s^%s^%s^%s^%s^%s^%s^%s\n"
 
-    while getopts rvt: _opt ; do
+    while getopts rvTt: _opt ; do
         case ${_opt} in
             r) _running_only='true' ;;
             t) _filter_tag="${OPTARG}" ;;
             v) VM_OPT_VERBOSE="1" ;;
+            T) _tsv=1 ;;
             *) help::show "list" 1 ;;
         esac
     done
@@ -24,12 +26,19 @@ core::list(){
     _our_host=$(hostname)
 
     vm::running_load
+    if [ -n "${_tsv}" ] && util::check_bhyve_suspend >/dev/null 2>&1; then _suspend=Yes; fi
 
     [ -n "${VM_OPT_VERBOSE}" ] && _format="%s^%s^%s^%s^%s^%s^%s^%5s^%8s^%14s^%s^%s\n";
 
     # pass everything below here to column(1)
     {
-        if [ -n "${VM_OPT_VERBOSE}" ]; then
+        if [ -n "${_tsv}" ]; then
+            if [ -n "${VM_OPT_VERBOSE}" ]; then
+                util::tsv_row NAME DATASTORE LOADER CPU MEMORY VNC AUTO %CPU RSZ UPTIME STATE TAGS ZFS SUSPEND
+            else
+                util::tsv_row NAME DATASTORE LOADER CPU MEMORY VNC AUTO STATE TAGS ZFS SUSPEND
+            fi
+        elif [ -n "${VM_OPT_VERBOSE}" ]; then
             printf "${_format}" "NAME" "DATASTORE" "LOADER" "CPU" "MEMORY" "VNC" "AUTO" "%CPU" "RSZ" "UPTIME" "STATE" "TAGS"
         else
             printf "${_format}" "NAME" "DATASTORE" "LOADER" "CPU" "MEMORY" "VNC" "AUTO" "STATE" "TAGS"
@@ -50,7 +59,7 @@ core::list(){
 
                 # filter guests by tag if specified by -t option
                 if [ -n "${_filter_tag}" ]; then
-                    printf "%s\n" ${_tags} | grep -qx "${_filter_tag}" || continue
+                    printf "%s\n" ${_tags} | grep -Fqx "${_filter_tag}" || continue
                 fi
 
                 # convert tags to comma-separated
@@ -66,7 +75,7 @@ core::list(){
 
                 # check if the guest is running
                 if vm::running_check "_run" "_pid" "${_name}" || \
-                    [ -e "${VM_DS_PATH}/${_name}/run.lock" -a "$(head -n1 ${VM_DS_PATH}/${_name}/run.lock 2>/dev/null)" = "${_our_host}" ]; then
+                    [ -e "${VM_DS_PATH}/${_name}/run.lock" -a "$(head -n1 "${VM_DS_PATH}/${_name}/run.lock" 2>/dev/null)" = "${_our_host}" ]; then
 
                     # if running and graphics, try to get vnc port
                     if config::yesno "graphics"; then
@@ -98,9 +107,18 @@ core::list(){
                 done
 
                 # if stopped, see if it's locked by another host
+                if [ "${_run}" = "Stopped" ] && vm::vmm_exists "${_name}" &&
+                    { [ ! -f "${VM_DS_PATH}/${_name}/run.lock" ] ||
+                      [ "$(head -n1 "${VM_DS_PATH}/${_name}/run.lock")" = "${_our_host}" ]; }; then
+                    _run="Orphaned"
+                fi
                 if [ "${_run}" = "Stopped" -a -e "${VM_DS_PATH}/${_name}/run.lock" ]; then
                     _run=$(head -n1 "${VM_DS_PATH}/${_name}/run.lock")
-                    _run="Locked (${_run})"
+                    if [ "${_run}" = "${_our_host}" ]; then
+                        _run="Stale lock (${_run})"
+                    else
+                        _run="Locked (${_run})"
+                    fi
                 fi
 
                 if [ -n "${_running_only}" ]; then
@@ -109,14 +127,22 @@ core::list(){
                     fi
                 fi
 
-                if [ -n "${VM_OPT_VERBOSE}" ]; then
+                if [ -n "${_tsv}" ]; then
+                    _zfs=No
+                    [ "${VM_DS_ZFS}" = "1" ] && _zfs=Yes
+                    if [ -n "${VM_OPT_VERBOSE}" ]; then
+                        util::tsv_row "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}" "${_pcpu}" "${_rss}" "${_uptime}" "${_run}" "${_tags}" "${_zfs}" "${_suspend:-No}"
+                    else
+                        util::tsv_row "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}" "${_run}" "${_tags}" "${_zfs}" "${_suspend:-No}"
+                    fi
+                elif [ -n "${VM_OPT_VERBOSE}" ]; then
                     printf "${_format}" "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}" "${_pcpu}" "${_rss}" "${_uptime}" "${_run}" "${_tags}"
                 else
                     printf "${_format}" "${_name}" "${_ds}" "${_loader}" "${_cpu}" "${_memory}" "${_vnc}" "${_auto}" "${_run}" "${_tags}"
                 fi
             done
         done
-    } | column -ts^
+    } | if [ -n "${_tsv}" ]; then cat; else column -ts^; fi
 }
 
 # 'vm create'
@@ -199,6 +225,12 @@ core::create(){
     if [ -n "${_network_config}" ]; then
       [ -z "${_enable_cloud_init}" ] && util::err "cloud-init is required for network config. Use -C to enable it."
       core::parse_netconfig "${_network_config}"
+    fi
+
+    if [ -n "${_img}" ]; then
+        command -v qemu-img >/dev/null 2>&1 || util::err "qemu-img is required for disk images (pkg install qemu-tools)"
+        local _source_image
+        datastore::img_find "_source_image" "${_img}" || util::err "unable to locate image file - '${_img}'"
     fi
 
     # if we're on zfs, make a new filesystem
@@ -307,14 +339,18 @@ EOF
 ssh_authorized_keys:
 EOF
             echo "${_ssh_public_keys}" | while read -r _ssh_public_key; do
-                cat << EOF >> "${_cloud_init_dir}/user-data"
-  - ${_ssh_public_key}
-EOF
+                # A key comment can contain YAML punctuation.
+                printf "  - '%s'\n" "$(printf '%s' "${_ssh_public_key}" | sed "s/'/''/g")" >> "${_cloud_init_dir}/user-data"
             done
         fi
     fi
 
-    config::set "${_name}" "disk${_num}_type" "ahci-cd"
+    if [ "${VM_HOST_ARCH}" = "arm64" ]; then
+        config::set "${_name}" "disk${_num}_type" "virtio-blk"
+        config::set "${_name}" "disk${_num}_opts" "ro"
+    else
+        config::set "${_name}" "disk${_num}_type" "ahci-cd"
+    fi
     config::set "${_name}" "disk${_num}_name" "seed.iso"
     config::set "${_name}" "disk${_num}_dev" "file"
 }
@@ -444,22 +480,18 @@ EOF
 # @param string _img the img file in $vm_dir/.img to use
 #
 core::write_img(){
-    local _disk_dev _img _imgpath
-
-    cmd::parse_args "$@"
-    shift $?
+    local _disk_dev _img _imgpath _disk_type _disk_size
+    local _timeout=30 _i=0
     _disk_dev="${1}"
     _img="$2"
     _disk_type="$3"
     _disk_size="$4"
-    timeout=30
-    i=0
 
     # wait a few seconds for newly created zvol device to appear
-    while [ $i -lt $timeout ]; do
+    while [ "${_i}" -lt "${_timeout}" ]; do
         if [ ! -r "${_disk_dev}" ]; then
             sleep 1
-            i=$(($i+1))
+            _i=$((_i+1))
         else
             break
         fi
@@ -613,6 +645,7 @@ core::add_network(){
 #
 core::install(){
     local _name _iso _fulliso
+    local OPTIND=1 VM_OPT_FORCE="" VM_OPT_FOREGROUND="" VM_OPT_INTERACTIVE="" VM_OPT_TMUX=""
 
     cmd::parse_args "$@"
     shift $?
@@ -802,6 +835,7 @@ core::suspendall()
 # @param string[multiple] _name the name of the guest(s) to start
 #
 core::start(){
+    local OPTIND=1 VM_OPT_FORCE="" VM_OPT_FOREGROUND="" VM_OPT_INTERACTIVE="" VM_OPT_TMUX=""
     local _name
     local _done
     local _rc _rcsum=0
@@ -920,7 +954,10 @@ core::__start(){
     # run background process to actually start bhyve
     # this will run as long as vm is running, including restarting bhyve after guest reboot
     if [ -n "${VM_OPT_FOREGROUND}" ]; then
-        $0 _run -f "${_name}" "${_iso}"
+        # A foreground console can outlive a profile operation. The
+        # worker's own guest and PCI locks protect it from here on.
+        exec 9>&-
+        "$0" _run -f "${_name}" "${_iso}" 9>&-
     elif [ "${_console}" = "tmux" ]; then
         # can't have dots in tmux session :( (looks like it may use . to separate window.pane)
         # use ~ which we don't normally allow
@@ -928,17 +965,24 @@ core::__start(){
 
         # start session and connect if in interactive mode
         if [ -n "${VM_OPT_INTERACTIVE}" ]; then
-            ${_tmux_cmd} new -s "${_tmux_name}" $0 _run -tf "${_name}" "${_iso}"
+            ${_tmux_cmd} new -ds "${_tmux_name}" "$0" _run -tf "${_name}" "${_iso}" 9>&- || return 1
+            vm::wait_for_worker "${_name}" || return 1
+            exec 9>&-
+            ${_tmux_cmd} attach -t "${_tmux_name}"
         else
-            ${_tmux_cmd} new -ds "${_tmux_name}" $0 _run -tf "${_name}" "${_iso}"
+            ${_tmux_cmd} new -ds "${_tmux_name}" "$0" _run -tf "${_name}" "${_iso}" 9>&- || return 1
+            vm::wait_for_worker "${_name}"
         fi
     elif [ -n "${VM_OPT_INTERACTIVE}" ]; then
         # interactive && console != tmux
         # connect to the console using cu if global console setting not set to tmux
-        $0 _run "${_name}" "${_iso}" >/dev/null 2>&1 &
+        "$0" _run "${_name}" "${_iso}" 9>&- >/dev/null 2>&1 &
+        vm::wait_for_worker "${_name}" "$!" || return 1
+        exec 9>&-
         core::console -w "${_name}"
     else
-        $0 _run "${_name}" "${_iso}" >/dev/null 2>&1 &
+        "$0" _run "${_name}" "${_iso}" 9>&- >/dev/null 2>&1 &
+        vm::wait_for_worker "${_name}" "$!"
     fi
 }
 
@@ -949,89 +993,135 @@ core::__start(){
 # @param string _name name of the guest to restart
 #
 core::restart(){
-    local _name="$1"
-
+    local _name="$1" _restart
+    [ -n "${_name}" ] || help::show "restart" 1
     datastore::get_guest "${_name}" || util::err "unable to locate specified guest"
+    [ -n "$(vm::bhyve_pid "${_name}")" ] || util::err "${_name} isn't running"
+    [ ! -f "${VM_DS_PATH}/${_name}/stop.request" ] || util::err "${_name} is already stopping"
+    _restart="${VM_DS_PATH}/${_name}/restart"
     echo "Setting guest restart flag"
-    touch "${VM_DS_PATH}/${_name}/restart" >/dev/null 2>&1
-    core::stop "${_name}"
+    touch "${_restart}" || return 1
+    if ! core::stop_one "${_name}" restart; then
+        rm -f "${_restart}"
+        return 1
+    fi
 }
 
-# 'vm stop'
-# send a kill signal to the specified guest
-#
-# @param string[multiple] _name name of the guest to stop
-#
+# Stop multiple guests independently and report any failure.
 core::stop(){
-    local _name="$1"
-    local _pid _loadpid
-
-    [ -z "${_name}" ] && help::show "stop" 1
-
-    while [ -n "${_name}" ]; do
-        if [ ! -e "/dev/vmm/${_name}" ]; then
-            util::warn "${_name} doesn't appear to be a running virtual machine"
-        else
-            _pid=$(pgrep -fx "bhyve: ${_name}")
-            _loadpid=$(pgrep -fl "grub-bhyve|bhyveload" | grep " ${_name}\$" |cut -d' ' -f1)
-
-            if [ -n "${_pid}" ]; then
-                echo "Sending ACPI shutdown to ${_name}"
-                kill "${_pid}" >/dev/null 2>&1
-                sleep 1
-                kill "${_pid}" >/dev/null 2>&1
-                # remove saved vm state after normal shutdown
-                core::discard -f "${_name}"
-            elif [ -n "${_loadpid}" ]; then
-                if util::confirm "Guest ${_name} is in bootloader stage, do you wish to force exit"; then
-                    echo "Killing ${_name}"
-                    kill "${_loadpid}"
-                    bhyvectl --destroy --vm=${_name} >/dev/null 2>&1
-                fi
-            else
-                util::warn "unable to locate process id for ${_name}"
-            fi
-        fi
-        shift
-        _name="$1"
+    local _name _rc=0
+    [ $# -gt 0 ] || help::show "stop" 1
+    for _name in "$@"; do
+        core::stop_one "${_name}" || _rc=1
     done
+    return "${_rc}"
+}
+
+# profile mode is noninteractive; it may interrupt the bootloader but
+# will only force a running guest off if the profile explicitly asks.
+core::stop_one(){
+    local _name="$1" _mode="$2"
+    local _pid _first_pid _loadpid _path="" _i=0
+    if datastore::get_guest "${_name}"; then
+        _path="${VM_DS_PATH}/${_name}"
+    fi
+
+    if ! device::guest_is_running "${_name}"; then
+        util::warn "${_name} doesn't appear to be a running virtual machine"
+        return 1
+    fi
+    if [ -n "${_path}" ] && [ -f "${_path}/run.lock" ] &&
+        [ "$(head -n 1 "${_path}/run.lock")" != "$(hostname)" ]; then
+        util::warn "${_name} is running on another host"
+        return 1
+    fi
+
+    _loadpid=$(vm::loader_pids "${_name}")
+    _pid=$(vm::bhyve_pid "${_name}")
+    if [ -z "${_pid}" ] && [ -n "${_loadpid}" ] && [ "${_mode}" != "profile" ]; then
+        util::confirm "Guest ${_name} is in bootloader stage, do you wish to force exit" || return 1
+    fi
+
+    if [ -n "${_path}" ] && [ "${_mode}" != "restart" ]; then
+        rm -f "${_path}/restart"
+        touch "${_path}/stop.request" || return 1
+        vm::set_state Stopping
+    fi
+
+    # Startup may be between worker creation and bhyve/loader launch.
+    # Give the worker a chance to honor stop.request, and catch a process
+    # that started just before the request arrived.
+    while [ -z "${_pid}" ] && [ -z "${_loadpid}" ] && vm::worker_active "${_name}" && [ "${_i}" -lt 20 ]; do
+        sleep 0.25
+        _pid=$(vm::bhyve_pid "${_name}")
+        _loadpid=$(vm::loader_pids "${_name}")
+        _i=$((_i + 1))
+    done
+
+    if [ -n "${_pid}" ]; then
+        _first_pid="${_pid}"
+        echo "Sending ACPI shutdown to ${_name}"
+        kill ${_pid} >/dev/null 2>&1 || {
+            [ -z "$(vm::bhyve_pid "${_name}")" ] || return 1
+        }
+        sleep 1
+        _pid=$(vm::bhyve_pid "${_name}")
+        if [ "${_pid}" = "${_first_pid}" ]; then
+            kill ${_pid} >/dev/null 2>&1 || {
+                [ -z "$(vm::bhyve_pid "${_name}")" ] || return 1
+            }
+        fi
+    elif [ -n "${_loadpid}" ]; then
+        echo "Killing ${_name} bootloader"
+        kill ${_loadpid} >/dev/null 2>&1 || return 1
+        if vm::vmm_exists "${_name}"; then
+            bhyvectl --destroy --vm="${_name}" >/dev/null 2>&1 || {
+                ! vm::vmm_exists "${_name}" || return 1
+            }
+        fi
+    elif vm::vmm_exists "${_name}" && ! vm::worker_active "${_name}"; then
+        util::warn "unable to locate process id for ${_name}"
+        return 1
+    fi
+
+    if [ -n "${_path}" ] && [ "${_mode}" != "restart" ]; then
+        core::discard_state "${_name}" force || return 1
+    fi
+    return 0
 }
 
 core::suspend(){
-    local _name="$1"
-    local _pid _loadpid
-
+    local _name _pid _loadpid _rc=0
     util::check_bhyve_suspend || util::err "unable to suspend the guest"
+    [ $# -gt 0 ] || help::show "suspend" 1
 
-    [ -z "${_name}" ] && help::show "suspend" 1
-
-    datastore::get_guest "${_name}" || util::err "${_name} doesn't appear to be a valid virtual machine"
-
-    while [ -n "${_name}" ]; do
-        if [ ! -e "/dev/vmm/${_name}" ]; then
-            util::warn "${_name} doesn't appear to be a running virtual machine"
-        else
-            _pid=$(pgrep -fx "bhyve: ${_name}")
-            _loadpid=$(pgrep -fl "grub-bhyve|bhyveload" | grep " ${_name}\$" |cut -d' ' -f1)
-
-            if [ -n "${_pid}" ]; then
-                echo "Suspending ${_name}"
-                # TODO: convert to function
-                hostname > "${VM_DS_PATH}/${_name}/suspending.lock"
-                bhyvectl --vm=${_name} --suspend="${VM_DS_PATH}/${_name}/${_name}.save" >/dev/null 2>&1
-            elif [ -n "${_loadpid}" ]; then
-                if util::confirm "Guest ${_name} is in bootloader stage and cannot suspend, do you wish to force exit"; then
-                    echo "Killing ${_name}"
-                    kill "${_loadpid}"
-                    bhyvectl --destroy --vm=${_name} >/dev/null 2>&1
-                fi
-            else
-                util::warn "unable to locate process id for ${_name}"
-            fi
+    for _name in "$@"; do
+        if ! datastore::get_guest "${_name}" || ! vm::vmm_exists "${_name}"; then
+            util::warn "${_name} doesn't appear to be a running managed virtual machine"
+            _rc=1
+            continue
         fi
-        shift
-        _name="$1"
+        _pid=$(vm::bhyve_pid "${_name}")
+        _loadpid=$(vm::loader_pids "${_name}")
+        if [ -n "${_pid}" ]; then
+            echo "Suspending ${_name}"
+            hostname > "${VM_DS_PATH}/${_name}/suspending.lock" || return 1
+            if ! bhyvectl --vm="${_name}" --suspend="${VM_DS_PATH}/${_name}/${_name}.save"; then
+                rm -f "${VM_DS_PATH}/${_name}/suspending.lock"
+                _rc=1
+            fi
+        elif [ -n "${_loadpid}" ]; then
+            if util::confirm "Guest ${_name} is in bootloader stage and cannot suspend, do you wish to force exit"; then
+                kill ${_loadpid} && bhyvectl --destroy --vm="${_name}" >/dev/null 2>&1 || _rc=1
+            else
+                _rc=1
+            fi
+        else
+            util::warn "unable to locate process id for ${_name}"
+            _rc=1
+        fi
     done
+    return "${_rc}"
 }
 
 # 'vm reset'
@@ -1062,39 +1152,47 @@ core::reset(){
 # @param string _name name of the guest
 #
 core::poweroff(){
-    local _name _pid _loadpid
+    local _name _pid _loadpid _managed=""
+    local OPTIND=1 VM_OPT_FORCE="" VM_OPT_FOREGROUND="" VM_OPT_INTERACTIVE=""
 
     cmd::parse_args "$@"
     shift $?
     _name="$1"
-
-    [ -z "${_name}" ] && help::show "poweroff" 1
-
-    if [ -n "${VM_TEST_ROOT}" ]; then
-        [ -e "${VM_TEST_ROOT}/vmm/${_name}" ] || util::err "${_name} doesn't appear to be a running virtual machine"
-    else
-        [ ! -e "/dev/vmm/${_name}" ] && util::err "${_name} doesn't appear to be a running virtual machine"
-    fi
+    [ -n "${_name}" ] || help::show "poweroff" 1
+    vm::vmm_exists "${_name}" || util::err "${_name} doesn't appear to be a running virtual machine"
 
     if [ -z "${VM_OPT_FORCE}" ]; then
-        util::confirm "Are you sure you want to forcefully poweroff this virtual machine" || exit 0
+        util::confirm "Are you sure you want to forcefully poweroff this virtual machine" || return 0
     fi
 
-    # bhyveload and grub-bhyve own /dev/vmm before bhyve starts.
-    # force-poweroff fails in that state, and the && chain then skips destroy.
-    _pid=$(pgrep -fx "bhyve: ${_name}")
-    _loadpid=$(pgrep -fl "grub-bhyve|bhyveload" | grep " ${_name}\$" | cut -d' ' -f1)
+    if datastore::get_guest "${_name}"; then
+        _managed=1
+        rm -f "${VM_DS_PATH}/${_name}/restart"
+        touch "${VM_DS_PATH}/${_name}/stop.request" || return 1
+        vm::set_state Stopping
+    fi
 
+    _pid=$(vm::bhyve_pid "${_name}")
+    _loadpid=$(vm::loader_pids "${_name}")
     if [ -z "${_pid}" ] && [ -n "${_loadpid}" ]; then
         echo "Killing ${_name}"
-        kill "${_loadpid}"
-        bhyvectl --destroy --vm=${_name} >/dev/null 2>&1
-        core::discard -f "${_name}"
-        return 0
+        kill ${_loadpid} || return 1
+    elif [ -n "${_pid}" ]; then
+        bhyvectl --force-poweroff --vm="${_name}" || return 1
+    else
+        echo "Destroying inactive VMM for ${_name}"
     fi
-
-    # remove saved vm state on forceful poweroff
-    bhyvectl --force-poweroff --vm=${_name} && bhyvectl --destroy --vm=${_name} && core::discard -f "${_name}"
+    # The worker can destroy the VMM first. Accept that outcome once the
+    # device has actually disappeared.
+    if vm::vmm_exists "${_name}"; then
+        bhyvectl --destroy --vm="${_name}" >/dev/null 2>&1 || {
+            ! vm::vmm_exists "${_name}" || return 1
+        }
+    fi
+    if [ -n "${_managed}" ]; then
+        core::discard_state "${_name}" force || return 1
+    fi
+    return 0
 }
 
 # 'vm destroy'
@@ -1128,7 +1226,9 @@ core::destroy(){
     fi
 
     [ -n "${VM_DS_ZFS_DATASET}" ] && zfs::destroy_dataset "${VM_DS_ZFS_DATASET:?}/${_name:?}"
-    [ -e "${VM_DS_PATH}/${_name}" ] && rm -R "${VM_DS_PATH:?}/${_name:?}"
+    if [ -e "${VM_DS_PATH}/${_name}" ]; then
+        rm -R "${VM_DS_PATH:?}/${_name:?}" || return 1
+    fi
 
     exit 0
 }
@@ -1139,36 +1239,30 @@ core::destroy(){
 # @param string _name name of the guest
 #
 core::discard(){
-    local _name _rc=0
-
+    local _name
+    local OPTIND=1 VM_OPT_FORCE="" VM_OPT_FOREGROUND="" VM_OPT_INTERACTIVE=""
     cmd::parse_args "$@"
     shift $?
     _name="$1"
-
-    [ -z "${_name}" ] && help::show "discard" 1
-
-    # core::discard only accepts one target guest
-    [ ! -z "$2" ] && help::show "discard" 1
-
+    [ -n "${_name}" ] && [ $# -eq 1 ] || help::show "discard" 1
     datastore::get_guest "${_name}" || util::err "${_name} doesn't appear to be a valid virtual machine"
 
     if [ -z "${VM_OPT_FORCE}" ]; then
-        util::confirm "Are you sure you want to remove the saved state of this virtual machine" || exit 0
+        util::confirm "Are you sure you want to remove the saved state of this virtual machine" || return 0
     fi
+    core::discard_state "${_name}" "${VM_OPT_FORCE}"
+}
 
+# Used by stop and poweroff without parsing options or exiting the caller.
+# The datastore has already been resolved.
+core::discard_state(){
+    local _name="$1" _force="$2"
     if ! vm::has_saved_state "${_name}"; then
-        if [ -z "${VM_OPT_FORCE}" ]; then
-            util::err "no saved state exists for ${_name}"
-        else
-            # When VM_OPT_FORCE is set, do not error if no saved state exists
-            return 0
-        fi
+        [ -n "${_force}" ] && return 0
+        util::warn "no saved state exists for ${_name}"
+        return 1
     fi
-
-    # remove vm state file
     find "${VM_DS_PATH}/${_name}" -name "${_name}.save*" -type f -delete
-
-    exit $?
 }
 
 # 'vm rename'
@@ -1180,7 +1274,6 @@ core::discard(){
 core::rename(){
     local _old="$1"
     local _new="$2"
-    local _mv_failed
 
     [ -z "${_old}" -o -z "${_new}" ] && help::show "rename" 1
     util::check_name "${_new}" || util::err "invalid virtual machine name - '${_name}'"
@@ -1204,16 +1297,13 @@ core::rename(){
     mv "${VM_DS_PATH}/${_new}/${_old}.conf" "${VM_DS_PATH}/${_new}/${_new}.conf" >/dev/null 2>&1
     [ $? -eq 0 ] || util::err "changed guest directory but failed to rename configuration file"
 
-    # rename saved vm state file
-    _mv_failed=0
-    (
-        cd "${VM_DS_PATH}/${_new}" || exit 1
-        find . -type f -depth 1 -name "${_old}.save*" | while read -r oldf; do
-            newf="$(echo "${oldf}" | sed "s|${_old}|${_new}|" )"
-            echo mv "${oldf} ${newf}" || _mv_failed=1
-        done
-    )
-    [ "${_mv_failed}" -eq 0 ] || util::err "changed guest directory but failed to rename saved vm state file"
+    # Rename saved state files and propagate failures to the caller.
+    local _saved
+    for _saved in "${VM_DS_PATH}/${_new}/${_old}.save"*; do
+        [ -f "${_saved}" ] || continue
+        mv "${_saved}" "${VM_DS_PATH}/${_new}/${_new}${_saved#"${VM_DS_PATH}/${_new}/${_old}"}" ||
+            util::err "changed guest directory but failed to rename saved VM state file"
+    done
 }
 
 # 'vm console'
@@ -1248,10 +1338,13 @@ core::console(){
 
     if [ -n "${_wait_for_vm}" ]; then
         echo "Waiting for ${_name} to start..."
-        # wait for the VM to start; /dev/vmm/${_name} usually appears within 50 ms
-        sleep 0.05
-        while [ ! -e "/dev/vmm/${_name}" ]; do
-            sleep 1
+        local _attempt=0
+        while ! vm::vmm_exists "${_name}"; do
+            if [ "${_attempt}" -ge 120 ] || ! vm::local_worker_active "${_name}"; then
+                util::err "guest did not start; see vm-bhyve.log"
+            fi
+            _attempt=$((_attempt + 1))
+            sleep 0.25
         done
     else
         [ ! -e "/dev/vmm/${_name}" ] && util::err "${_name} doesn't appear to be a running virtual machine"
