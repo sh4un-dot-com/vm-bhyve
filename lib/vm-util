@@ -22,6 +22,10 @@ util::setup(){
     if [ -e "/usr/local/share/examples/vm-bhyve/default.conf" -a ! -e "${vm_dir}/.templates/default.conf" ]; then
         cp "/usr/local/share/examples/vm-bhyve/default.conf" "${vm_dir}/.templates/" >/dev/null 2>&1
     fi
+
+    # Seed workspace profiles and the PCI reset allow-list once.
+    # Existing files are left alone.
+    profile::init quiet
 }
 
 # load a kernel module
@@ -208,6 +212,8 @@ Host and Infrastructure Management
   get           Get all or specified global vm-bhyve configuration(s)
   set           Set global vm-bhyve configuration(s)
   passthru      List all passthru devices and their device IDs
+  device        Show PCI groups, owners, and passthrough checks
+  profile       Switch named jail, guest, and device profiles
 
 VM Management
   list          Display list of guests

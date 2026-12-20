@@ -903,6 +903,13 @@ core::__start(){
         return 1
     fi
 
+    # Exclusive device ownership, IOMMU group, and ppt binding.
+    # The background worker claims the devices; this catches a bad
+    # configuration before we detach from the terminal.
+    if ! device::preflight "${_name}"; then
+        return 1
+    fi
+
     if util::check_bhyve_suspend >/dev/null 2>&1 && vm::has_saved_state "${_name}"; then
         echo "  * found saved vm state, resuming..."
     else

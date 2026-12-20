@@ -306,6 +306,36 @@ network0_span="no"
 #
 passthru0=""
 
+# passthru_strict
+# When yes, a guest may not start while another device shares its IOMMU
+# group and is left on the host. A storage device in that group always
+# refuses the start, whether or not this is set. `vm device groups` shows
+# the groups this tool could see.
+#
+passthru_strict="no"
+
+# passthru_reset
+# When yes, reset each passed-through device before bhyve starts, and
+# again on every guest reboot. The reset runs only for devices marked
+# "yes" in $vm_dir/.config/pci-quirks.conf. A missing line or a "no"
+# skips that device. This is the gate for cards whose FLR leaves them
+# dead until the host reboots.
+#
+passthru_reset="no"
+
+# passthru_rebind
+# When a profile has moved a device onto ppt for this guest, return it
+# to the host driver recorded at handoff time as the guest stops.
+# Devices that were already on ppt (pptdevs in loader.conf) are not moved.
+#
+passthru_rebind="yes"
+
+# passthru_console
+# Allow passthrough of the host console GPU (vgapci0, or the only vgapci).
+# The FreeBSD desktop then loses its display until the device comes back.
+#
+passthru_console="no"
+
 # start_slot
 # The slot to start creating devices at inside the guest. Note that
 # we create disk devices first, and some UEFI guests require disks to

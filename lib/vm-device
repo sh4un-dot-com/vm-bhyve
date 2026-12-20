@@ -1,0 +1,880 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 vm-bhyve contributors
+#
+# Host PCI inventory, IOMMU-group checks, and exclusive ownership for
+# devices passed through to bhyve guests.
+#
+# Reset policy: a device is reset only when the guest sets
+# passthru_reset="yes" AND pci-quirks.conf marks that BSF "yes".
+# A "no" or a missing line means the reset is skipped. FLR on some
+# NVIDIA cards (Blackwell WPR2, slow BAR restore) leaves the card dead
+# until the host reboots, and this tool does not invent a reset the
+# kernel does not have.
+
+# Host-local runtime directory. Cleared on reboot, which drops stale
+# owner locks and dynamic handoff records along with the ppt bindings
+# the loader did not make.
+#
+device::rundir(){
+    local _d
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        _d="${VM_TEST_ROOT}/run"
+    elif mkdir -p /var/run/vm-bhyve 2>/dev/null; then
+        _d="/var/run/vm-bhyve"
+    else
+        _d="${vm_dir}/.run"
+    fi
+
+    mkdir -p "${_d}/owners" "${_d}/handoff" 2>/dev/null
+    echo "${_d}"
+}
+
+# pci0:1:0:0 or 1/0/0 -> 1-0-0
+#
+device::key_of(){
+    local _s="$1"
+
+    case "${_s}" in
+        pci*) _s="${_s#*:}" ; echo "${_s}" | tr ':' '-' ;;
+        *) echo "${_s}" | tr '/' '-' ;;
+    esac
+}
+
+device::owner_file(){
+    echo "$(device::rundir)/owners/$(device::key_of "$1")"
+}
+
+device::handoff_file(){
+    echo "$(device::rundir)/handoff/$(device::key_of "$1")"
+}
+
+device::pause(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        return 0
+    fi
+    sleep 0.1
+}
+
+device::devctl(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        echo "$*" >> "${VM_TEST_ROOT}/devctl.log"
+        return 0
+    fi
+    devctl "$@"
+}
+
+# Echo "driver selector bsf class bus slot func" for every PCI device.
+#
+device::inventory(){
+    local _src
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        _src="${VM_TEST_ROOT}/pciconf-l"
+        [ -f "${_src}" ] || return 1
+        awk '
+            {
+                at = index($1, "@")
+                if (at == 0) next
+                driver = substr($1, 1, at - 1)
+                loc = substr($1, at + 1)
+                sub(/:$/, "", loc)
+                n = split(loc, p, ":")
+                if (n < 4) next
+                class = ""
+                for (i = 1; i <= NF; i++) {
+                    if (index($i, "class=") == 1) {
+                        split($i, c, "=")
+                        class = c[2]
+                    }
+                }
+                printf "%s %s %s/%s/%s %s %s %s %s\n", \
+                    driver, loc, p[2], p[3], p[4], class, p[2], p[3], p[4]
+            }
+        ' "${_src}"
+        return 0
+    fi
+
+    which pciconf >/dev/null 2>&1 || return 1
+    pciconf -l | awk '
+        {
+            at = index($1, "@")
+            if (at == 0) next
+            driver = substr($1, 1, at - 1)
+            loc = substr($1, at + 1)
+            sub(/:$/, "", loc)
+            n = split(loc, p, ":")
+            if (n < 4) next
+            class = ""
+            for (i = 1; i <= NF; i++) {
+                if (index($i, "class=") == 1) {
+                    split($i, c, "=")
+                    class = c[2]
+                }
+            }
+            printf "%s %s %s/%s/%s %s %s %s %s\n", \
+                driver, loc, p[2], p[3], p[4], class, p[2], p[3], p[4]
+        }
+    '
+}
+
+# One inventory line for a BSF. Fails if it is missing or ambiguous.
+#
+device::lookup(){
+    local _bsf="$1"
+    local _line _count=0 _found
+
+    while read -r _line; do
+        set -- ${_line}
+        if [ "$3" = "${_bsf}" ]; then
+            _count=$((_count + 1))
+            _found="${_line}"
+        fi
+    done << EOF
+$(device::inventory)
+EOF
+
+    [ "${_count}" -eq 1 ] || return 1
+    echo "${_found}"
+}
+
+device::selector(){
+    local _line
+
+    _line=$(device::lookup "$1") || return 1
+    set -- ${_line}
+    echo "$2"
+}
+
+device::driver_of(){
+    local _bsf="$1"
+    local _sel _drv _line
+
+    _sel=$(device::selector "${_bsf}") || return 1
+
+    # A test log records the last successful rebind. The fixture file
+    # stays as it was when the test started.
+    if [ -n "${VM_TEST_ROOT}" ] && [ -f "${VM_TEST_ROOT}/devctl.log" ]; then
+        _drv=$(awk -v s="${_sel}" '
+            $1 == "set" && $2 == "driver" && $3 == "-f" && $4 == s { d = $5 }
+            END { print d }
+        ' "${VM_TEST_ROOT}/devctl.log")
+        if [ -n "${_drv}" ]; then
+            echo "${_drv}"
+            return 0
+        fi
+    fi
+
+    _line=$(device::lookup "${_bsf}") || return 1
+    set -- ${_line}
+    echo "$1"
+}
+
+device::read_cfg(){
+    local _sel="$1"
+    local _reg="$2"
+    local _key _file _raw
+
+    _key=$(device::key_of "${_sel}")
+    _reg="${_reg#0x}"
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        if [ "${_reg}" = "00" ] && [ -n "${VM_TEST_CFG_FAILS:-}" ] && [ "${VM_TEST_CFG_FAILS}" -gt 0 ]; then
+            VM_TEST_CFG_FAILS=$((VM_TEST_CFG_FAILS - 1))
+            echo "0xffffffff"
+            return 0
+        fi
+        _file="${VM_TEST_ROOT}/cfg/${_key}.${_reg}"
+        if [ -f "${_file}" ]; then
+            cat "${_file}"
+            return 0
+        fi
+        echo "0xffffffff"
+        return 0
+    fi
+
+    _raw=$(pciconf -r "${_sel}" "0x${_reg}" 2>/dev/null) || {
+        echo "0xffffffff"
+        return 0
+    }
+    echo "${_raw}"
+}
+
+device::bridge_window(){
+    local _sel="$1"
+    local _raw _val _sec _sub
+
+    _raw=$(device::read_cfg "${_sel}" 18)
+    case "${_raw}" in
+        0x*|0X*) _val=$((_raw)) ;;
+        "") return 1 ;;
+        *) _val=$((0x${_raw})) ;;
+    esac
+
+    _sec=$(((_val >> 8) & 0xff))
+    _sub=$(((_val >> 16) & 0xff))
+    echo "${_sec} ${_sub}"
+}
+
+device::bridge_acs(){
+    local _bsf="$1"
+    local _sel
+
+    _sel=$(device::selector "${_bsf}") || return 1
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        [ -e "${VM_TEST_ROOT}/acs/$(device::key_of "${_bsf}")" ]
+        return $?
+    fi
+
+    pciconf -lc "${_sel}" 2>/dev/null | grep -q -e 'ecap 000d' -e 'ACS'
+}
+
+# Group id for a BSF.
+#   br:<bridge>   downstream bridge has no ACS; the whole window is one group
+#   acs:<b/s>     bridge advertises ACS; the slot is the group
+#   slot:<b/s>    no downstream bridge found (typical of root-bus devices)
+#
+device::group_of(){
+    local _bsf="$1"
+    local _line _drv _sel _class _bus _slot _func
+    local _bb _bsel _bclass _win _sec _sub _span
+    local _best_span="" _best_sec="" _best_bsf="" _best_sel=""
+
+    _line=$(device::lookup "${_bsf}") || return 1
+    set -- ${_line}
+    _bus="$5"
+    _slot="$6"
+
+    while read -r _drv _sel _bb _bclass _busx _slotx _funcx; do
+        case "${_bclass}" in
+            0x0604*) ;;
+            *) continue ;;
+        esac
+
+        _win=$(device::bridge_window "${_sel}") || continue
+        set -- ${_win}
+        _sec="$1"
+        _sub="$2"
+        if [ "${_bus}" -lt "${_sec}" ] || [ "${_bus}" -gt "${_sub}" ]; then
+            continue
+        fi
+
+        _span=$((_sub - _sec))
+        if [ -z "${_best_span}" ] \
+            || [ "${_span}" -lt "${_best_span}" ] \
+            || { [ "${_span}" -eq "${_best_span}" ] && [ "${_sec}" -gt "${_best_sec}" ]; }; then
+            _best_span="${_span}"
+            _best_sec="${_sec}"
+            _best_bsf="${_bb}"
+            _best_sel="${_sel}"
+        fi
+    done << EOF
+$(device::inventory)
+EOF
+
+    if [ -z "${_best_bsf}" ]; then
+        echo "slot:${_bus}/${_slot}"
+        return 0
+    fi
+
+    if device::bridge_acs "${_best_bsf}"; then
+        echo "acs:${_bus}/${_slot}"
+    else
+        echo "br:${_best_bsf}"
+    fi
+}
+
+device::group_members(){
+    local _want="$1"
+    local _drv _sel _bsf _class _bus _slot _func _g
+
+    while read -r _drv _sel _bsf _class _bus _slot _func; do
+        [ -n "${_bsf}" ] || continue
+        _g=$(device::group_of "${_bsf}") || continue
+        [ "${_g}" = "${_want}" ] && echo "${_bsf}"
+    done << EOF
+$(device::inventory)
+EOF
+    return 0
+}
+
+# Members of this device's group that are not in the allowed word list.
+#
+device::group_gap(){
+    local _bsf="$1"
+    local _allow="$2"
+    local _g _m _a _hit
+
+    _g=$(device::group_of "${_bsf}") || return 1
+    for _m in $(device::group_members "${_g}"); do
+        _hit=0
+        for _a in ${_allow}; do
+            [ "${_a}" = "${_m}" ] && _hit=1
+        done
+        [ "${_hit}" -eq 0 ] && echo "${_m}"
+    done
+    return 0
+}
+
+device::is_storage(){
+    local _class="$1"
+    local _drv="$2"
+
+    case "${_class}" in
+        0x0104*|0x0106*|0x0107*|0x0108*) return 0 ;;
+    esac
+    case "${_drv}" in
+        nvme*|nda*|nvd*|ahci*|mfi*|mrsas*|isci*|smartpqi*) return 0 ;;
+    esac
+    return 1
+}
+
+device::bsf_is_storage(){
+    local _line
+
+    _line=$(device::lookup "$1") || return 1
+    set -- ${_line}
+    device::is_storage "$4" "$1"
+}
+
+# The host console is vgapci0, or the only vgapci device. A card already
+# bound to ppt is not the console.
+#
+device::is_console_bsf(){
+    local _bsf="$1"
+    local _drv _sel _b _class _bus _slot _func
+    local _count=0 _only="" _this=""
+
+    while read -r _drv _sel _b _class _bus _slot _func; do
+        case "${_drv}" in
+            vgapci*) ;;
+            *) continue ;;
+        esac
+        _count=$((_count + 1))
+        _only="${_b}"
+        [ "${_b}" = "${_bsf}" ] && _this="${_drv}"
+    done << EOF
+$(device::inventory)
+EOF
+
+    [ "${_this}" = "vgapci0" ] && return 0
+    [ -n "${_this}" ] && [ "${_count}" -eq 1 ] && [ "${_only}" = "${_bsf}" ]
+}
+
+device::describe(){
+    local _drv="$1"
+    local _desc
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        echo "-"
+        return 0
+    fi
+
+    _desc=$(pciconf -lv 2>/dev/null | grep -A2 "^${_drv}@" | tail -n1 | grep device | cut -d\' -f2)
+    echo "${_desc:--}"
+}
+
+device::guest_is_running(){
+    local _name="$1"
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        [ -e "${VM_TEST_ROOT}/vmm/${_name}" ]
+        return $?
+    fi
+
+    [ -e "/dev/vmm/${_name}" ] && return 0
+    pgrep -fx "bhyve: ${_name}" >/dev/null 2>&1
+}
+
+# BSF values from the loaded guest configuration, one per line.
+# "1/0/0=7:0" yields 1/0/0.
+#
+device::guest_bsfs(){
+    local _num=0 _dev
+
+    while true; do
+        config::get "_dev" "passthru${_num}" || break
+        [ -n "${_dev}" ] || break
+        echo "${_dev%%=*}"
+        _num=$((_num + 1))
+    done
+    return 0
+}
+
+device::owner_get(){
+    local _file
+
+    _file=$(device::owner_file "$1")
+    [ -f "${_file}" ] || return 1
+    head -n 1 "${_file}"
+}
+
+device::owner_clear(){
+    rm -f "$(device::owner_file "$1")"
+}
+
+device::owner_claim(){
+    local _guest="$1"
+    local _bsf="$2"
+    local _file _cur
+
+    _file=$(device::owner_file "${_bsf}")
+    if [ -f "${_file}" ]; then
+        _cur=$(head -n 1 "${_file}")
+        [ "${_cur}" = "${_guest}" ]
+        return $?
+    fi
+
+    ( set -C; echo "${_guest}" > "${_file}" )
+}
+
+device::quirk_file(){
+    if [ -n "${VM_TEST_QUIRKS}" ]; then
+        echo "${VM_TEST_QUIRKS}"
+        return 0
+    fi
+    echo "${vm_dir}/.config/pci-quirks.conf"
+}
+
+# Echo yes, no, or unknown. First matching line wins.
+#
+device::quirk_reset(){
+    local _bsf="$1"
+    local _file _line
+
+    _file=$(device::quirk_file)
+    [ -f "${_file}" ] || {
+        echo "unknown"
+        return 0
+    }
+
+    while read -r _line; do
+        case "${_line}" in
+            ""|\#*) continue ;;
+        esac
+        set -- ${_line}
+        if [ "$1" = "${_bsf}" ]; then
+            case "$2" in
+                yes|no) echo "$2" ;;
+                *) echo "unknown" ;;
+            esac
+            return 0
+        fi
+    done < "${_file}"
+
+    echo "unknown"
+}
+
+device::quirk_reason(){
+    local _bsf="$1"
+    local _file _line
+
+    _file=$(device::quirk_file)
+    [ -f "${_file}" ] || return 0
+
+    while read -r _line; do
+        case "${_line}" in
+            ""|\#*) continue ;;
+        esac
+        set -- ${_line}
+        if [ "$1" = "${_bsf}" ]; then
+            shift 2
+            echo "$*"
+            return 0
+        fi
+    done < "${_file}"
+}
+
+device::file_get(){
+    local _file="$1"
+    local _key="$2"
+    local _line
+
+    [ -f "${_file}" ] || return 1
+    while IFS= read -r _line; do
+        case "${_line}" in
+            "${_key}="*) echo "${_line#${_key}=}"; return 0 ;;
+        esac
+    done < "${_file}"
+    return 1
+}
+
+# Fail closed unless the guest asked and a quirk line says the reset
+# has been shown to work on this card.
+#
+device::reset_to_ppt(){
+    local _bsf="$1"
+    local _sel _i _id _drv
+
+    _sel=$(device::selector "${_bsf}") || return 1
+
+    device::devctl clear driver -f "${_sel}" >/dev/null 2>&1
+    device::devctl reset -d "${_sel}" >/dev/null 2>&1 || return 1
+
+    _i=0
+    _id=""
+    while [ "${_i}" -lt 50 ]; do
+        _id=$(device::read_cfg "${_sel}" 00)
+        case "${_id}" in
+            0xffffffff|0xFFFFFFFF|"") device::pause ;;
+            *) break ;;
+        esac
+        _i=$((_i + 1))
+    done
+
+    case "${_id}" in
+        0xffffffff|0xFFFFFFFF|"") return 1 ;;
+    esac
+
+    device::devctl detach -f "${_sel}" >/dev/null 2>&1
+    device::devctl set driver -f "${_sel}" ppt >/dev/null 2>&1 || return 1
+
+    _drv=$(device::driver_of "${_bsf}") || return 1
+    case "${_drv}" in
+        ppt*) return 0 ;;
+    esac
+    return 1
+}
+
+device::reset_for_guest(){
+    local _name="$1"
+    local _bsf _allow _reason
+
+    config::yesno "passthru_reset" || return 0
+
+    for _bsf in $(device::guest_bsfs); do
+        _allow=$(device::quirk_reset "${_bsf}")
+        case "${_allow}" in
+            yes)
+                util::log "guest" "${_name}" "resetting pci ${_bsf} before start"
+                if ! device::reset_to_ppt "${_bsf}"; then
+                    util::log "guest" "${_name}" \
+                        "fatal; pci ${_bsf} did not answer after reset"
+                    return 1
+                fi
+                ;;
+            no)
+                _reason=$(device::quirk_reason "${_bsf}")
+                util::log "guest" "${_name}" \
+                    "skip reset of ${_bsf}: ${_reason:-pci-quirks.conf says no}"
+                ;;
+            *)
+                util::log "guest" "${_name}" \
+                    "skip reset of ${_bsf}: no 'yes' line in pci-quirks.conf"
+                ;;
+        esac
+    done
+    return 0
+}
+
+device::handoff_one(){
+    local _bsf="$1"
+    local _guest="$2"
+    local _profile="$3"
+    local _sel _drv _file
+
+    _sel=$(device::selector "${_bsf}") || return 1
+    _drv=$(device::driver_of "${_bsf}") || return 1
+    _file=$(device::handoff_file "${_bsf}")
+
+    if [ ! -f "${_file}" ]; then
+        printf 'bsf=%s\nselector=%s\nguest=%s\nprofile=%s\ndriver=%s\n' \
+            "${_bsf}" "${_sel}" "${_guest}" "${_profile}" "${_drv}" > "${_file}"
+    else
+        # Keep the driver recorded the first time the device left the host.
+        _drv=$(device::file_get "${_file}" driver)
+    fi
+
+    case "${_drv}" in
+        ppt*) return 0 ;;
+    esac
+
+    device::devctl detach -f "${_sel}" >/dev/null 2>&1
+    device::devctl set driver -f "${_sel}" ppt >/dev/null 2>&1 || return 1
+    _drv=$(device::driver_of "${_bsf}") || return 1
+    case "${_drv}" in
+        ppt*) return 0 ;;
+    esac
+    return 1
+}
+
+device::restore_file(){
+    local _file="$1"
+    local _bsf _sel _driver _now
+
+    [ -f "${_file}" ] || return 0
+    _bsf=$(device::file_get "${_file}" bsf)
+    _sel=$(device::file_get "${_file}" selector)
+    _driver=$(device::file_get "${_file}" driver)
+
+    case "${_driver}" in
+        ""|ppt*)
+            rm -f "${_file}"
+            return 0
+            ;;
+    esac
+
+    device::devctl detach -f "${_sel}" >/dev/null 2>&1
+    if ! device::devctl set driver -f "${_sel}" "${_driver}" >/dev/null 2>&1; then
+        util::log "system" "${_bsf} stayed off ${_driver} after the guest released it. A host reboot may be required."
+        echo "  ! ${_bsf} stayed off ${_driver} after the guest released it. A host reboot may be required." >&2
+        return 1
+    fi
+
+    _now=$(device::driver_of "${_bsf}")
+    case "${_now}" in
+        "${_driver}"*) rm -f "${_file}"; return 0 ;;
+    esac
+
+    # Test and live both accept the driver name we just requested when
+    # driver_of can see it. A card that cannot rebind keeps the file.
+    if [ "${_now}" = "${_driver}" ]; then
+        rm -f "${_file}"
+        return 0
+    fi
+
+    util::log "system" "${_bsf} is ${_now:-unknown} after restore, wanted ${_driver}. A host reboot may be required."
+    echo "  ! ${_bsf} is ${_now:-unknown} after restore, wanted ${_driver}. A host reboot may be required." >&2
+    return 1
+}
+
+device::restore_guest(){
+    local _guest="$1"
+    local _dir _file _g _rc=0
+
+    _dir="$(device::rundir)/handoff"
+    for _file in ${_dir}/*; do
+        [ -f "${_file}" ] || continue
+        _g=$(device::file_get "${_file}" guest)
+        [ "${_g}" = "${_guest}" ] || continue
+        device::restore_file "${_file}" || _rc=1
+    done
+    return ${_rc}
+}
+
+# Return every handed-off device whose BSF is not in the keep list.
+#
+device::restore_except(){
+    local _keep="$1"
+    local _dir _file _bsf _a _hit _rc=0
+
+    _dir="$(device::rundir)/handoff"
+    for _file in ${_dir}/*; do
+        [ -f "${_file}" ] || continue
+        _bsf=$(device::file_get "${_file}" bsf)
+        _hit=0
+        for _a in ${_keep}; do
+            [ "${_a}" = "${_bsf}" ] && _hit=1
+        done
+        [ "${_hit}" -eq 1 ] && continue
+        device::restore_file "${_file}" || _rc=1
+    done
+    return ${_rc}
+}
+
+device::rebind_wanted(){
+    local _v
+
+    config::get "_v" "passthru_rebind" "yes"
+    util::yesno "${_v}"
+}
+
+device::release_guest(){
+    local _guest="$1"
+    local _dir _file _cur
+
+    _dir="$(device::rundir)/owners"
+    for _file in ${_dir}/*; do
+        [ -f "${_file}" ] || continue
+        _cur=$(head -n 1 "${_file}")
+        [ "${_cur}" = "${_guest}" ] && rm -f "${_file}"
+    done
+
+    if device::rebind_wanted; then
+        device::restore_guest "${_guest}"
+    fi
+}
+
+device::claim_all(){
+    local _guest="$1"
+    local _bsf
+
+    for _bsf in $(device::guest_bsfs); do
+        if ! device::owner_claim "${_guest}" "${_bsf}"; then
+            echo "  ! ${_bsf} is owned by $(device::owner_get "${_bsf}")" >&2
+            device::release_guest "${_guest}"
+            return 1
+        fi
+    done
+    return 0
+}
+
+device::allow_console(){
+    config::yesno "passthru_console"
+}
+
+# Check the loaded guest configuration. Prints details to stderr.
+#
+device::preflight(){
+    local _name="$1"
+    local _allow _bsf _gap _g _owner _drv _fail=0
+
+    _allow=$(device::guest_bsfs | tr '\n' ' ')
+    [ -n "${_allow}" ] || return 0
+
+    if ! device::inventory >/dev/null; then
+        echo "  ! cannot read PCI inventory (pciconf)" >&2
+        return 1
+    fi
+
+    for _bsf in ${_allow}; do
+        if ! device::lookup "${_bsf}" >/dev/null; then
+            echo "  ! passthru ${_bsf} is not a single device on this host" >&2
+            _fail=1
+            continue
+        fi
+
+        if device::is_console_bsf "${_bsf}" && ! device::allow_console; then
+            echo "  ! ${_bsf} is a host console GPU. Leave the desktop on another GPU, or set passthru_console=yes." >&2
+            _fail=1
+        fi
+
+        if device::bsf_is_storage "${_bsf}"; then
+            echo "  ! ${_bsf} is a storage device. Refusing to pass through the host disks." >&2
+            _fail=1
+        fi
+
+        _gap=$(device::group_gap "${_bsf}" "${_allow}")
+        for _g in ${_gap}; do
+            if device::bsf_is_storage "${_g}"; then
+                echo "  ! ${_bsf} shares IOMMU group $(device::group_of "${_bsf}") with storage device ${_g}" >&2
+                _fail=1
+            elif config::yesno "passthru_strict"; then
+                echo "  ! ${_bsf} shares IOMMU group $(device::group_of "${_bsf}") with ${_g}, which this guest does not pass through" >&2
+                _fail=1
+            else
+                echo "  * warning: ${_bsf} shares IOMMU group $(device::group_of "${_bsf}") with ${_g}" >&2
+            fi
+        done
+
+        _drv=$(device::driver_of "${_bsf}") || _drv=""
+        case "${_drv}" in
+            ppt*) ;;
+            *)
+                echo "  ! ${_bsf} is attached to ${_drv:-nothing}, not ppt. Reserve it in pptdevs or hand it off with 'vm profile apply'." >&2
+                _fail=1
+                ;;
+        esac
+
+        _owner=$(device::owner_get "${_bsf}" 2>/dev/null || true)
+        if [ -n "${_owner}" ] && [ "${_owner}" != "${_name}" ]; then
+            if device::guest_is_running "${_owner}"; then
+                echo "  ! ${_bsf} is in use by running guest ${_owner}" >&2
+                _fail=1
+            else
+                echo "  * clearing stale owner ${_owner} on ${_bsf}" >&2
+                device::owner_clear "${_bsf}"
+            fi
+        fi
+    done
+
+    return ${_fail}
+}
+
+device::list(){
+    local _drv _sel _bsf _class _bus _slot _func
+    local _ppt _group _owner _desc
+    local _format="%-12s %-10s %-5s %-16s %-12s %s\n"
+
+    if ! device::inventory >/dev/null; then
+        util::err "pciconf is required; device inventory runs on the FreeBSD host"
+    fi
+
+    printf "${_format}" "DEVICE" "BSF" "PPT" "GROUP" "OWNER" "DESCRIPTION"
+    while read -r _drv _sel _bsf _class _bus _slot _func; do
+        [ -n "${_bsf}" ] || continue
+        case "${_drv}" in
+            ppt*) _ppt="Yes" ;;
+            *) _ppt="No" ;;
+        esac
+        _group=$(device::group_of "${_bsf}")
+        _owner=$(device::owner_get "${_bsf}" 2>/dev/null || true)
+        _desc=$(device::describe "${_drv}")
+        printf "${_format}" "${_drv}" "${_bsf}" "${_ppt}" "${_group}" "${_owner:--}" "${_desc}"
+    done << EOF
+$(device::inventory)
+EOF
+    return 0
+}
+
+device::groups(){
+    local _drv _sel _bsf _class _bus _slot _func
+    local _g _seen="" _members _tags _m
+
+    if ! device::inventory >/dev/null; then
+        util::err "pciconf is required; device inventory runs on the FreeBSD host"
+    fi
+
+    printf "%-16s %s\n" "GROUP" "MEMBERS"
+    while read -r _drv _sel _bsf _class _bus _slot _func; do
+        [ -n "${_bsf}" ] || continue
+        _g=$(device::group_of "${_bsf}")
+        case " ${_seen} " in
+            *" ${_g} "*) continue ;;
+        esac
+        _seen="${_seen} ${_g}"
+        _members=""
+        for _m in $(device::group_members "${_g}"); do
+            _tags=""
+            device::bsf_is_storage "${_m}" && _tags="${_tags},storage"
+            device::is_console_bsf "${_m}" && _tags="${_tags},console"
+            _members="${_members} ${_m}${_tags}"
+        done
+        printf "%-16s %s\n" "${_g}" "${_members# }"
+    done << EOF
+$(device::inventory)
+EOF
+
+    cat << 'EOT'
+
+br:  bridge without ACS. Every device behind it is one group.
+acs: bridge advertises ACS. The slot is the group.
+slot: no downstream bridge found. This is a hint, not a measured group.
+EOT
+    return 0
+}
+
+device::check_guest(){
+    local _name="$1"
+
+    [ -n "${_name}" ] || help::show "device" 1
+    datastore::get_guest "${_name}" || util::err "${_name} does not appear to be an existing virtual machine"
+    config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
+    if device::preflight "${_name}"; then
+        echo "${_name}: passthrough checks passed"
+        return 0
+    fi
+    return 1
+}
+
+# 'vm device ...'
+#
+device::dispatch(){
+    local _cmd="$1"
+
+    if [ -z "${_cmd}" ]; then
+        device::list
+        return $?
+    fi
+
+    shift
+    case "${_cmd}" in
+        list) device::list ;;
+        groups) device::groups ;;
+        check) device::check_guest "$@" ;;
+        help) help::show "device" ;;
+        *) help::show "device" 1 ;;
+    esac
+}

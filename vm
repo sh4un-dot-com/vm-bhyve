@@ -25,5 +25,7 @@ fi
 . "${LIB}/vm-tags"
 . "${LIB}/vm-util"
 . "${LIB}/vm-zfs"
+. "${LIB}/vm-device"
+. "${LIB}/vm-profile"
 
 . "${LIB}/vm-base"

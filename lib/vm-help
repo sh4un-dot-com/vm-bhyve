@@ -116,6 +116,47 @@ Usage:
     vm passthru
 "
 
+#------------------------------------------------------------------------------
+
+_hs_device="
+Usage:
+    vm device
+    vm device list
+    vm device groups
+    vm device check <guest>
+
+list    PCI devices, the IOMMU group this tool derived, the owning guest
+groups  one line per group; storage and console members are marked
+check   run the passthrough checks for a guest without starting it
+"
+
+#------------------------------------------------------------------------------
+
+_hs_profile="
+Usage:
+    vm profile list
+    vm profile show <name>
+    vm profile init
+    vm profile check <name>
+    vm profile apply <name>
+    vm profile status
+
+A profile stops one set of guests, optionally hands PCI devices to ppt,
+starts another set, and can snapshot those guests on ZFS first.
+Profiles live in \$vm_dir/.config/profiles/<name>.conf.
+'vm init' copies the examples once; existing files are not replaced.
+
+The gaming profile is the one-key switch. Bind it from the compositor:
+
+    doas vm profile apply gaming
+    doas vm profile apply desktop
+
+The display path is the GPU's own outputs. display_hook is a shell
+command run after the guest starts (a monitor input switch). bhyve has
+no Looking Glass device. The low-latency input path is a whole USB
+controller in the handoff list, not an emulated HID device.
+"
+
 #### VM Management
 
 #------------------------------------------------------------------------------

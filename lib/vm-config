@@ -31,7 +31,7 @@ config::load(){
 config::get(){
     local _c_var="$1"
     local _c_key="$2"
-    local _c_def="$3"
+    local _c_def="${3:-}"
     local _c_line
     local IFS=$'\n'
 
@@ -56,7 +56,7 @@ config::get(){
 #
 config::yesno(){
     local _key="$1"
-    local _def="$2"
+    local _def="${2:-}"
     local _value
 
     config::get "_value" "${_key}" "${_def}"

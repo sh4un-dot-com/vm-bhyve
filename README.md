@@ -16,6 +16,7 @@ Some of the main features include:
 * Designed with multiple compute nodes + shared storage in mind (NFS/iSCSI/etc)
 * Multiple datastores
 * VNC graphics & tmux support (1.1+ only. See wiki for instructions)
+* PCI group checks, exclusive device ownership, and workspace profiles
 * Dependency free[[*](#optional-dependencies)]
 
 ### Optional dependencies
@@ -362,6 +363,23 @@ than a pair of com ports, so only the first entry in `comports` is used, and
 `utctime` has no effect. A graphical console, sound and PCI passthrough are
 untested on arm64.
 
+## Desktop profiles and GPU handoff
+
+`vm device` shows PCI devices, the IOMMU group derived from bridge windows and ACS, and which guest currently owns a device. `vm device check <guest>` runs the same checks a start will run: one owner, the device is bound to `ppt`, the group does not contain a disk, and (when `passthru_strict="yes"`) every other member of the group is in the guest's `passthru` list.
+
+`vm profile apply <name>` is the switch between a FreeBSD desktop and a Linux guest that owns a real GPU. A profile stops one set of guests, snapshots their ZFS datasets, moves the named PCI devices onto `ppt`, and starts the next guest. Stopping that guest gives dynamically attached devices back to the host driver that had them. Devices reserved with `pptdevs` in `loader.conf` stay on `ppt`.
+
+```
+vm create -t linux-gpu cachyos
+vm profile check gaming
+vm profile apply gaming
+vm profile apply desktop
+```
+
+Sample profiles are `desktop`, `work`, `dev`, `gaming`, and `clean`. They are copied into `$vm_dir/.config/profiles/` by `vm init`. Edit the guest names and the `handoff` BSF list before applying them. Reset of a passed-through card runs only when the guest sets `passthru_reset="yes"` and `$vm_dir/.config/pci-quirks.conf` marks that BSF `yes`.
+
+The gaming guest's picture comes from the GPU's own outputs. `display_hook` in the profile is a shell command for a monitor input switch. A whole USB controller in `handoff` is the low-latency path for a Quest headset, a gamepad, or a joystick. bhyve does not pass through a single USB device, and it does not provide the shared-memory device Looking Glass needs.
+
 ## Autocomplete
 
 If you are using the default csh/tcsh shell built into FreeBSD, running the following command should allow
@@ -373,7 +391,7 @@ To make the autocomplete features available permanently, add the following to yo
 logout/login, or run `source ~/.cshrc` to cause the `.cshrc` file to be reloaded.
 
     complete vm \
-     'p@1@(list create install start stop console configure reset poweroff destroy clone snapshot rollback add switch iso)@' \
+     'p@1@(list create install start stop console configure reset poweroff destroy clone snapshot rollback add switch iso device profile)@' \
      'n@create@n@' \
      'n@list@n@' \
      'n@iso@n@' \

@@ -1,7 +1,7 @@
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\" SPDX-FileCopyrightText: 2016 Matt Churchyard <churchers@gmail.com>
 .\" SPDX-FileCopyrightText: 2025 Koichiro Iwao (metalefty) <meta@FreeBSD.org>
-.Dd September 1, 2025
+.Dd December 20, 2026
 .Dt VM-BHYVE 8
 .Os
 .Sh NAME
@@ -163,6 +163,27 @@
 .Op Ar meta-data|network-config|user-data
 .Nm
 .Cm passthru
+.Nm
+.Cm device
+.Op Cm list | groups
+.Nm
+.Cm device check
+.Ar guest
+.Nm
+.Cm profile list
+.Nm
+.Cm profile show
+.Ar name
+.Nm
+.Cm profile init
+.Nm
+.Cm profile check
+.Ar name
+.Nm
+.Cm profile apply
+.Ar name
+.Nm
+.Cm profile status
 .Nm
 .Cm clone
 .Ar name[@snapshot]
@@ -1087,6 +1108,99 @@ to the guest's configuration file.
 should be an integer starting at 0 for the first passthrough device.
 .Pp
 More details can be found in the bhyve wiki.
+.It Cm device Op Cm list | groups
+.It Cm device check Ar guest
+List PCI devices
+.Pq Cm list ,
+the IOMMU groups derived from downstream bridge windows and ACS
+.Pq Cm groups ,
+or run the passthrough checks for
+.Ar guest
+without starting it
+.Pq Cm check .
+.Pp
+A group id prefixed with
+.Sy br:
+is every device behind a bridge that does not advertise ACS.
+.Sy acs:
+is one slot behind a bridge that does.
+.Sy slot:
+is a device for which no downstream bridge was found, which is normal on
+the root bus and is only a hint.
+A storage device in the same group as a passed-through device always
+blocks
+.Cm start .
+With
+.Sy passthru_strict
+set, every other member of the group must be in the guest's
+.Sy passthru
+list as well.
+.Cm start
+also refuses the device when another running guest already owns it, when
+it is not bound to the
+.Xr ppt 4
+driver, or when it is the host console GPU.
+Two guests that list the same device cannot run together.
+.It Cm profile list
+.It Cm profile show Ar name
+.It Cm profile init
+.It Cm profile check Ar name
+.It Cm profile apply Ar name
+.It Cm profile status
+Manage workspace profiles stored in
+.Pa $vm_dir/.config/profiles/ Ns Ar name Ns Pa .conf .
+.Cm init
+copies the sample profiles and
+.Pa pci-quirks.conf
+into place once, and does not replace a file that already exists.
+.Cm check
+validates guest names and the handoff list.
+.Cm apply
+is the switch: it snapshots the affected guests when they live on ZFS,
+stops the guests named in
+.Sy stop ,
+moves each device in
+.Sy handoff
+onto
+.Xr ppt 4 ,
+starts the guests named in
+.Sy start ,
+and runs
+.Sy display_hook
+afterwards.
+.Cm status
+prints the profile last applied on this boot.
+.Pp
+A second
+.Cm apply
+of the profile that is already in effect does nothing.
+Devices reserved with
+.Sy pptdevs
+in
+.Pa loader.conf
+are left on
+.Xr ppt 4 .
+A device that was moved off a host driver is given back when the guest
+that holds it stops, unless that guest sets
+.Sy passthru_rebind Ns = Ns Sy no .
+The handoff list must cover the whole IOMMU group of every device in it,
+must not contain a host disk, and must not contain the console GPU unless
+.Sy allow_console Ns = Ns Sy yes .
+Every handed-off device must also be a
+.Sy passthru
+line on a guest the profile starts.
+.Pp
+The intended gaming switch is a compositor hotkey that runs
+.Cm profile apply gaming ,
+and another that runs
+.Cm profile apply desktop .
+The guest's picture comes from the GPU's own outputs.
+.Sy display_hook
+is a shell command for a monitor input change.
+It is not a frame-copying display path.
+Low-latency input is a whole USB controller in the handoff list.
+Per-device USB passthrough, a virtio HID fast path, Looking Glass, and a
+mediated GPU are not provided by this tool.
 .It Cm clone Ar name[@snapshot] Ar new-name
 Create a clone of the virtual machine
 .Pa name ,
@@ -1755,6 +1869,38 @@ passthru0_options="rom=i915_vbt"
 Please see the
 .Xr bhyve 8
 man page for more details on passthru-device-options.
+.It passthru_strict
+Set to
+.Sy yes
+to refuse a start when another device shares the guest's IOMMU group and
+is not itself passed through.
+A storage device in the group is refused even when this is off.
+.It passthru_reset
+Set to
+.Sy yes
+to reset passed-through devices before
+.Xr bhyve 8
+starts and on every guest reboot.
+A device is reset only when
+.Pa $vm_dir/.config/pci-quirks.conf
+contains a line
+.Dq Ar bsf yes
+for it.
+Any other line, or no line, skips the reset.
+This is deliberate: a function-level reset on some NVIDIA cards leaves
+the card unusable until the host reboots, and this tool will not issue
+that reset on a guess.
+.It passthru_rebind
+Set to
+.Sy no
+to leave a dynamically handed-off device on
+.Xr ppt 4
+when the guest stops.
+The default returns it to the host driver recorded at handoff time.
+.It passthru_console
+Set to
+.Sy yes
+to allow passthrough of the host console GPU.
 .It virt_random
 Set this option to
 .Sy yes
