@@ -86,19 +86,30 @@ from vm_bhyve_plasma import (
 SERVER_NAME = f"vm-bhyve-plasma-{os.getuid()}"
 
 ABOUT_HTML = """
-<p><b>vm-bhyve</b> manages FreeBSD bhyve guests on a KDE desktop.</p>
-<p>The window and the tray icon call the <tt>vm</tt> command. A profile
-apply stops one set of guests, hands the named PCI devices to
-<tt>ppt</tt>, and starts the next guest. The gaming guest's picture
-comes from the GPU's own outputs. The low-latency input path is a whole
-USB controller in that profile.</p>
-<p>The install catalog stores the current image for each named system.
-Windows 11 is saved by hand. The windows11 template starts swtpm for
-TPM 2.0. Secure Boot keys are the ones shipped in the bhyve UEFI
-firmware.</p>
-<p>Stock FreeBSD 15.x still has passthrough gaps: No Snoop, the hypervisor
-CPUID check, the Blackwell GSP reboot hang, and PCI config snapshotted
-before FLR finishes. This window does not patch those.</p>
+<p><b>vm-bhyve</b> manages FreeBSD bhyve guests, workspace profiles, and
+service jails from your KDE desktop.</p>
+<p>Use <b>Diagnostics</b> to inspect host readiness and the
+<b>Catalog</b> to install operating systems or deploy verified cloud
+images with SSH keys. The catalog supports resource sizing, automatic
+storage placement, and SLIRP NAT on compatible hosts.</p>
+<p><b>Devices</b> discovers GPU and USB controller groups.
+<b>Profiles</b> previews guest, jail, and PCI ownership changes before
+applying a workspace. The gaming display uses the GPU's own outputs
+or Sunshine and Moonlight. Validate passthrough, GPU resets, and guest
+drivers on your hardware.</p>
+<p><b>Snapshots</b> manages ZFS restore points, linked clones, retention,
+and SSH backups. <b>Performance</b> provides hardware-aware CPU plans,
+live metrics, benchmarks, network and storage tests, and streaming
+preferences.</p>
+<p>The Guests page opens serial consoles, graphical installers, and
+guest-side connections, and exports Ansible inventory. The system tray
+monitors guest state and reports operation results. Administrative
+actions use the session's Polkit authentication helper.</p>
+<p>For command usage and configuration, see <tt>man vm</tt> and
+<tt>vm help</tt>. The source repository contains setup, networking,
+provisioning, profile, storage, performance, and automation guides.</p>
+<p>Based on the original vm-bhyve project by Matt Churchyard and
+its FreeBSD contributors. BSD-2-Clause licensed.</p>
 """
 
 # Light text, then dark text. Chosen so a Running row stays readable on
@@ -623,9 +634,9 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         note = QLabel(
-            "Apply stops the current guests, moves the PCI devices named "
-            "in the profile, and starts the next guest. Gaming mode uses "
-            "the GPU's own outputs and one whole USB controller."
+            "Preview guest and jail transitions, resource requirements, "
+            "snapshots, and PCI handoffs before applying a profile. "
+            "Use dedicated GPU and USB controller groups for gaming."
         )
         note.setWordWrap(True)
         layout.addWidget(note)

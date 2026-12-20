@@ -103,7 +103,7 @@ vmdir:
 clean:
 	rm -f vm-lockfd vm-waitchange
 
-test: test-shell test-ui
+test: test-shell test-ui test-docs
 
 test-shell: vm-lockfd vm-waitchange
 	@set -e; case $$(uname -s) in FreeBSD|MidnightBSD) shell=sh ;; *) shell=bash ;; esac; \
@@ -119,4 +119,7 @@ test-freebsd:
 test-ui:
 	PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offscreen $(PYTHON_TEST) tests/plasma-ui.py
 
-.PHONY: install install-core install-ui clean vmdir test test-shell test-ui test-freebsd
+test-docs:
+	$(PYTHON_TEST) tests/documentation.py
+
+.PHONY: install install-core install-ui clean vmdir test test-shell test-ui test-docs test-freebsd

@@ -45,7 +45,7 @@ _hs_usage=""
 _hs_version=""
 _hs_help="
 Usage:
-    vm help <subcomand>
+    vm help <subcommand>
 "
 
 #### Host and Infrastructure Management
@@ -58,6 +58,7 @@ Usage:
 
 Report host readiness, kernel modules, firmware, IOMMU, networking,
 storage, optional tools, and guest configuration. Runs before vm init.
+Inspect STATUS and DETAILS in the report, including warnings and errors.
 "
 
 _hs_limits="
@@ -65,7 +66,8 @@ Usage:
     vm limits [-T | -J]
 
 Report logical CPUs, hw.vmm.maxcpu, physical RAM and SLIRP availability.
-The per-guest ceiling is shown when the VMM exposes it. Runs before vm init.
+The per-guest ceiling is shown when the VMM exposes it; '-' is unknown.
+Runs before vm init.
 "
 
 _hs_inventory="
@@ -83,13 +85,13 @@ Usage:
     vm perf apply <profile>
     vm perf sample [-T | -J] [guest]
     vm perf monitor [-J] [-i seconds] [-n count] [guest]
-    vm perf benchmark [-J] [-n samples] [-s label] <guest>
+    vm perf benchmark [-T | -J] [-n samples] [-s label] <guest>
     vm perf compare [-T | -J] <guest> [baseline [latest]]
     vm perf network [-J] [-b [-r]] <guest>
     vm perf nics [-T | -J] <guest>
     vm perf nic <guest> <index|add> <virtio-net|e1000> <switch> [mtu]
     vm perf nic -b slirp [-H <rules>] <guest> <index|add> <virtio-net|e1000> [mtu]
-    vm perf jail-limits [-J] <jail>
+    vm perf jail-limits [-T | -J] <jail>
     vm perf jail-limit <jail> <cpu|readbps|writebps|readiops|writeiops> <limit|off>
     vm perf storage [-T | -J]
     vm perf disk [-J] <datastore>
@@ -98,7 +100,9 @@ Usage:
 
 Plan topology-aware CPU affinity and memory headroom using a workspace
 profile. Apply saves the planned settings for the next full guest start.
-Sample and benchmark observe the current workload; network -b runs an
+Review Blocked rows before saving a plan. Sample and benchmark observe
+the current workload. Benchmark captures 1-60 samples (default 5).
+Network -b runs an
 explicit iperf3 test (guest must have an iperf3 server). Compare saved
 benchmark labels. Storage tiers guide automatic cloud guest placement.
 "
@@ -109,6 +113,8 @@ Usage:
 
 Emit a JSON state snapshot on a change, with periodic reconciliation.
 Each complete object occupies one line. -n 1 returns one batched snapshot.
+-i sets the reconciliation interval (1-60 seconds, default 15). -n
+limits observations (1-3600). Identical observations are suppressed.
 -v includes runtime statistics and -j includes jails. Clients can pass
 -q to terminate the watcher when their input pipe closes.
 "
@@ -189,8 +195,10 @@ Usage:
 Examples:
     vm get all
     vm get compress
-    vm set compress=\"zstd -T0\"
-    vm set decompress\"zstd -d\"
+    vm set 'compress=zstd -T0'
+    vm set 'decompress=zstd -d'
+    vm set console=tmux
+    vm set suspend=yes
 "
 
 #------------------------------------------------------------------------------
@@ -216,6 +224,7 @@ list    PCI devices, the IOMMU group this tool derived, the owning guest
 groups  one line per group; storage and console members are marked
 check   run the passthrough checks for a guest without starting it
 wizard  discover GPU and USB groups, preview and generate a profile
+        for a fully stopped guest; multiple USB controllers are supported
 "
 
 #------------------------------------------------------------------------------
@@ -230,20 +239,18 @@ Usage:
     vm profile apply <name>
     vm profile status [-T | -J]
 
-A profile stops one set of guests, optionally hands PCI devices to ppt,
-starts another set, and can snapshot those guests on ZFS first.
-Profiles live in \$vm_dir/.config/profiles/<name>.conf.
-'vm init' copies the examples once; existing files are not replaced.
+Profiles describe guest and jail start/stop sets, optional snapshots,
+PCI handoffs and hooks. Files live in \$vm_dir/.config/profiles/<name>.conf.
+Initialization seeds missing examples. Adapt guest names and device BSFs
+to the actual host.
 
-The gaming profile is the one-key switch. Bind it from the compositor:
+Run vm profile plan <name> to review resource estimates and validation
+before applying. Apply repeats preflight checks and attempts to restore
+prior guest, jail and device state if a transition fails. Status reports
+Active, Degraded or Inactive in structured output.
 
-    doas vm profile apply gaming
-    doas vm profile apply desktop
-
-The display path is the GPU's own outputs. display_hook is a shell
-command run after the guest starts (a monitor input switch). bhyve has
-no Looking Glass device. The low-latency input path is a whole USB
-controller in the handoff list, not an emulated HID device.
+For gaming profiles, use a dedicated guest GPU and USB controller.
+Optional display_hook and performance settings are described in vm(8).
 "
 
 #### VM Management
@@ -255,12 +262,12 @@ Usage:
     vm list [-arvTJ] [-t <tag>]
 
 Options:
-    -r      List running guests only
+    -r      Exclude stopped and suspended guests
     -t      Filter guests by a specified tag
     -v      Verbose mode
     -T      Escaped TSV output with headers
     -J      JSON array of table records
-    -a      Include configured/discovered IP addresses and connection settings
+    -a      Include discovered/configured addresses and SLIRP endpoints
 "
 
 #------------------------------------------------------------------------------
@@ -282,7 +289,7 @@ Options:
     -P <preset>     ZFS latency or throughput settings for new storage
     -t <template>   Template
     -s <size>       Disk size (e.g., 20G, 1T)
-    -c <number>     Number of guest virtual CPUs
+    -c <number>     Guest vCPUs (see vm limits for the host ceiling)
     -m <size>       Size of guest physical memory (e.g., 256M, 16G, 1T)
     -b slirp        Override the primary NIC with SLIRP NAT (FreeBSD 15.1+)
     -H <rules>      TCP/UDP port forwarding rules for SLIRP
@@ -292,14 +299,17 @@ Options:
     -k <file>       SSH public key file       (Requires -C)
     -n <string>     Network configuration     (Requires -C)
 
+Local template overrides take precedence over installed examples.
+Use either -d or -F. Choose -k or -u for cloud-init user data.
+
 Examples:
     vm create -t linux linux1
     vm create -t linux -s 40G -c 4 -m 16G linux2
-    vm create -t linux -c 4 -i example.qcow2 -C -k .ssh/authorized_keys linux3
+    vm create -t linux -c 4 -i example.qcow2 -C -k /path/to/key.pub linux3
     vm create -m 4G freebsd1
     vm create -t linux-workstation -c 16 -m 32G -s 256G devbox
-    vm create ... -C \\
-       -n \"ip=10.0.0.2/24,2001:db8::1234/64;nameservers=8.8.8.8\" netexample1
+    vm create -t linux -i example.qcow2 -C -k /path/to/key.pub \\
+       -n 'ip=192.0.2.10/24;gateway4=192.0.2.1' netexample1
 "
 
 #------------------------------------------------------------------------------
@@ -374,12 +384,17 @@ Usage:
     vm migrate [option(s)] <name> <host-migrate-to>
 
 Options:
-    -s              Start the guest on the remote host on completion
-    -1              Run only the 1st-stage migration
-    -2              Run only the 2nd-stage migration
+    -n              Leave the remote guest stopped
+    -r <name>       Rename the guest on the remote host
+    -d <datastore>  Remote guest datastore
+    -1              Run only the first-stage transfer
+    -2              Run only the second-stage transfer
     -t              Enable triple-snapshot mode
     -x              Destroy the local guest on completion
-    -i <snapshot>   Specify a snapshot for 2nd-stage migration
+    -i <snapshot>   Specify a snapshot for second-stage migration
+
+By default a previously running source guest is started on the remote
+host after migration. Review the destination and source before using -x.
 "
 
 #------------------------------------------------------------------------------
@@ -389,7 +404,7 @@ Usage:
     vm console [-w] <name> [com1|com2]
 
 Options:
-    -w      Wait until a guest before connecting to console
+    -w      Wait for the guest to start before connecting
 "
 
 #------------------------------------------------------------------------------
@@ -451,6 +466,9 @@ Usage:
 _hs_suspend="
 Usage:
     vm suspend <name> [name] [...]
+
+Requires host bhyve snapshot support and vm set suspend=yes.
+Use vm start to resume the guest or vm discard to remove saved state.
 "
 
 #------------------------------------------------------------------------------
@@ -524,19 +542,24 @@ Usage:
 Options:
     -f      Forcibly take a snapshot of running guest
 
-Automatic snapshots use the auto- prefix. Retention previews the
-deletion set unless -f is specified, and only prunes automatic snapshots.
+Automatic snapshots require a stopped guest and use the auto- prefix.
+The policy accepts 1-1000 (default 7). Retention previews the deletion
+set unless -f is specified, and only prunes automatic snapshots.
+ZFS holds and linked-clone dependencies can prevent deletion.
 "
 
 #------------------------------------------------------------------------------
 
 _hs_rollback="
 Usage:
-    vm rollback [-r] <name[@snapshot]>
+    vm rollback [-r] <name@snapshot>
 
 Options:
     -r      Roll back to a snapshot older than the latest one
-            (destroys any snapshots more recent than specified)
+            (destroys newer snapshots as allowed by ZFS)
+
+Fully stop the guest and discard any suspended state before rollback.
+Review the snapshot list, holds and dependent clones before using -r.
 "
 
 #### Image Management
@@ -546,12 +569,12 @@ Usage:
     vm os
     vm os list [-T | -J]
     vm os versions [-T | -J] [-R]
-    vm os latest
+    vm os latest [-T | -J] [-R]
     vm os show <name>
     vm os fetch <name>
     vm os install [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore> | -F]
                   [-P latency|throughput] [-b slirp [-H <rules>]]
-                  [-k <public-key>] <name> [guest]
+                  [-k <public-key>] [-L] [-n <netconfig>] [-N] <name> [guest]
     vm os deploy [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore> | -F]
                  [-P latency|throughput] [-L] [-n <netconfig>] [-N]
                  [-b slirp [-H <rules>]]
@@ -562,8 +585,9 @@ list      names, templates, and disk sizes; no network
 versions  parallel upstream version lookups; -R bypasses the five-minute cache
 latest    alias of versions
 show      version, checksum, and download address
-fetch     download the image into the ISO store
-install   create and size a new guest, then boot the installer
+fetch     obtain and verify media in the appropriate image store
+install   provision a guest and boot an installer; an existing stopped
+          guest can boot an installer using its current hardware
 deploy    deploy a verified Linux or FreeBSD cloud image; -N leaves it stopped
           -L uses a verified ZFS linked base, -F selects a datastore,
           and -P chooses a ZFS preset for new storage.
@@ -571,17 +595,14 @@ deploy    deploy a verified Linux or FreeBSD cloud image; -N leaves it stopped
           Run vm limits to discover the host's vCPU ceiling and SLIRP support.
 menu      the same choices in bsddialog or dialog
 
-FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, and Ubuntu
-are on the list with the other install images. Each entry asks its
-upstream for the current release. Windows 11 is saved by hand from
-the Microsoft page. This tool does not request the short-lived link.
-The windows11 template starts swtpm for TPM 2.0. Install the swtpm
-package first. Secure Boot keys are the ones in the bhyve UEFI
-firmware. Tails in a guest is visible to the host. The amnesic path
-is a USB stick.
-Steam and the guest package manager update Proton and guest Vulkan.
-pkg updates Vulkan on the FreeBSD host. A newer ISO leaves FreeBSD
-PCI passthrough gaps where they are.
+Resource and backend overrides apply to new installer guests. An explicit
+disk entry also accepts the cloud options (-k, -n, -L and -N).
+Use deploy with short names debian, ubuntu or freebsd to select a
+compatible cloud disk for amd64 or arm64. Use an OpenSSH public key.
+
+For Windows 11, save the verified x64 ISO manually in the default ISO store.
+The windows11 templates use persistent UEFI variables and swtpm.
+Run vm os show windows11 for download and installation details.
 
 Settings in \$vm_dir/.config/os/<name>.conf replace the built-in values.
 A new file there adds an operating system. Use resolver=static and

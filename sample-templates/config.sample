@@ -1,5 +1,7 @@
-# This is a sample configuration file containing all supported options
-# Please do not try and use this file itself for a guest
+# Annotated guest configuration reference.
+# Use a specific installed template when creating a guest. This reference
+# includes alternative settings that need to be selected for a workload.
+# The installed vm(8) manual and repository docs explain complete workflows.
 # For any option that contains a number in the name, such as "network0_type",
 # you can add additional devices of that type by creating a new set of
 # variables using the next number in sequence, e.g "network1_type"
@@ -15,9 +17,12 @@
 # one of the original bhyve loaders (bhyveload/grub), or
 # you can specify to use uefi firmware to load the guest
 #
-# Valid Options: bhyveload,grub,uefi,uefi-csm
+# amd64: bhyveload, grub, uefi, uefi-devel, uefi-csm, uefi-custom
+# arm64: uboot (requires u-boot-bhyve-arm64)
+# Install bhyve-firmware for UEFI, or grub2-bhyve for legacy grub.
+# Use vm doctor to check loader and firmware availability.
 #
-loader=""
+loader="bhyveload"
 
 # bhyveload_loader
 # If using bhyveload, this option can be used to specify the path
@@ -42,14 +47,21 @@ bhyveload_args="-e machdep.hyperthreading_allowed=0"
 loader_timeout="3"
 
 # uefi_vars
-# set to a true value to support persistent UEFI vars
-# this relies on a version of uefi-firmware that comes with the BHYVE_UEFI_VARS.fd template,
-# and support in bhyve
+# Store persistent UEFI variables in the guest's uefi-vars.fd file.
+# Requires compatible bhyve UEFI firmware including BHYVE_UEFI_VARS.fd.
 #
 uefi_vars="no"
 
+# tpm
+# Values: no, swtpm. Software TPM 2.0 requires a UEFI loader,
+# uefi_vars=yes and the swtpm package. Preserve the guest's swtpm/
+# directory and uefi-vars.fd in backups, especially for encrypted guests.
+#
+tpm="no"
+
 # cpu (required)
-# specify the number of cpu cores to give to the guest
+# Specify the number of guest vCPUs. Check vm limits for the real host
+# VMM ceiling and available physical resources.
 #
 cpu="1"
 
@@ -65,7 +77,7 @@ cpu_sockets="1"
 # auto derives this value from cpu / (cpu_sockets * cpu_threads).
 # With cpu_sockets=1 and cpu_cores=auto, CPU overrides retain a single socket.
 #
-cpu_cores="1"
+cpu_cores="auto"
 
 # cpu_threads
 # the number of cpu threads per core
@@ -73,13 +85,14 @@ cpu_cores="1"
 cpu_threads="1"
 
 # memory (required)
-# specify the amount of ram to give to the guest. This can be
-# followed by M or G.
+# Specify guest RAM. Use a positive bhyve memory size with a K, M, G or T
+# suffix (bare values are interpreted as MiB).
 #
 memory="512M"
 
 # wired_memory
-# All requested memory should be wired to the guest
+# Wire all requested memory to the guest. PCI passthrough requires wired
+# memory, which must fit physical host RAM.
 #
 wired_memory="no"
 
@@ -89,6 +102,24 @@ wired_memory="no"
 # cpu_pool="10,11"      # shared whole-process CPU set for background guests
 # cpu_numa_domain="0"   # optional preferred host memory domain
 # perf_reserve_memory="4G"
+# perf_background_priority="10"  # generated scheduling nice value
+# perf_background_cpu="100"      # RCTL percent of one logical CPU
+# perf_background_readbps="40M"  # bytes per second
+# perf_background_writebps="20M"
+
+# Optional remote access metadata. The guest OS or cloud-init separately
+# configures its interfaces. A reachable configured IP takes precedence
+# over ARP/NDP and dnsmasq lease discovery.
+# guest_ip="192.0.2.10,2001:db8::10"
+# ssh_user="debian"
+# moonlight_app="Desktop"
+
+# Tags are space-separated. Use vm tags add/remove/list/find.
+# tags="development linux"
+
+# Automatic snapshot retention, range 1-1000, default 7.
+# vm snapshot auto / retain manages snapshots with the auto- prefix.
+# snapshot_keep="7"
 
 # hostbridge
 # Allows you to specify the type of hostbridge to use for the
@@ -103,6 +134,11 @@ wired_memory="no"
 #
 hostbridge=""
 
+# fwcfg
+# Optional firmware configuration interface (bhyve or qemu).
+# This LPC-based option is for supported amd64 guests.
+# fwcfg="qemu"
+
 # ignore_bad_msr
 # Instruct bhyve to ignore accesses to model specific registers
 # that are not implemented in the current CPU.
@@ -113,9 +149,11 @@ hostbridge=""
 ignore_bad_msr="no"
 
 # bhyve_options
-# any additional bhyve command line options
+# Additional bhyve command line options. Prefer cpu_affinity for managed
+# CPU pinning. Remove manual -p arguments before applying vm perf tuning.
 #
-bhyve_options="-p 1:1"
+bhyve_options=""
+# bhyve_options="-p 1:1"
 
 # comports
 # This allows you to define the com ports which should be available.
@@ -131,24 +169,11 @@ bhyve_options="-p 1:1"
 comports=""
 
 # utctime
-# bhyve normally sets the guests RTC to the host's localtime. The utctime
-# option causes bhyve to try and configure the guests RTC to UTC.
+# Use UTC for the guest's real-time clock (default yes).
+# Set no for guests configured for a host-local RTC.
+# This setting has no effect on arm64.
 #
-# As of vm-bhyve 1.2, this setting defaults to yes, giving the guest a
-# UTC realtime clock. I consider this more consistent, and is actually
-# expected by some guests. The guest should show correct time as long as
-# its timezone is configured correctly. Note that the following command
-# is useful to verify the time of a guest's "hardware" RTC:
-# bhyvectl --vm={guestname} --get-rtc-time
-#
-# To revert to the default bhyve behaviour, explicitly set this to off/no/false/0
-#
-# Additionally it is generally advised to run a time sync daemon, such as ntpd
-# in the guest, as each OS will have its own clock that will inevitably drift.
-#
-# Default: yes
-#
-utctime="no"
+utctime="yes"
 
 # debug
 # Set to a value other than [empty]/no/off/false/0 to run vm-bhyve in debug mode.
@@ -197,7 +222,7 @@ disk0_type="virtio-blk"
 # when matched against iscsictl -L output.
 #
 # Default: file
-# Valid Options: file,zvol,sparse-zvol,custom,iscsi
+# Valid Options: file,zvol,sparse-zvol,custom,9p,iscsi
 #
 disk0_dev=""
 
@@ -261,15 +286,31 @@ network0_type="virtio-net"
 #
 network0_switch="public"
 
-# Optional user-mode NAT backend on FreeBSD 15.1+ with net/libslirp.
-# SLIRP provides DHCP/DNS at 10.0.2.0/24 without a host virtual switch.
-# Clear network0_switch, network0_device, network0_name and VLAN settings
-# if choosing SLIRP. Outbound connections are enabled by default.
+# network0_backend
+# Values: tap (default), slirp. The tap backend uses the configured
+# virtual switch or existing host interface.
+network0_backend="tap"
+
+# SLIRP user-mode NAT needs the bhyve-slirp-helper and libslirp.so.0
+# (normally FreeBSD 15.1+ with net/libslirp). Check vm limits.
+# It provides IPv4 DHCP/DNS on 10.0.2.0/24, default guest 10.0.2.15,
+# gateway 10.0.2.2 and DNS 10.0.2.3.
+# With SLIRP, remove the NIC's switch, device, name, VLAN and span settings.
 # network0_backend="slirp"
+#
+# network0_slirp_open: yes (default outbound NAT), no (restricted forwarding).
 # network0_slirp_open="yes"
+#
+# Forward format: proto:hostaddr:hostport-guestaddr:guestport.
+# Lowercase tcp or udp, IPv4 addresses, ports 1-65535.
+# Quote multiple rules separated by spaces or semicolons.
+# Empty host means all IPv4 interfaces, empty guest means 10.0.2.15.
+# Use unique host ports and a loopback bind for host-local access.
 # network0_slirp_hostfwd="tcp:127.0.0.1:2222-:22;tcp:127.0.0.1:33890-:3389"
 
 # Explicit virtio-net MTU (1280-9000). Match the host bridge and path MTU.
+# Use 1500 for managed VALE/netgraph paths.
+# network0_slirp_mtu is an alias for older SLIRP configurations.
 # network0_mtu="1500"
 
 # network0_device
@@ -286,15 +327,18 @@ network0_device=""
 network0_name="web1"
 
 # network0_mac
-# This allows you to specify a fixed mac address for this interface inside the guest.
-# When a guest is run, vm-bhyve will automatically assign a mac address for each
-# interface if one is not specified. This mac address is then written to the
-# configuration file using this option. If we didn't do this guests might get
-# a different mac if the tap device changes (very possible in vm-bhyve as all
-# tap devices are dynamic by default). Guests like Windows treat an interface
-# with a different mac as a new interface, with a new set of default settings.
+# The virtual MAC address visible to the guest. Creation assigns a stable
+# address to the primary NIC; explicit NIC-add and clone operations also
+# assign addresses. If a TAP-backed interface has no configured MAC, bhyve
+# uses its runtime default and vm-bhyve leaves the setting absent.
+# A SLIRP NIC requires a generated or configured MAC.
 #
 network0_mac=""
+
+# VLAN settings for a VLAN-filtering switch on supported FreeBSD hosts.
+# Use your actual VLAN IDs, one untagged and/or the tagged membership list.
+# network0_vlan_untagged="10"
+# network0_vlan_tagged="20,30"
 
 # network0_span
 # Set to any value other than [empty]/off/false/no/0 to create the specified
@@ -316,16 +360,15 @@ network0_span="no"
 # passthru0="6/0/0=2:0"
 # For an explicit bus, use BUS:SLOT:FUNC, e.g. passthru0="6/0/0=1:2:0".
 #
-# Please note that in order to stop the bhyve host from attaching to the device,
-# there are some steps required to reserve the device in /boot/loader.conf.
-#
-# The 'vm passthru' command provides a convinient way of seeing the BSF of each
-# device in your system, and whether any have been reserved ready for use
-# in bhyve
+# Reserve dedicated devices in pptdevs at boot, or configure a workspace
+# profile handoff. vm device list and groups describe ownership and
+# topology. Use vm device wizard to preview a compatible GPU setup.
 #
 # More details can be found in the FreeBSD bhyve wiki pages
 #
 passthru0=""
+# Optional bhyve passthrough options.
+# passthru0_options="rom=/path/to/guest-gpu.rom"
 
 # passthru_strict
 # When yes, a guest may not start while another device shares its IOMMU
@@ -405,7 +448,7 @@ graphics_port="5999"
 #
 # Default: 0.0.0.0
 #
-graphics_listen="10.0.0.1"
+graphics_listen="127.0.0.1"
 
 # graphics_res
 # This allows you to specify a resolution for the graphical console.
@@ -443,7 +486,7 @@ graphics_vga="io"
 # graphical console over an encrypted channel, such as via SSH port
 # forwarding, is recommended.
 #
-vnc_password="P@s5w0rd"
+vnc_password=""
 
 # xhci_mouse
 # When graphics are enabled, a PS2 mouse is created by default. This
@@ -452,6 +495,12 @@ vnc_password="P@s5w0rd"
 # this mouse
 #
 xhci_mouse="yes"
+
+# sound
+# HDA audio emulation on compatible hosts and guests.
+# sound="yes"
+# sound_play="/dev/dsp0"
+# sound_rec=""  # empty leaves capture disabled
 
 # virt_console0
 # create up to 16 virtual console devices
@@ -491,6 +540,11 @@ grub_run1="initrd ..."
 # partition if required.
 #
 grub_run_partition="msdos1"
+
+# grub_run_no_partition
+# An unpartitioned GRUB disk uses hd0 rather than hd0,<partition>.
+# This overrides grub_run_partition when enabled.
+# grub_run_no_partition="yes"
 
 # grub_run_dir
 # by default grub-bhyve will look in /boot/grub for the guests
@@ -555,7 +609,7 @@ limit_pcpu=""
 
 # limit_rbps, limit_wbps, limit_riops, limit_wiops
 # Configure additional rctl limits available on 11+
-# These limit read/write throughput and iops
+# These limit read/write throughput (bytes per second) and IOPS.
 #
 limit_rbps=""
 limit_wbps=""

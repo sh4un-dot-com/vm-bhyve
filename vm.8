@@ -6,7 +6,7 @@
 .Os
 .Sh NAME
 .Nm vm
-.Nd "utility to manage bhyve virtual machines"
+.Nd manage bhyve guests, workspace profiles, and service jails
 .Sh SYNOPSIS
 .Nm
 .Cm version
@@ -41,7 +41,7 @@
 .Op Ar guest
 .Nm
 .Cm perf benchmark
-.Op Fl J
+.Op Fl TJ
 .Op Fl n Ar samples
 .Op Fl s Ar label
 .Ar guest
@@ -72,7 +72,7 @@
 .Op Ar mtu
 .Nm
 .Cm perf jail-limits
-.Op Fl J
+.Op Fl TJ
 .Ar jail
 .Nm
 .Cm perf jail-limit
@@ -98,8 +98,7 @@
 .Pp
 .Nm
 .Cm get
-.Ar all
-.Op Ar setting
+.Ar all|setting
 .Op Ar ...
 .Nm
 .Cm set
@@ -158,6 +157,9 @@
 .Nm
 .Cm datastore iso
 .Ar name path
+.Nm
+.Cm datastore img
+.Ar name path
 .Pp
 .Nm
 .Cm create
@@ -171,9 +173,9 @@
 .Op Fl b Cm slirp
 .Op Fl H Ar rules
 .Op Fl i Ar vm-image
-.Op Fl C k Ar pubkey-file
+.Op Fl C
+.Op Fl k Ar pubkey-file | Fl u Ar user-data-file
 .Op Fl n Ar netconfig
-.Op Fl u Ar user-data-file
 .Ar name
 .Nm
 .Cm destroy
@@ -300,6 +302,8 @@
 .Op Fl R
 .Nm
 .Cm os Cm latest
+.Op Fl TJ
+.Op Fl R
 .Nm
 .Cm os Cm show
 .Ar name
@@ -317,6 +321,8 @@
 .Op Fl b Cm slirp
 .Op Fl H Ar rules
 .Op Fl k Ar public-key
+.Op Fl n Ar netconfig
+.Op Fl NL
 .Ar name
 .Op Ar guest
 .Nm
@@ -341,6 +347,7 @@
 .Ar new-name
 .Nm
 .Cm snapshot
+.Op Cm create
 .Op Fl f
 .Ar name|name@snapshot
 .Nm
@@ -388,7 +395,7 @@
 .Ar name
 .Nm
 .Cm migrate
-.Op Fl s12t
+.Op Fl n12tx
 .Op Fl r Ar name
 .Op Fl i Ar snapshot
 .Op Fl d Ar datastore
@@ -413,12 +420,12 @@
 .Nm
 .Cm iso
 .Op Fl 46
-.Op Ar -d datastore
+.Op Fl d Ar datastore
 .Op Ar url
 .Nm
 .Cm img
 .Op Fl 46
-.Op Ar -d datastore
+.Op Fl d Ar datastore
 .Op Ar url
 .Pp
 .Nm
@@ -440,258 +447,309 @@
 .Sh DESCRIPTION
 The
 .Nm
-utility is used to provide simplified management of
+utility manages
 .Xr bhyve 8
-virtual machines,
-including networking and console access.
+virtual machines, including guest provisioning, networking, console access,
+hardware configuration, storage, and the guest lifecycle.
+It provides workspace profiles for PCI ownership transfers and coordinated
+guest and service-jail operation, and performance planning based on the host.
 .Pp
-On a KDE Plasma desktop,
-.Nm vm-bhyve-plasma
-is the window for guests, workspace profiles, PCI devices, and the install
-catalog.
-It starts, stops, and snapshots guests, and it applies a profile from the
-window or the tray.
-.Pa make install
-adds it to the system menu and the system tray.
-The menu file is
-.Pa PREFIX/share/applications/vm-bhyve.desktop
-and the tray autostart file is
-.Pa PREFIX/etc/xdg/autostart/vm-bhyve-tray.desktop .
-Both are limited to KDE.
-The program uses Polkit and the KDE authentication agent to authorize
-a restricted privileged helper.
+The operating-system catalog discovers compatible upstream installation
+media and verifies downloads.
+Cloud deployment imports disk images and supplies public SSH keys and
+network configuration through a NoCloud seed.
 Use
-.Ic make install-core
-for a headless installation.
+.Cm doctor
+and
+.Cm limits
+to inspect host readiness and capacity, even before normal initialization.
 .Pp
-Networking is handled by creating one or more virtual switches.
-Each switch has a simple name which is referenced in the virtual machine
-configuration file.
-The
-.Nm
-utility automatically creates a
-.Xr bridge 4
-device for each virtual switch and assigns virtual machine
-.Xr tap 4
-interfaces dynamically.
+Virtual NICs connect to named virtual switches using bridge, TAP, or
+other supported host networking paths.
+The native SLIRP backend on compatible hosts provides user-mode NAT with
+DHCP, DNS, and optional port forwarding.
 .Pp
-All configuration for virtual machines is stored in a simple rc style
-configuration file.
-When virtual machines are first created, the configuration file is copied from
-a template which can be specified by the user.
-Multiple templates can be created providing an easy way to provision guests
-with specific configurations.
+Guest hardware is described in RC-style configuration files.
+A new guest receives a copy of a selected template.
+Local templates take precedence over installed examples.
+ZFS-backed datastores support recursive snapshots, linked clones, retention,
+verified cloud-image bases, and full or incremental SSH replication.
 .Pp
-.Nm
-gracefully handles reboot and shutdown commands from inside the guests, whilst
-providing full management of the virtual machine from the host system.
-.\" ============ BASIC SETUP ============
+The optional
+.Nm vm-bhyve-plasma
+application provides a KDE window and system tray, with guests, workspace
+profiles, the operating-system catalog, PCI devices, snapshots, jails,
+diagnostics, and performance tools.
+The UI uses the same CLI and structured output as external automation.
+.Pp
+The manual describes the command and configuration interfaces.
+Use
+.Ic vm help Ar command
+for concise command usage.
+The source repository includes practical host, networking, guest, storage,
+workspace, performance, and automation guides.
 .Sh BASIC SETUP
-Once
-.Nm
-is installed, create the directory which will store your virtual machine
-configuration and data.
-This directory will be referred to as
-.Pa $vm_dir
-throughout this man page.
+Install the core components from the source directory using
+.Ic make install-core .
+For the optional desktop component use
+.Ic make install-ui .
+.Ic make install
+installs both sets of components.
+The default prefix is
+.Pa /usr/local
+and package staging supports
+.Va PREFIX
+and
+.Va DESTDIR .
 .Pp
-Add the following into
-.Pa /etc/rc.conf
+Choose a mounted ZFS dataset or directory to hold guest data.
+The path will be referred to as
+.Pa $vm_dir
+throughout this manual.
+For a ZFS datastore use the
+.Sy zfs:\&
+prefix and the dataset name.
+For example, with an existing zroot pool:
 .Bd -literal -offset indent
-vm_enable="YES"
-vm_dir="/your/vm/path"
-vm_list=""
-vm_delay="5"
+# zfs create zroot/vm
+# sysrc vm_enable=YES
+# sysrc vm_dir=zfs:zroot/vm
+# vm init
+# vm doctor
+# vm limits
 .Ed
 .Pp
-The first and second lines are required to enable the
-.Nm
-utility.
-Please see the
-.Cm startall
-subcommand description for more information on the third and fourth settings.
-.Pp
-Now run the
-.Nm vm
+For a directory-backed datastore, create an appropriate directory and set
+.Va vm_dir
+to its absolute path.
+Run
 .Cm init
-subcommand to finish initialisation.
-This will create subdirectories inside
-.Pa $vm_dir
-to hold configuration and templates.
-It will also load any required kernel modules.
-This subcommand needs to be run on each boot, which is normally handled by the
-rc.d script.
-.Pp
-Sample templates are installed to
-.Pa /usr/local/share/examples/vm-bhyve/ .
-You can make use of these by copying them into your
-.Pa $vm_dir/.templates/
-directory.
-You can create and edit the templates as required.
-It is recommended to keep a template called
-.Pa default.conf ,
-as this will be used when no template is manually specified.
-.\" ============ ZFS =============
-.Sh ZFS
-If you are using a ZFS dataset to store your virtual machines, and want a new
-child dataset created for each one, specify the dataset to use in
+to load required modules, initialize switches and prepare the datastore
+directories.
+The rc.d scripts handle initialization during host boot.
+The optional
+.Va vm_list
+and
+.Va vm_delay
+settings in
 .Pa /etc/rc.conf
-as follows:
+control guest autostart order and delay.
+.Pp
+The installed templates are found under
+.Pa /usr/local/share/examples/vm-bhyve/ .
+Local template overrides in
+.Pa $vm_dir/.templates/
+take precedence.
+Initialization seeds a missing default template for the host architecture
+and missing sample profiles and PCI reset policies.
+Existing configurations are preserved.
+.Pp
+UEFI guests on amd64 require compatible firmware (the
+.Pa sysutils/bhyve-firmware
+port).
+For arm64 use the
+.Pa sysutils/u-boot-bhyve-arm64
+port.
+Install
+.Sy qemu-tools
+for cloud image import,
+.Sy swtpm
+for software-TPM guests, and
+.Sy libslirp
+for native SLIRP where supported.
+The host diagnostics report applicable dependencies and configuration issues.
+.Sh PLASMA MANAGER
+On a KDE desktop, install the PySide6 binding for the system Python, Polkit,
+and the desktop authentication agent.
+The UI installation adds the
+.Pa PREFIX/share/applications/vm-bhyve.desktop
+menu entry and
+.Pa PREFIX/etc/xdg/autostart/vm-bhyve-tray.desktop
+login entry.
+Both entries target KDE.
+Run
+.Ic vm-bhyve-plasma
+as the desktop user, or use
+.Fl -tray
+to start in the tray.
+.Pp
+The window uses a restricted privileged Polkit helper for guest management.
+Active local wheel members can refresh read-only information without
+repeated authentication prompts.
+Use the Authorize button for administrative commands.
+The separate state watcher and command queue enable periodic refresh,
+operation output, and lifecycle notifications.
+.Pp
+The Guests page offers Serial, Display, and Connect actions.
+Display launches KRDC or TigerVNC for the bhyve graphical console.
+Connect uses the discovered guest address or appropriate forwarding endpoint
+for SSH, RDP, or VNC, and a reachable guest address for Moonlight.
+The Catalog page supports configurable resource sizes, datastores, SLIRP,
+cloud image deployment, and opening a graphical installer.
+Profiles offer a dry run before applying.
+The Devices, Snapshots, Jails, Diagnostics, and Performance pages expose the
+corresponding CLI operations.
+.Sh ZFS
+Specify a ZFS dataset in
+.Pa /etc/rc.conf
+to create an independent child dataset for each guest:
 .Bd -literal -offset indent
 vm_dir="zfs:pool/dataset"
 .Ed
 .Pp
-In contrast to earlier versions, if
-.Pa $vm_dir
-is a normal path, a standard subdirectory will be created for each virtual
-machine, regardless
-of the file system type.
-However,
-.Nm
-is now able to handle situations where the dataset mountpoint does not match
-the dataset name.
-.\" ============ QUICKSTART =============
+An absolute directory path creates ordinary guest directories regardless of
+the underlying filesystem.
+The mounted path of a registered ZFS dataset is resolved even when its
+mountpoint differs from its dataset name.
+.Pp
+Use ZFS-backed stores for recursive snapshots, linked clones,
+automatic snapshot retention, and NAS replication.
+Additional stores can be registered with
+.Cm datastore add .
+External disk devices require their own protection and recovery procedure.
 .Sh QUICKSTART
-Create a virtual switch called
-.Sy public
-(which is the switch name specified in the default templates) and attach it to
-a real interface.
-Use your own interface in place of
-.Sy em0
-as required.
-.Bd -literal -offset ident
-# vm switch create public
-# vm switch add public em0
-.Ed
-.Pp
-Download an ISO file to use for installation:
-.Bd -literal -offset ident
-# vm iso ftp://ftp.freebsd.org/pub/FreeBSD/releases/ISO-IMAGES/10.1/FreeBSD-10.1-RELEASE-amd64-disc1.iso
-.Ed
-.Pp
-Create a new guest using the default template and disk size, then start the
-installation.
-The
-.Ar install
-subcommand will immediately return you to your shell.
-Once started, use the
-.Ar console
-subcommand to connect to the guest and complete the installation.
-.Bd -literal -offset ident
-# vm create my-guest
-# vm install my-guest FreeBSD-10.1-RELEASE-amd64-disc1.iso
-# vm console my-guest
-.Ed
-.Pp
-Please note that Linux guests currently require the
-.Sy sysutils/grub2-bhyve
-package to be installed.
-This is used in place of
-.Xr bhyveload 8
-to load the guest kernel into memory.
-.\" ============== WINDOWS ===============
-.Sh WINDOWS SUPPORT
-Windows guests are supported on versions of
-.Fx
-that have UEFI
-support in
-.Xr bhyve 8 .
-As of April 2016, UEFI support should be available in
-.Fx 10.3-RELEASE
-and
-.Fx 11-CURRENT .
-.Pp
-You will also need a copy of the UEFI firmware.
-This can either be installed using the
-.Pa sysutils/edk2
-port, or you can manually download a copy (see URL below) to
-.Pa $vm_dir/.config/BHYVE_UEFI.fd
-and configure a guest to use it by setting
-.Sy loader="uefi-custom" .
-.Pp
-If you are running
-.Fx 10
-, there is no VGA console in
-.Xr bhyve 8 ,
-and so an unattended installation ISO is required which allows Windows to
-install and boot without any user interaction.
-Instructions for creating a suitable ISO can be found at the URL below.
-.Pp
-On
-.Fx 11 ,
-VGA access can be enabled by setting the
-.Sy graphics="yes"
-option in the guest configuration file.
-Once the guest has started, vnc IP & port details can be seen in
-.Sy vm list
-output.
-See the configuration format documentation below for more detailed information
-on configuring graphics.
-If network drivers are required, I recommend re-running the
-.Sy vm install
-subcommand once the guest has been installed, but providing an ISO of the
-virtio-net drivers instead.
-.Pp
-Once the installation ISO is ready, has been placed in the
-.Pa $vm_dir/.iso
-directory, and you have the UEFI firmware, installation can be performed as
-normal.
+The default templates generally use a virtual switch named
+.Sy public .
+For a dedicated wired interface without host IP addresses, create the switch
+and attach the interface using its actual name.
+For example:
 .Bd -literal -offset indent
-# vm create -t windows -s 30G winguest
-# vm install winguest win_repack.iso
+# vm switch create public
+# vm switch add public em1
+# vm switch list
 .Ed
 .Pp
-Windows installation has been tested with 2012r2 and takes around 20-25
-minutes.
-During install, the guest will reboot twice (three runs in total).
-You can see the guest reboot by watching the log file
-.Pa $vm_dir/guestname/vm-bhyve.log .
-The third run should boot fully into Windows.
+When sharing a management interface between the host and guests, prepare
+a host bridge from a local console.
+Host addresses should be assigned to the bridge interface.
+Manual switches can attach guests to an existing bridge configured in
+.Pa /etc/rc.conf .
+See
+.Xr bridge 4 .
+.Pp
+The following commands install the current
+.Fx
+release on an amd64 host from the catalog.
+.Bd -literal -offset indent
+# vm os show freebsd
+# vm os install freebsd myguest
+# vm console myguest
+.Ed
+.Pp
+The catalog provisions the guest, fetches and verifies the ISO, and starts
+the installer in the background.
+Alternatively, create the guest with
+.Cm create
+and provide your own verified ISO to
+.Cm install .
+UEFI graphical installers can be opened through the VNC endpoint reported by
+.Cm list .
+Legacy GRUB templates require grub2-bhyve.
+.Pp
+On a host with native SLIRP support, install libslirp and use a bridge-free
+cloud deployment:
+.Bd -literal -offset indent
+# vm limits
+# vm os deploy -b slirp -H 'tcp:127.0.0.1:2222-:22' \
+    -k /home/alex/.ssh/id_ed25519.pub debian devbox
+# vm list -a
+.Ed
+.Pp
+Use a readable public key file and an unused host port.
+After guest initialization, connect with the cloud image's SSH user
+and the forwarded port.
+For the example, run as the account holding the corresponding private key:
+.Bd -literal -offset indent
+$ ssh -p 2222 debian@127.0.0.1
+.Ed
+.Pp
+On amd64, Linux cloud guests use UEFI firmware.
+On arm64 install the U-Boot ROM and use the same short deployment name
+to select a compatible image.
+.Sh WINDOWS SUPPORT
+Windows guests on amd64 use UEFI firmware.
 The
-.Sy virtio
-network adapter will request an IP address using DHCP.
-Connect to the guest console and press
-.Sy i
-to see the IP address that has been assigned.
-The default unattended installation files should make RDP available, using
-Administrator and Test123 as the default login details.
-.Pp
-A pre-compiled copy of the UEFI firmware (BHYVE_UEFI_20160526.fd), as well as
-instructions for creating an
-unattended installation ISO can currently be obtained from
-.Lk https://people.freebsd.org/~grehan/bhyve_uefi/
-.\" ============ ARM64 SUPPORT =============
-.Sh ARM64 SUPPORT
-Guests can be run on arm64 hosts, with two differences from amd64.
-.Pp
-First, an arm64 guest always boots from a boot ROM, and the only ROM available
-is the U-Boot image installed by the
-.Sy u-boot-bhyve-arm64
-package.
-Guests must therefore use
-.Sy loader="uboot" ,
-and the
-.Sy bhyveload ,
-.Sy grub
+.Pa windows11.conf
 and
-.Sy uefi
-loaders are rejected because they have no arm64 equivalent.
+.Pa windows11-large.conf
+templates provide a virtual TPM 2.0 using swtpm, persistent UEFI variables,
+AHCI storage, and a VNC graphical console.
+Install the
+.Sy bhyve-firmware
+and
+.Sy swtpm
+packages before starting these guests.
+.Pp
+Obtain the x64 ISO from Microsoft's download page and verify its published
+hash.
+.Cm vm os fetch windows11
+prints the download page and the default ISO store path.
+Save the ISO there as
+.Pa windows11.iso
+or a matching
+.Pa Win11*.iso
+or
+.Pa Windows11*.iso
+filename.
+For example:
+.Bd -literal -offset indent
+# vm os fetch windows11
+# vm os install windows11 winbox
+# vm list
+.Ed
+.Pp
+Use the active VNC endpoint to interact with the installer.
+The catalog accepts CPU, memory, disk, and datastore overrides when
+provisioning the new guest.
+Install and test the appropriate Windows guest drivers before changing the
+disk or network device models.
+.Pp
+The guest's
+.Pa uefi-vars.fd
+file and
+.Pa swtpm/
+directory retain firmware and TPM state.
+Guest reboots reuse the running swtpm process, and later starts reload the
+saved state.
+Keep these files with the guest's backups and retain the Windows recovery
+keys before changing firmware or TPM settings.
+Secure Boot keys come from the installed bhyve firmware.
+.Pp
+For more options, see
+.Cm os
+and the guest configuration settings below.
+.Sh ARM64 SUPPORT
+On arm64 hosts, bhyve guests boot using the U-Boot ROM from the
+.Sy u-boot-bhyve-arm64
+package and
+.Sy loader="uboot" .
 The
-.Pa freebsd-arm64.conf
-sample template provides a suitable starting point.
+.Pa freebsd-arm64.conf ,
+.Pa linux-arm64.conf ,
+and
+.Pa linux-arm64-large.conf
+templates are suitable starting points.
+An amd64 bootloader configuration is rejected on arm64.
 .Pp
-Second,
-.Sy bhyve
-offers a single console device rather than a pair of com ports, so only the
-first entry in
-.Sy comports
-is used, and the
+The catalog filters entries by host architecture.
+Use the compatible Debian, Ubuntu, and
+.Fx
+disk images with
+.Cm os deploy .
+For example:
+.Bd -literal -offset indent
+# pkg install u-boot-bhyve-arm64 qemu-tools
+# vm os list
+# vm os deploy -k /home/alex/.ssh/id_ed25519.pub debian armdev
+.Ed
+.Pp
+Bhyve offers a single serial console on arm64, using the first configured
+com port.
+The
 .Sy utctime
-option has no effect.
-.Pp
-Note that a graphical console, sound and PCI passthrough have not been tested
-on arm64 and should be assumed unsupported for now.
-.\" ============ SUBCOMMANDS =============
+setting has no effect.
+Graphical console, audio, and PCI passthrough support require separate
+hardware-specific validation on arm64.
 .Sh SUBCOMMANDS
 .Bl -tag -width indent
 .It Cm version
@@ -767,12 +825,12 @@ However, it may not contain a dash at the beginning or end.
 Note that the maximum length of a switch name is also limited to
 12 characters, due to the way we use this as the interface name.
 .Pp
-There are currently 4 types of virtual switch that can be created.
-These are
+Supported switch types are
 .Sy standard ,
 .Sy manual ,
 .Sy netgraph ,
-.Sy vale
+.Sy vale ,
+.Sy vlanfilter ,
 and
 .Sy vxlan .
 The default type is
@@ -789,6 +847,13 @@ guests.
 .Sy vale
 switches use the netmap VALE system to create a virtual switch connecting
 guests.
+.Sy vlanfilter
+uses a VLAN-filtering bridge on
+.Fx 15.0
+or newer.
+IP address assignment through
+.Cm switch address
+is currently unavailable for this type.
 .Sy vxlan
 allows you to create virtual LANs (similar to a VLAN) which tunnel L2 guest
 traffic over L3.
@@ -851,6 +916,10 @@ removed from the bridge, reconfigured, then re-added.
 To remove the VLAN configuration from a virtual switch, specify a
 .Ar vlan-id
 of 0.
+.It Cm switch nat Ar name on|off
+This legacy command reports guidance for configuring NAT using a host
+firewall and an addressed switch.
+SLIRP is the supported native user-mode NAT backend for individual NICs.
 .It Cm switch address Ar name Ar a.b.c.d/xx|3fff::abcd/xx|none Op delete
 Configure IP addresses for the specified virtual switch.
 The address should be specified in IPv4 or IPv6 CIDR notation.
@@ -922,10 +991,10 @@ We do not try to create it.
 Remove the specified datastore from the list.
 This does not destroy the directory or dataset, leaving all files intact.
 .It Cm datastore iso Ar name path
-Adds a new datastore location for storing iso files.
-Guests cannot be created in an iso store, but this provides an easy way to
-configure vm-bhyve to look in any arbitrary location on your system (or mounted
-network share) where you may want to store iso images.
+.It Cm datastore img Ar name path
+Registers an existing directory or mounted network share as an ISO or
+disk-image media store.
+Use a guest datastore for new virtual machines.
 .It Xo
 .Cm create
 .Op Fl d Ar datastore
@@ -954,9 +1023,10 @@ If no arguments other than
 are specified, the
 .Pa default.conf
 template will be used and a 20GB virtual disk image is created.
-This subcommand will create the virtual machine directory
-.Pa $vm_dir/$name ,
-and create the configuration file and empty disk image within.
+The guest is created in the selected datastore, with its own configuration,
+UUID, and managed disks.
+On arm64 the seeded default template uses U-Boot.
+A local default template may define different disk sizes and hardware.
 .Bl -tag -width 12n
 .It Fl d Ar datastore
 Specify the datastore to create this virtual machine under.
@@ -973,6 +1043,9 @@ or
 .Sy throughput
 workload.
 These affect newly created datasets and volumes.
+Both presets use lz4 compression.
+The latency preset uses a 16K recordsize or volblocksize.
+The throughput preset uses 128K dataset records or 64K volume blocks.
 .It Fl t Ar template
 Specifies the template to use from within the
 .Pa $vm_dir/.templates
@@ -1025,16 +1098,37 @@ Specify a file containing SSH public keys to inject via cloud-init.
 Requires
 .Fl C .
 .It Fl u Ar user-data-file
-Specify a cloud-init user-data file to use instead of generating a default one.
-This allows passing a complete cloud-config file for advanced provisioning.
+Specify a user-data file to use instead of the generated cloud configuration.
 Requires
 .Fl C .
+Choose either
+.Fl u
+or
+.Fl k .
+Include any required public keys and authentication settings in the supplied
+user-data file.
 .It Fl n Ar netconfig
 Specify network configuration for cloud-init.
 Requires
 .Fl C .
+Use a quoted list of semicolon-separated key=value pairs.
+Supported keys are
+.Sy interface ,
+.Sy hostname ,
+.Sy ip ,
+.Sy gateway4 ,
+.Sy gateway6 ,
+.Sy nameservers ,
+and
+.Sy searchdomains .
+Addresses in
+.Sy ip
+use CIDR notation.
+Multiple addresses, nameservers, and search domains are comma-separated.
+For SLIRP, a static IPv4 address uses the 10.0.2.0/24 network with gateway
+10.0.2.2 and matching forwarding destinations.
 .El
-.It Cm destroy Ar name
+.It Cm destroy Op Fl f Ar name
 Removes the specified virtual machine from the system, deleting all associated
 disk images & configuration.
 .It Xo
@@ -1052,9 +1146,10 @@ Using the
 .Ar -v
 option displays additional information about each virtual machine.
 .Pp
-If the
-.Ar -r
-option is specified, only running guests are listed.
+The
+.Fl r
+option excludes stopped and suspended guests.
+Transitional and locked guest states can still appear.
 .Pp
 If the
 .Ar -t
@@ -1065,15 +1160,38 @@ is specified, only guests with the specified tag are listed.
 .Fl a
 includes addresses matched to the virtual NIC MAC in the host ARP and NDP
 caches or a current dnsmasq lease, plus configured guest connection settings.
+The
+.Sy IP
+and
+.Sy IP_SOURCE
+columns report reachable address metadata and its origin.
+For locally running SLIRP guests, the
+.Sy SSH_HOST ,
+.Sy SSH_PORT ,
+.Sy RDP_HOST ,
+.Sy RDP_PORT ,
+.Sy VNC_HOST ,
+and
+.Sy VNC_PORT
+columns describe explicit forwards of the corresponding guest service ports.
+The existing
+.Sy VNC
+column describes the bhyve graphical console.
 .Fl T
 prints escaped tab-separated records and
 .Fl J
 prints a JSON array whose members use the same column names and string values.
+Structured records also include
+.Sy ZFS
+and
+.Sy SUSPEND
+capability fields.
 .It Cm doctor Op Fl TJ
 Report firmware, kernel modules, IOMMU, storage, networking, optional
 dependencies, and guest configuration checks.
 The report can run before normal VM initialization.
 Each row indicates OK, INFO, WARN or ERROR.
+Inspect the status fields as well as the command exit status.
 .It Cm limits Op Fl TJ
 Report host architecture, logical CPUs, physical RAM, SLIRP availability,
 and the maximum number of vCPUs per VM when available from the VMM.
@@ -1109,15 +1227,16 @@ lower scheduling priority and configured RCTL caps.
 Observe a one-second interval of host CPU counters, memory, guest process
 metrics, host tap activity and supported ZFS and GPU statistics.
 .It Cm perf monitor Op Fl J Op Fl i Ar seconds Op Fl n Ar count Op Ar guest
-Repeat passive monitoring.
+Repeat passive monitoring with a 1 to 60 second delay between samples
+(default two seconds), optionally limited to 1 to 3600 samples.
 With
 .Fl J
 one complete JSON table is emitted on each line.
-.It Cm perf benchmark Op Fl J Op Fl n Ar samples Op Fl s Ar label Ar guest
+.It Cm perf benchmark Op Fl TJ Op Fl n Ar samples Op Fl s Ar label Ar guest
 Capture between one and sixty passive samples of the workload and save
 means and nearest-rank percentiles to
 .Pa $vm_dir/.config/performance/ Ns Ar guest .
-The default report label is
+The default sample count is five and the default report label is
 .Sy latest .
 .It Cm perf compare Op Fl TJ Ar guest Op Ar before after
 Compare available metrics in saved reports, including percentage changes.
@@ -1140,7 +1259,7 @@ Configure an existing NIC or add a secondary virtio-net or e1000 adapter.
 Power off the guest and discard suspended state before changing hardware.
 An explicit virtio-net MTU must match a supported backend path.
 Use the SLIRP form to configure NAT and explicit port forwards.
-.It Cm perf jail-limits Op Fl J Ar jail
+.It Cm perf jail-limits Op Fl TJ Ar jail
 List RCTL rules for a running service jail.
 .It Cm perf jail-limit Ar jail resource limit|off
 Replace a live jail resource cap.
@@ -1167,8 +1286,16 @@ is removed after the test.
 .It Cm perf bases Op Fl TJ
 List verified ZFS cloud-image base snapshots and their dependent clones.
 .It Cm watch Op Fl vjq Op Fl i Ar seconds Op Fl n Ar count
-Emit complete JSON objects on state changes, with filesystem notifications
-and periodic reconciliation.
+Emit one complete JSON object per line on state changes, with filesystem
+notifications and periodic reconciliation.
+Each object contains arrays named
+.Sy guests ,
+.Sy profile ,
+and
+.Sy jails .
+The interval defaults to 15 seconds and ranges from 1 to 60.
+The optional observation count ranges from 1 to 3600.
+Unchanged observations are suppressed.
 Use
 .Fl n Ar 1
 for one batched guest and profile snapshot.
@@ -1181,13 +1308,18 @@ terminates the watcher when the client closes its input pipe.
 .It Cm inventory Op Cm --list | Cm --host Ar guest
 Generate Ansible dynamic inventory JSON from guest names, known IP addresses,
 SSH users, and tags.
-Guests with an address appear in the
+Guests with a configured or discovered address, or a locally running
+SLIRP SSH forward, appear in the
 .Sy vm_bhyve
 group and in groups beginning with
 .Sy tag_ .
 The installed
 .Pa vm-bhyve-inventory
 script implements the Ansible inventory script protocol.
+For a forwarded SSH endpoint, inventory includes
+.Sy ansible_host
+and a numeric
+.Sy ansible_port .
 .It Cm info Op Ar name Op Ar ...
 Shows detailed information about the specified virtual machine(s).
 If no names are given, information for all virtual machines is displayed.
@@ -1250,12 +1382,9 @@ Use the
 .Ar console
 subcommand to connect to it if required.
 .Pp
-For each network adapter specified in the guest configuration, a
-.Xr tap 4
-interface will be created.
-If possible, the tap interface will be attached to the relevant
-.Xr bridge 4
-interface, based on the virtual switch specified in the guest configuration.
+For each switch-backed NIC, the selected switch backend provisions the
+appropriate host networking device.
+A SLIRP NIC instead uses the native bhyve user-mode network backend.
 .Pp
 If the
 .Ar -f
@@ -1314,11 +1443,14 @@ subcommand.
 It will automatically detect whether the virtual machine is suspended and
 resume it.
 .Pp
-This feature is still experimental as of September 2025 and requires the
-.Fx FreeBSD
-kernel and userland to be rebuilt with
-.Dv BHYVE_SNAPSHOT
-option.
+Suspend requires compatible bhyve userland and kernel support for
+.Dv BHYVE_SNAPSHOT .
+Enable it in the global configuration with
+.Ic vm set suspend=yes .
+Check the
+.Sy SUSPEND
+field in structured guest output.
+Individual device types may also restrict suspend support.
 .It Xo
 .Cm discard
 .Op Fl f
@@ -1554,6 +1686,12 @@ validates guest names and the handoff list.
 .Cm plan
 reports guest and jail transitions, handoffs, restored devices, resource
 estimates, snapshots, hooks and preflight results without changing VM state.
+Inspect the validation row for
+.Sy Ready
+or
+.Sy Blocked
+and any capacity warnings.
+The report may succeed even when validation is blocked.
 .Cm apply
 is the switch: it snapshots the affected guests when they live on ZFS,
 stops the guests named in
@@ -1570,8 +1708,14 @@ afterwards.
 .Cm status
 prints the profile last applied on this boot and reports when live state
 has drifted.
-Transitions are serialized, and failures attempt to restore
-the previous guest and device state.
+Transitions are serialized, and preflight is repeated before applying.
+Snapshots requested by a profile are created before guest shutdown and
+may reflect in-flight guest writes.
+Failed transitions attempt to restore previous guest and jail state and
+driver assignments.
+Use
+.Cm status
+and the operation output to inspect incomplete recovery.
 The profile settings
 .Sy start_timeout
 and
@@ -1600,24 +1744,44 @@ Every handed-off device must also be a
 .Sy passthru
 line on a guest the profile starts.
 .Pp
-The intended gaming switch is a compositor hotkey that runs
-.Cm profile apply gaming ,
-and another that runs
-.Cm profile apply desktop .
-The guest's picture comes from the GPU's own outputs.
+The gaming profile can be previewed and applied from Plasma or the CLI.
+Use the dedicated GPU's physical outputs or Sunshine in the guest with a
+Moonlight client on the host.
 .Sy display_hook
-is a shell command for a monitor input change.
-It is not a frame-copying display path.
-Low-latency input is a whole USB controller in the handoff list.
-Per-device USB passthrough, a virtio HID fast path, Looking Glass, and a
-mediated GPU are not provided by this tool.
+can run a host shell command for a monitor input change.
+The supported direct USB input path passes a whole controller to the guest.
 .It Cm os Op Cm list Op Fl TJ
 .It Cm os Cm versions Op Fl TJ Op Fl R
-.It Cm os Cm latest
+.It Cm os Cm latest Op Fl TJ Op Fl R
 .It Cm os Cm show Ar name
 .It Cm os Cm fetch Ar name
-.It Cm os Cm install Op Fl c Ar vCPUs Op Fl m Ar memory Op Fl s Ar disk-size Op Fl d Ar datastore Op Fl F Op Fl P Ar preset Op Fl b Cm slirp Op Fl H Ar rules Op Fl k Ar public-key Ar name Op Ar guest
-.It Cm os Cm deploy Op Fl c Ar vCPUs Op Fl m Ar memory Op Fl s Ar disk-size Op Fl d Ar datastore Op Fl FL Op Fl P Ar preset Op Fl b Cm slirp Op Fl H Ar rules Op Fl n Ar netconfig Op Fl N Fl k Ar public-key Ar name guest
+.It Xo
+.Cm os Cm install
+.Op Fl c Ar vCPUs
+.Op Fl m Ar memory
+.Op Fl s Ar disk-size
+.Op Fl d Ar datastore | Fl F
+.Op Fl P Ar preset
+.Op Fl b Cm slirp Op Fl H Ar rules
+.Op Fl k Ar public-key
+.Op Fl n Ar netconfig
+.Op Fl NL
+.Ar name Op Ar guest
+.Xc
+.It Xo
+.Cm os Cm deploy
+.Op Fl c Ar vCPUs
+.Op Fl m Ar memory
+.Op Fl s Ar disk-size
+.Op Fl d Ar datastore | Fl F
+.Op Fl P Ar preset
+.Op Fl L
+.Op Fl b Cm slirp Op Fl H Ar rules
+.Op Fl n Ar netconfig
+.Op Fl N
+.Fl k Ar public-key
+.Ar name guest
+.Xc
 .It Cm os Cm menu
 List guest operating systems, ask each upstream for the current image,
 and download it into the ISO store.
@@ -1640,7 +1804,11 @@ is required for custom images without a checksum source.
 creates the guest when it does not exist and then boots the installer.
 The resource, datastore, storage preset and backend options apply to new
 installer guests as well as cloud deployments.
+An existing stopped guest can boot an installer using its configured hardware.
+Provisioning overrides require an unused guest name.
 The catalog filters entries by host architecture.
+With an explicit cloud disk entry, install accepts the cloud deployment
+options.
 .Cm deploy
 selects a compatible Debian, Ubuntu,
 .Fx ,
@@ -1660,6 +1828,15 @@ reuses a checksum-verified ZFS base snapshot for compatible file-backed
 cloud disks.
 Linked guests receive separate UUIDs, MAC addresses and
 cloud-init seeds.
+Choose
+.Fl F
+or
+.Fl d ,
+and select
+.Fl N
+or
+.Fl L
+only for cloud deployments.
 .Fl b Cm slirp
 provides NAT, DHCP and DNS without a switch, and
 .Fl H
@@ -1693,7 +1870,7 @@ The built-in catalog is read
 on each run, so an update of this tool can change an upstream address.
 The override file keeps the keys you set.
 .Pp
-The built-in names are
+The built-in amd64 installer names are
 .Cm freebsd ,
 .Cm openbsd ,
 .Cm netbsd ,
@@ -1711,8 +1888,28 @@ The built-in names are
 .Cm opensuse ,
 and
 .Cm opensuse-leap .
-Each of those names asks its upstream for the current release, apart from
-.Cm windows11 .
+The installer resolvers select upstream media, with Windows media supplied
+manually.
+The built-in amd64 cloud IDs are
+.Cm debian-cloud ,
+.Cm ubuntu-cloud ,
+and
+.Cm freebsd-cloud .
+On arm64, use
+.Cm debian-arm64 ,
+.Cm ubuntu-arm64 ,
+and
+.Cm freebsd-cloud-arm64 .
+The
+.Cm os deploy
+short names
+.Cm debian ,
+.Cm ubuntu ,
+and
+.Cm freebsd
+select a compatible disk image for the host.
+.Cm os list
+shows the current local catalog.
 The sample templates
 .Pa legacy-alpine ,
 .Pa legacy-debian ,
@@ -1735,11 +1932,9 @@ updates Vulkan on the
 .Fx
 host.
 This catalog fetches installer and cloud disk images.
-A newer ISO leaves
-.Fx
-PCI passthrough gaps in place, including
-No Snoop, the hypervisor CPUID check, the Blackwell GSP reboot hang, and
-FLR timing.
+Physical GPU, reset, VR, and guest-driver compatibility depend on host
+bhyve, firmware, and hardware.
+The GPU template notes describe platform-specific compatibility issues.
 .Pp
 Windows 11 is listed with the version named on Microsoft's download page.
 The image is saved by hand.
@@ -1754,8 +1949,7 @@ Install
 before starting that guest.
 Secure Boot keys are the ones shipped in the bhyve UEFI firmware.
 This tool does not enroll Microsoft keys.
-Tails in a guest is visible to the host.
-The amnesic path is a USB stick.
+Tails in a virtual machine remains visible to the host.
 .It Cm clone Ar name[@snapshot] Ar new-name
 Create a linked ZFS clone of the virtual machine
 .Pa name ,
@@ -1771,15 +1965,20 @@ make sure the snapshot exists for the guest and any child ZVOLs, otherwise the
 clone will fail.
 .Pp
 The clone receives its own virtual MAC addresses and UUID.
-For cloud-init guests, the seed is regenerated with a new instance ID.
+For cloud-init guests, the seed is regenerated with a new instance ID
+and the old generated network configuration is removed.
+Configured guest IP metadata and SLIRP forwarding rules are cleared from
+the clone.
+Configure new addresses and unique forwarded ports before its first start.
 Review static networking and application identity inside a cloned guest before
 putting both copies on the same network.
 .It Xo
 .Cm snapshot
+.Op Cm create
 .Op Fl f
 .Ar name|name@snapshot
 .Xc
-Create a snapshot of the names virtual machine.
+Create a snapshot of the named virtual machine.
 This subcommand is only supported with ZFS and will take a snapshot of the guest
 dataset and any descendant ZVOL devices.
 .Pp
@@ -1794,6 +1993,9 @@ By default the guest must be stopped to use this command, although you can
 force a snapshot of a running guest by using the
 .Fl f
 option.
+An active-guest snapshot is a crash-consistent disk and configuration
+checkpoint.
+Quiesce workloads or stop the guest for a clean application recovery point.
 .It Cm snapshot list Op Fl TJ Op Ar guest
 List recursive guest restore points, including creation time (Unix seconds),
 space usage and referenced bytes, dependent clones, and holds.
@@ -1821,18 +2023,14 @@ the automatic retention namespace.
 Rollback the guest to the specified snapshot.
 This will roll back the guest dataset and all descendant ZVOL devices.
 .Pp
-Normally, ZFS will only allow you to roll back to the most recent snapshot.
-If the snapshot given is not the most recent, ZFS will produce a warning
-detailing that you need to use the
+Rollback restores guest disk and configuration state from the specified
+snapshot.
+Review newer snapshots using
+.Cm snapshot list .
+To restore an older snapshot,
 .Fl r
-option to remove the more recent snapshots.
-It will also produce a list of the snapshots that will be destroyed if you use
-this option.
-The
-.Fl r
-option can be passed directly into
-.Nm
-.Cm rollback
+allows removal of newer snapshots as required by ZFS, subject to hold and
+clone dependencies.
 .Pp
 The guest must be stopped and any saved execution state must be discarded
 before rollback.
@@ -1849,7 +2047,15 @@ SSH requires batch-mode authentication and permission to receive datasets and
 read snapshot GUIDs.
 The destination receives the stream without mounting it.
 Both send and receive completion and the resulting remote GUID are checked.
+The receiver preserves an unmounted, read-only replica in the destination
+mount hierarchy.
+Encrypted sources use raw streams.
+Guests with external clone origins are replicated using independent
+filesystem and volume streams.
 Local backup snapshots are retained for subsequent incremental sends.
+Restore a received dataset through the appropriate ZFS send and receive
+procedure on a prepared host, verifying its GUIDs, devices, and guest
+configuration before starting it.
 .Fl c
 requests compressed send records and
 .Fl l
@@ -1864,14 +2070,18 @@ protect a transfer while releasing the global profile lock during network I/O.
 List configured and running native
 .Fx
 and Bastille jails and manage their lifecycle.
+Manage existing jail configurations.
 Native jails use the system jail service and Bastille jails use
 Bastille's lifecycle commands.
+Profiles may include service-jail start and stop lists.
+Live resource caps are available through
+.Cm perf jail-limit .
 A console starts an interactive shell in a
 running jail using
 .Xr jexec 8 .
 .It Xo
 .Cm migrate
-.Op Fl s12t
+.Op Fl n12tx
 .Op Fl r Ar name
 .Op Fl i Ar snapshot
 .Op Fl d Ar datastore
@@ -1897,8 +2107,10 @@ final incremental snapshot can be sent.
 Allows the remote guest to be given a different name to the source.
 .It Fl d Ar datastore
 Specify the datastore to store the guest on the destination host.
-.It Fl s
-Start the guest on the remote host once migration is complete.
+.It Fl n
+Leave the guest stopped on the remote host.
+By default a previously running source guest is started remotely when
+migration completes.
 .It Fl 1
 Run only the first stage of migration.
 This will take a full snapshot of the local guest and send it to the destination
@@ -1954,7 +2166,7 @@ List tags attached to the specified virtual machine.
 .It Xo
 .Cm iso
 .Op Fl 46
-.Op Ar -d datastore
+.Op Fl d Ar datastore
 .Op Ar url
 .Xc
 List all the ISO files currently stored in the
@@ -1981,7 +2193,7 @@ option to specify the IP address family for downloads.
 .It Xo
 .Cm img
 .Op Fl 46
-.Op Ar -d datastore
+.Op Fl d Ar datastore
 .Op Ar url
 .Xc
 List all the cloud-init images currently stored in the
@@ -2073,8 +2285,74 @@ Space-separated paths to dnsmasq-format DHCP lease files for guest address
 discovery.
 Defaults to
 .Pa /var/db/dnsmasq.leases .
+.It compress , decompress
+Commands used for creating and extracting packaged ZFS guest images.
+The default pair is
+.Ic xz -T0
+and
+.Ic xz -d .
+.It suspend
+Enable guest execution-state suspend support (default no).
+Requires compatible bhyve kernel and userland.
 .El
 .\" ============ CONFIGURATION FORMAT ===========
+.Sh PROFILE CONFIGURATION
+Workspace profiles are RC-style files in
+.Pa $vm_dir/.config/profiles/ .
+Names used in guest and jail lists are space-separated.
+A profile can include the following settings:
+.Bl -tag -width 22n
+.It description
+Human-readable description.
+.It start , stop
+Guests to start or stop.
+.It handoff
+PCI bus/slot/function values to transfer to ppt for guests in the start set.
+.It jail_start , jail_stop
+Configured native or Bastille jails to start or stop.
+.It snapshot
+Create recursive guest snapshots before switching.
+Defaults to yes.
+Set to no for profiles including directory-backed guests.
+.It bootenv
+Create a host ZFS boot environment (default no).
+.It allow_console
+Permit a deliberately configured console GPU handoff (default no).
+.It start_timeout , stop_timeout
+Seconds to verify guest start or wait for shutdown, from 1 to 600.
+Defaults are 30 and 45 respectively.
+.It force_poweroff
+Allow forced shutdown after a timeout (default no).
+.It pre_hook
+Trusted host shell command run before target guests start.
+A failure aborts the transition.
+.It display_hook , post_hook
+Trusted host shell commands run after guest state verification.
+Failures are reported in the operation output.
+.It perf_reserve_cores
+Physical CPU groups reserved from managed guest affinity (default one).
+.It perf_reserve_memory
+Memory headroom reserved for the host (default 2G).
+.It perf_background
+Background guest names.
+.It perf_background_cores
+Physical core groups assigned to the background pool
+(default one when background guests are named).
+.It perf_background_cpu
+CPU limit in percent of one logical CPU (default 100).
+.It perf_background_readbps , perf_background_writebps
+Optional read and write bandwidth limits in bytes per second.
+.It perf_backup_rate
+Optional default backup rate for the active profile.
+Requires mbuffer when set.
+.El
+.Pp
+Use
+.Cm profile plan
+to validate the proposed transition and
+.Cm perf plan
+to preview generated CPU and memory settings.
+Profile hooks execute as the administrative account invoking the transition.
 .Sh GUEST CONFIGURATION FORMAT
 Each virtual machine has a configuration file that specifies the hardware
 configuration.
@@ -2096,19 +2374,25 @@ Default SSH user used by the Plasma manager and Ansible inventory.
 Application name configured in the guest's Sunshine server for the Plasma
 Moonlight client.
 Defaults to Desktop.
+.It tags
+Space-separated guest tags used for listing and Ansible inventory.
+Use the
+.Cm tags
+commands to add, remove, list, or find tags.
 .It snapshot_keep
 Number of automatic guest snapshots retained by
 .Cm vm snapshot auto .
 Defaults to seven.
 .It loader
 This option sets the loader to use for a guest and must be specified.
-The valid options are
+The supported loader choices include
 .Sy bhyveload ,
 .Sy grub ,
 .Sy uefi ,
+.Sy uefi-devel ,
 .Sy uefi-csm ,
 .Sy uefi-custom ,
-or
+and
 .Sy uboot .
 .Pp
 The valid values depend on the host architecture.
@@ -2131,11 +2415,31 @@ Setting this option to a true value allows the persistent storage of UEFI
 variables.
 This may be required for some guests that install boot firmware to
 a non-standard location and rely on UEFI variables to locate it.
-The version of
-.Sy uefi-firmware
-installed must provide the template data file, and support also needs to be
-present in
-.Sy bhyve
+The installed firmware must provide the appropriate code image and
+variables template.
+The guest's persistent variable store is
+.Pa uefi-vars.fd .
+.It tpm
+Set to
+.Sy swtpm
+for a guest software TPM 2.0, or
+.Sy no
+(the default).
+The guest must use UEFI with
+.Sy uefi_vars="yes" ,
+and swtpm must be installed on the host.
+Persistent TPM state is kept in the guest's
+.Pa swtpm/
+directory.
+.It cpu
+Number of virtual CPUs.
+Use a positive integer within bhyve's topology range and the host VMM limit.
+Use
+.Cm limits
+to inspect the currently reported maximum per guest.
+The host may expose it through
+.Va hw.vmm.maxcpu .
+The existing native bhyve topology syntax is also supported.
 .It bhyveload_loader
 This option allows a custom path to be used for the loader inside the guest.
 Passed to
@@ -2171,6 +2475,13 @@ On older systems, there are
 sysctl variables available to configure these settings globally.
 .It cpu_cores
 The number of cores to create per CPU socket.
+The value
+.Sy auto
+derives the count from
+.Sy cpu
+divided by the number of sockets and threads.
+This is used by the larger Windows and GPU templates to retain a single
+virtual socket when overriding the vCPU count.
 .It cpu_threads
 The number of threads to create per CPU core.
 .It memory
@@ -2194,9 +2505,19 @@ Preferred host NUMA memory domain for the selected CPU mapping or pool.
 The process receives a cpuset preferred-domain allocation policy.
 .It perf_reserve_memory
 Additional host memory headroom checked before the guest starts.
+.It perf_background_priority
+Generated process scheduling niceness for a background guest.
+.It perf_background_cpu
+Generated RCTL CPU limit as a percentage of one logical CPU.
+.It perf_background_readbps
+Generated RCTL read bandwidth limit in bytes per second.
+.It perf_background_writebps
+Generated RCTL write bandwidth limit in bytes per second.
 .It wired_memory
 Set this to yes in order to have the requested amount of memory wired to the
 guest.
+PCI passthrough also requires wired memory.
+The requested wired memory cannot exceed physical host RAM.
 .It hostbridge
 This option allows you to specify the type of hostbridge used for the guest
 hardware.
@@ -2271,8 +2592,43 @@ and
 values, replacing
 .Sy X
 with the next available integer.
+.It network0_backend
+The NIC backend.
+The default
+.Sy tap
+uses the configured virtual switch or existing host device.
+Set
+.Sy slirp
+for user-mode NAT.
+SLIRP requires the NAT-capable bhyve helper and libslirp (normally
+.Fx 15.1
+or later).
+Clear the NIC's switch, custom device, interface name, VLAN, and span
+settings when choosing SLIRP.
+.It network0_slirp_open
+Set to
+.Sy yes
+(the default) to permit outbound SLIRP connectivity, or
+.Sy no
+for restricted forwarding-only use.
+.It network0_slirp_hostfwd
+SLIRP forwarding rules for TCP or UDP over IPv4.
+Each rule has the form
+.Ar proto:hostaddr:hostport-guestaddr:guestport .
+Use a loopback host address for host-local access, a specific host address
+for the intended interface, or an empty address to bind all IPv4 interfaces.
+An empty guest address uses the default DHCP address 10.0.2.15.
+Ports range from 1 to 65535.
+Separate rules with semicolons or spaces in a quoted value.
+For example:
+.Bd -literal -offset indent
+network0_slirp_hostfwd="tcp:127.0.0.1:2222-:22"
+.Ed
 .It network0_mtu
 Explicit virtio-net MTU in bytes, from 1280 to 9000.
+For SLIRP, the legacy
+.Sy network0_slirp_mtu
+alias is also accepted.
 Tap and bridge
 provisioning validates an explicit MTU against the configured switch.
 Use a 1500-byte MTU for VALE or netgraph configurations managed by this tool.
@@ -2300,17 +2656,23 @@ This may be an issue in more advanced configurations where you want to
 pre-configure the networking manually in a way unsupported by vm-bhyve.
 This option allows you to instruct vm-bhyve to use an existing network device
 for this virtual interface, rather than creating one dynamically.
+.It network0_name
+Optional host interface name for an automatically created TAP.
 .It network0_mac
-This option allows you to specify a mac address to use for this interface.
-If not provided,
-.Xr bhyve 8
-will generate a mac address.
+Fixed MAC address for the virtual interface.
+New guests are provisioned with a generated stable MAC.
+A TAP-backed interface without an explicit MAC uses bhyve's default runtime
+generation.
 .It network0_span
 Set this option to
 .Sy yes
 to instruct vm-bhyve to add the virtual network interface to the switch as a
 span port on the bridge.
 The default is to add the port to the switch as an ordinary bridge member.
+.It network0_vlan_untagged
+Untagged VLAN configuration for a VLAN-filtering switch.
+.It network0_vlan_tagged
+Comma-separated tagged VLAN IDs or ranges for a VLAN-filtering switch.
 .It disk0_type
 The emulation type for the first virtual disk.
 At least one virtual disk is required.
@@ -2427,6 +2789,12 @@ to configure
 to ignore accesses to unimplemented model specific registers.
 This is commonly required on AMD processors, although is enabled by default for
 UEFI guests.
+.It start_slot
+First guest PCI slot used for automatic device allocation (default 4).
+.It install_slot
+PCI slot used for the installation device (default 3).
+PCI slot values range from 0 to 31.
+The generated layout is checked for invalid or conflicting addresses.
 .It bhyve_options
 Specify any additional command line arguments to pass to the bhyve command.
 This allows the use of options such as cpu pinning or debug that are not
@@ -2489,8 +2857,8 @@ default of
 .Sy grub.cfg .
 .It passthruX
 Specify a device to pass through to the guest.
-You will need to reserve the device first so that is it claimed by the ppt
-driver on boot.
+Reserve the device with ppt at host boot or use a validated workspace
+profile handoff.
 .Pp
 Once the device is successfully reserved, you can add it to the guest by adding
 .Sy passthruX="1/2/3"
@@ -2502,6 +2870,13 @@ is the Base/Slot/Function of the device.
 If you are passing through multiple functions on the same device, make sure
 they are specified together in the configuration file in the
 same sequence as the original device.
+An optional suffix after
+.Sq =
+specifies the guest PCI address, such as
+.Sy 1/0/0=6:0 .
+On amd64 a bus can be specified using
+.Ar bus:slot:function .
+All device locations must have unique valid PCI addresses.
 .Pp
 Please see
 .Lk https://wiki.freebsd.org/bhyve/pci_passthru
@@ -2578,6 +2953,10 @@ By default the graphical VNC console listens on
 .Sy 127.0.0.1 .
 Use this option to specify a different listening address when remote
 connections are intended.
+.It vnc_password
+Optional password for the graphical console.
+Use loopback binding or appropriately protected remote access for the
+bhyve VNC console.
 .It graphics_res
 Specify the resolution of the graphical console in
 .Pa WxH
@@ -2704,9 +3083,9 @@ settings, requires
 .Xr rctl 8
 to be enabled in your kernel.
 .It limit_rbps
-Limit guest disk read throughput to the specified bits per second.
+Limit guest disk read throughput to the specified bytes per second.
 .It limit_wbps
-Limit guest disk write throughput to the specified bits per second.
+Limit guest disk write throughput to the specified bytes per second.
 .It limit_riops
 Limit guest disk read iops to the specified number of operations per second.
 .It limit_wiops
@@ -2730,13 +3109,11 @@ Limit guest disk write iops to the specified number of operations per second.
 .Xr zfs 8
 .\" ============ BUGS =============
 .Sh KNOWN BUGS
-If a guest is renamed, and then cloned using a snapshot taken before the
-rename, vm-bhyve is unable to find the guest configuration file.
-This is because the configuration file in the snapshot still refers to the old
-guest name.
-In this circumstance, vm-bhyve will output an error during cloning detailing
-that the configuration file in the new guest will need to be renamed and
-updated manually.
+When a guest is renamed, older snapshots may contain a configuration file
+named after the former guest.
+Cloning such a snapshot can fail because the expected configuration is absent.
+Use a fresh snapshot after renaming, or recover an older snapshot into a
+separate staging dataset and review its configuration.
 .Pp
 On some systems it has been observed that bridging can cause interfaces to go
 down for up to 10 seconds, which is enough to stall ssh sessions.
@@ -2745,8 +3122,9 @@ stopped.
 Once there are at least 2 interfaces bridged (one real interface and a tap
 interface), further guests can be started/stopped without issue.
 .Pp
-Please report all bugs/issues/feature requests to the GitHub project at
-.Lk https://github.com/freebsd/vm-bhyve
+Report issues with the fork to its repository.
+For upstream issues, see
+.Lk https://github.com/freebsd/vm-bhyve .
 .\" ============ AUTHOR =============
 .Sh AUTHORS
 .An Matt Churchyard Aq Mt churchers@gmail.com
