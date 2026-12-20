@@ -58,6 +58,33 @@ eq(mod.valid_name(""), False, "empty")
 eq(mod.valid_name("-bad"), False, "leading hyphen")
 eq(mod.valid_name("has space"), False, "space")
 
+eq(mod.state_kind("Running"), "running", "running kind")
+eq(mod.state_kind("Stopped"), "stopped", "stopped kind")
+eq(mod.state_kind("Suspended"), "suspended", "suspended kind")
+eq(mod.state_kind("Locked (other)"), "locked", "locked kind")
+eq(mod.state_kind(""), "other", "empty kind")
+eq(mod.row_visible(["cachyos", "Stopped"], ""), True, "empty filter")
+eq(mod.row_visible(["cachyos", "Stopped"], "fed"), False, "miss filter")
+eq(mod.row_visible(["cachyos", "Stopped"], "STOP"), True, "filter case")
+eq(mod.valid_snap("before-game"), True, "snap ok")
+eq(mod.valid_snap(""), False, "snap empty")
+eq(mod.valid_snap("bad name"), False, "snap space")
+stopped = mod.guest_actions("Stopped", True)
+eq(stopped["start"], True, "stopped can start")
+eq(stopped["stop"], False, "stopped cannot stop")
+eq(stopped["poweroff"], True, "stopped can power off")
+running = mod.guest_actions("Running", True)
+eq(running["start"], False, "running stays up")
+eq(running["stop"], True, "running can stop")
+eq(running["reset"], True, "running can reset")
+eq(mod.guest_actions("", False)["destroy"], False, "no selection")
+eq(
+    mod.columns_for([{"NAME": "a", "STATE": "Stopped", "EXTRA": "x"}], ["STATE", "NAME"]),
+    ["STATE", "NAME", "EXTRA"],
+    "column order",
+)
+eq(mod.columns_for([], ["NAME"]), ["NAME"], "empty columns")
+
 os.environ["VM_PLASMA_VM"] = "/usr/local/sbin/vm"
 os.environ["VM_PLASMA_ELEVATE"] = "none"
 eq(mod.command_argv(["list"]), ["/usr/local/sbin/vm", "list"], "direct")
@@ -98,8 +125,33 @@ for path in (
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["VM_PLASMA_ELEVATE"] = "none"
-os.environ["VM_PLASMA_VM"] = "/bin/true"
-from PySide6.QtWidgets import QApplication
+fake = "/tmp/plasma-vm-fake.sh"
+open(fake, "w", encoding="utf-8").write(
+    "#!/bin/sh\n"
+    "case \"$1\" in\n"
+    "list)\n"
+    "  printf '%s\\n' \\\n"
+    "    'NAME     DATASTORE  LOADER  CPU  MEMORY  VNC  AUTO  STATE    TAGS' \\\n"
+    "    'cachyos  default    uefi    4    8G      -    No    Stopped  games' \\\n"
+    "    'myguest  default    uefi    2    2G      -    Yes   Running  dev'\n"
+    "  ;;\n"
+    "profile)\n"
+    "  if [ \"$2\" = status ]; then echo desktop; exit 0; fi\n"
+    "  printf '%s\\n' 'PROFILE          DESCRIPTION' \\\n"
+    "    'desktop          Native desktop' \\\n"
+    "    'gaming           Gaming and VR'\n"
+    "  ;;\n"
+    "os)\n"
+    "  printf '%s\\n' \\\n"
+    "    'NAME               TEMPLATE           DISK     DESCRIPTION' \\\n"
+    "    'freebsd            freebsd            32G      FreeBSD RELEASE installer'\n"
+    "  ;;\n"
+    "esac\n"
+    "exit 0\n"
+)
+os.chmod(fake, 0o755)
+os.environ["VM_PLASMA_VM"] = fake
+from PySide6.QtWidgets import QApplication, QPushButton
 import plasma_window
 
 app = QApplication([])
@@ -107,5 +159,53 @@ window = plasma_window.MainWindow()
 eq(window.windowTitle(), "vm-bhyve", "title")
 if window.tray is None:
     fail("tray icon")
+eq(window.nav.count(), 5, "nav pages")
+if window.search is None:
+    fail("search")
+if "sh4un" in plasma_window.ABOUT_HTML:
+    fail("about names sh4un")
+
+import time
+
+deadline = time.time() + 5
+while time.time() < deadline:
+    app.processEvents()
+    if (
+        window.guests.rowCount() == 2
+        and window.profiles.rowCount() == 2
+        and window.catalog.rowCount() == 1
+        and not window._busy
+        and not window._queue
+    ):
+        break
+    time.sleep(0.01)
+else:
+    fail(
+        "window did not load lists: guests={0} profiles={1} catalog={2} status={3} log={4}".format(
+            window.guests.rowCount(),
+            window.profiles.rowCount(),
+            window.catalog.rowCount(),
+            window._status.text(),
+            window.log.toPlainText()[-400:],
+        )
+    )
+
+eq(window._summary.text(), "1 running · 2 guests", "summary")
+eq(window.profile_label.text(), "desktop", "active profile")
+labels = [button.text() for button in window.findChildren(QPushButton)]
+if "Desktop" not in labels or "Gaming" not in labels:
+    fail("quick profiles missing: " + " ".join(labels))
+window.guests.selectRow(0)
 app.processEvents()
+eq(window._controls["start"]["button"].isEnabled(), True, "stopped start")
+eq(window._controls["stop"]["button"].isEnabled(), False, "stopped stop")
+window.guests.selectRow(1)
+app.processEvents()
+eq(window._controls["start"]["button"].isEnabled(), False, "running start")
+eq(window._controls["stop"]["button"].isEnabled(), True, "running stop")
+eq(window._controls["destroy"]["action"].isEnabled(), True, "destroy action")
+window.search.setText("cachy")
+eq(window.guests.isRowHidden(0), False, "filter keeps cachyos")
+eq(window.guests.isRowHidden(1), True, "filter hides myguest")
+os.remove(fake)
 print("plasma-ui: ok")

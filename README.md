@@ -4,7 +4,7 @@ Management system for FreeBSD bhyve virtual machines.
 
 ### What's new on this fork
 
-* **KDE Plasma menu and system tray.** `make install` adds the application menu entry and starts the tray icon at login. The window lists guests, applies a workspace profile, and shows the install catalog. See [KDE Plasma](#kde-plasma).
+* **KDE Plasma menu and system tray.** `make install` adds the application menu entry and starts the tray icon at login. The window starts and stops guests, applies a profile, searches each list, and shows details for the selected guest. See [KDE Plasma](#kde-plasma).
 * **Guest install catalog.** FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, Ubuntu, CachyOS, Arch, Fedora, Bazzite, Bazzite NVIDIA, Tails, Windows 11, and openSUSE. `vm os versions` reads the current image from each upstream.
 * **Workspace profiles.** `vm profile apply gaming` hands an NVIDIA GPU and a whole USB controller to a Linux guest and gives them back on the way out. The picture comes from the GPU's own outputs.
 * **Windows 11 TPM.** The windows11 template starts swtpm. The ISO is still saved by hand. Secure Boot keys are the ones in the bhyve UEFI firmware.
@@ -61,7 +61,7 @@ Some additional packages may be required in certain circumstances:
 
 Both desktop files set `OnlyShowIn=KDE`. Log out and back in once after install so Plasma reads the new files.
 
-The window lists guests, applies a workspace profile, shows the install catalog, and lists PCI devices. Closing the window leaves the tray icon running. Quit is on the tray menu.
+The window is the daily manager. Guests can be started, stopped, restarted, suspended, snapshotted, and opened in a console. Search filters the page you are on. Selecting a guest or a profile shows its details. The catalog fetches and installs images. Devices shows PCI ownership and the IOMMU groups. The tray can open the window, refresh, or apply the desktop or gaming profile. Closing the window leaves the tray icon running. Quit is on the tray menu.
 
 The tray runs as the desktop user and calls `doas -n vm`. Give that user permission to run vm:
 

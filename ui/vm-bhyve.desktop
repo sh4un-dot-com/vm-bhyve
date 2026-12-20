@@ -2,7 +2,7 @@
 Type=Application
 Name=vm-bhyve
 GenericName=bhyve guests
-Comment=Manage bhyve guests, workspace profiles, and install images
+Comment=Manage bhyve guests, profiles, devices, and install images
 Exec=vm-bhyve-plasma
 Icon=vm-bhyve
 Terminal=false

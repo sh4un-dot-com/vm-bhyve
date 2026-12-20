@@ -51,6 +51,84 @@ def valid_name(value):
     return bool(value) and NAME_RE.match(value) is not None
 
 
+def state_kind(state):
+    """Group a vm list STATE cell for button rules and row color."""
+    text = (state or "").strip().lower()
+    if text.startswith("running"):
+        return "running"
+    if text.startswith("stopped"):
+        return "stopped"
+    if text.startswith("suspended"):
+        return "suspended"
+    if text.startswith("locked"):
+        return "locked"
+    return "other"
+
+
+def row_visible(values, query):
+    """True when a table row matches the filter. An empty filter matches all."""
+    needle = (query or "").strip().lower()
+    if not needle:
+        return True
+    return needle in " ".join(values).lower()
+
+
+SNAP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$")
+
+
+def valid_snap(value):
+    return bool(value) and SNAP_RE.match(value) is not None
+
+
+_GUEST_ACTIONS = (
+    "start",
+    "stop",
+    "restart",
+    "suspend",
+    "reset",
+    "poweroff",
+    "console",
+    "info",
+    "snapshot",
+    "rollback",
+    "destroy",
+)
+
+
+def guest_actions(state, selected=True):
+    """Which guest buttons apply. Power off stays available so a bootloader can be cleared."""
+    flags = {name: False for name in _GUEST_ACTIONS}
+    if not selected:
+        return flags
+    kind = state_kind(state)
+    running = kind == "running"
+    flags.update(
+        {
+            "start": kind in ("stopped", "suspended"),
+            "stop": running,
+            "restart": running,
+            "suspend": running,
+            "reset": running,
+            "poweroff": True,
+            "console": True,
+            "info": True,
+            "snapshot": True,
+            "rollback": True,
+            "destroy": True,
+        }
+    )
+    return flags
+
+
+def columns_for(rows, preferred):
+    """Header order. Known columns stay in front. Unexpected columns follow."""
+    if not rows:
+        return list(preferred)
+    present = [key for key in preferred if key in rows[0]]
+    extra = [key for key in rows[0] if key not in present]
+    return present + extra
+
+
 def command_argv(args):
     """Build a vm command. Root runs vm. Everyone else uses doas -n."""
     vm = os.environ.get("VM_PLASMA_VM", "vm")
