@@ -46,7 +46,7 @@ First public beta of the fork, following the upstream 1.7 release series and the
 ### Packaging, tests and documentation
 
 - Split core/UI installation targets, corrected staged installation and runtime prefix paths, packaged native locking/event helpers and removed tracked Python bytecode.
-- Expanded automated CI with Linux shell and offscreen Qt fixtures, FreeBSD 14/15 amd64 and FreeBSD 15 arm64 native test jobs, and staged installation/man-page checks.
+- Expanded automated CI with Linux shell and offscreen Qt fixtures, FreeBSD 14/15 amd64 and FreeBSD 15 arm64 native test jobs, and staged installation/man-page checks. Added manual workflow dispatch and the headless Qt runtime libraries required by the Linux runner.
 - Documented host setup and upgrades, provisioned catalog and template defaults, GPU handoff and recovery, SLIRP, performance measurements, automation output, backup and restore procedures. Aligned the installed manual and example configuration with the current implementation.
 - Added a documentation maintenance and verification workflow. See [development and validation](docs/development.md).
 
