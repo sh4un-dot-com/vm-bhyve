@@ -17,8 +17,6 @@ vm-bhyve manages bhyve guests through a shell-based command line and an optional
 
 ![Plasma guest manager displaying bridged and SLIRP guests, device state and graphical console endpoints](docs/images/plasma-guests.png)
 
-*Illustrative capture from the current Qt application with synthetic host and guest data.*
-
 [Cloud deployment](docs/images/plasma-cloud-deploy.png) · [GPU wizard](docs/images/plasma-gpu-wizard.png) · [Profile preview](docs/images/plasma-profile-plan.png) · [Snapshots](docs/images/plasma-snapshots.png) · [Performance](docs/images/plasma-performance.png)
 
 ## What's new on this fork
