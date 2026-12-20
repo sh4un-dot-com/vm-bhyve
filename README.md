@@ -1,6 +1,25 @@
 ## vm-bhyve
 
-Management system for FreeBSD bhyve virtual machines
+Management system for FreeBSD bhyve virtual machines.
+
+### What's new on this fork
+
+* **KDE Plasma menu and system tray.** `make install` adds the application menu entry and starts the tray icon at login. The window lists guests, applies a workspace profile, and shows the install catalog. See [KDE Plasma](#kde-plasma).
+* **Guest install catalog.** FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, Ubuntu, CachyOS, Arch, Fedora, Bazzite, Bazzite NVIDIA, Tails, Windows 11, and openSUSE. `vm os versions` reads the current image from each upstream.
+* **Workspace profiles.** `vm profile apply gaming` hands an NVIDIA GPU and a whole USB controller to a Linux guest and gives them back on the way out. The picture comes from the GPU's own outputs.
+* **Windows 11 TPM.** The windows11 template starts swtpm. The ISO is still saved by hand. Secure Boot keys are the ones in the bhyve UEFI firmware.
+* **NetBSD 11 and MidnightBSD.** NetBSD installs with UEFI and an nvme disk. MidnightBSD is a catalog entry, and its `uname -K` is mapped onto a FreeBSD 13 osreldate so later FreeBSD gates do not treat it as newer than FreeBSD 14.
+* **Poweroff and MAC.** `vm poweroff` destroys a guest stuck in the bootloader. A MAC you remove stays removed. `vm create` still writes a stable address.
+
+Stock FreeBSD 15.x passthrough gaps are still there: No Snoop, the hypervisor CPUID check, the Blackwell GSP reboot hang, and PCI config snapshotted before FLR finishes. This fork does not patch the kernel.
+
+## About
+
+This fork is a FreeBSD KDE desktop that uses bhyve for the other operating systems. The host keeps daily work. A profile moves the NVIDIA card and one USB controller to a Linux guest for games, VR, or a heavy GPU job, then moves them back.
+
+The upstream project is by Matt Churchyard, with later FreeBSD work from Koichiro Iwao (metalefty) and the other people in the [freebsd/vm-bhyve](https://github.com/freebsd/vm-bhyve) history. Those commits are the base of this repository.
+
+### Also in vm-bhyve
 
 Some of the main features include:
 
@@ -28,6 +47,31 @@ Some additional packages may be required in certain circumstances:
 * `sysutils/bhyve-firmware` is required to run UEFI guests
 * `sysutils/tmux` is needed to use tmux console access instead of cu/nmdm
 * `net-mgmt/gnu-ipcalc` performs stricter CIDR notation validation when available
+* `devel/pyside6` (for example `py311-pyside6`) is required for the KDE Plasma window. A Plasma desktop already provides `plasma6-plasma-integration`, which places the icon in the system tray.
+* `security/doas` is how the Plasma window runs `vm` as root
+
+## KDE Plasma
+
+`make install` registers the window with KDE. Nothing has to be added by hand in the menu editor.
+
+* `/usr/local/share/applications/vm-bhyve.desktop` is the system menu entry, under System.
+* `/usr/local/etc/xdg/autostart/vm-bhyve-tray.desktop` starts the tray icon when Plasma logs in.
+* `/usr/local/share/icons/hicolor/scalable/apps/vm-bhyve.svg` is the menu and tray icon.
+* `/usr/local/bin/vm-bhyve-plasma` is the program. `--tray` starts it in the tray. A second launch raises the window that is already running.
+
+Both desktop files set `OnlyShowIn=KDE`. Log out and back in once after install so Plasma reads the new files.
+
+The window lists guests, applies a workspace profile, shows the install catalog, and lists PCI devices. Closing the window leaves the tray icon running. Quit is on the tray menu.
+
+The tray runs as the desktop user and calls `doas -n vm`. Give that user permission to run vm:
+
+    permit persist keepenv youruser as root cmd /usr/local/sbin/vm
+
+The Authorize button opens Konsole for `doas vm version`. After that password, the persist ticket covers later clicks. A root session runs `vm` directly.
+
+Install the Qt binding that matches the system Python:
+
+    pkg install py311-pyside6
 
 ### See the GitHub wiki for more information and examples
 

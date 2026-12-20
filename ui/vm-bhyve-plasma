@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 vm-bhyve contributors
+
+# KDE Plasma window and system-tray icon for vm-bhyve.
+# make install rewrites @LIBDIR@ to the installed library directory.
+exec python3 @LIBDIR@/vm_bhyve_plasma.py "$@"

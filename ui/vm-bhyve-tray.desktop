@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=vm-bhyve tray
+Comment=bhyve guests in the Plasma system tray
+Exec=vm-bhyve-plasma --tray
+Icon=vm-bhyve
+Terminal=false
+Categories=System;
+OnlyShowIn=KDE;
+X-KDE-autostart-after=panel
+X-KDE-StartupNotify=false

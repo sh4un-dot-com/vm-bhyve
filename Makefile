@@ -4,10 +4,14 @@
 
 PREFIX?=/usr/local
 BINDIR=$(DESTDIR)$(PREFIX)/sbin
+APPDIR=$(DESTDIR)$(PREFIX)/bin
 EXAMPLESDIR=$(DESTDIR)${PREFIX}/share/examples/vm-bhyve
 LIBDIR=$(DESTDIR)$(PREFIX)/lib/vm-bhyve
 MANDIR=$(DESTDIR)$(PREFIX)/man/man8
 RCDIR=$(DESTDIR)$(PREFIX)/etc/rc.d
+DESKTOPDIR=$(DESTDIR)$(PREFIX)/share/applications
+AUTOSTARTDIR=$(DESTDIR)$(PREFIX)/etc/xdg/autostart
+ICONDIR=$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
 
 CP=/bin/cp
 INSTALL=/usr/bin/install
@@ -38,6 +42,14 @@ install:
 	$(INSTALL) $(MAN).gz $(MANDIR)/
 	rm -f -- $(MAN).gz
 	$(LN) -sf $(MANDIR)/$(MAN).gz $(MANDIR)/vm-bhyve.8.gz
+
+	$(MKDIR) -p $(APPDIR) $(DESKTOPDIR) $(AUTOSTARTDIR) $(ICONDIR)
+	$(INSTALL) -m 444 ui/vm_bhyve_plasma.py ui/plasma_window.py $(LIBDIR)/
+	$(INSTALL) -m 555 ui/vm-bhyve-plasma $(APPDIR)/vm-bhyve-plasma
+	sed -i '' -e 's|@LIBDIR@|$(PREFIX)/lib/vm-bhyve|g' $(APPDIR)/vm-bhyve-plasma
+	$(INSTALL) -m 444 ui/vm-bhyve.desktop $(DESKTOPDIR)/vm-bhyve.desktop
+	$(INSTALL) -m 444 ui/vm-bhyve-tray.desktop $(AUTOSTARTDIR)/vm-bhyve-tray.desktop
+	$(INSTALL) -m 444 ui/vm-bhyve.svg $(ICONDIR)/vm-bhyve.svg
 
 vmdir:
 	@if [ -z "${PATH}" ]; then \

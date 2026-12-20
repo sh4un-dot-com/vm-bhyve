@@ -274,6 +274,22 @@ utility is used to provide simplified management of
 virtual machines,
 including networking and console access.
 .Pp
+On a KDE Plasma desktop,
+.Nm vm-bhyve-plasma
+is the window for guests, workspace profiles, and the install catalog.
+.Pa make install
+adds it to the system menu and the system tray.
+The menu file is
+.Pa PREFIX/share/applications/vm-bhyve.desktop
+and the tray autostart file is
+.Pa PREFIX/etc/xdg/autostart/vm-bhyve-tray.desktop .
+Both are limited to KDE.
+The program runs
+.Nm
+through
+.Xr doas 1
+when it is not already root.
+.Pp
 Networking is handled by creating one or more virtual switches.
 Each switch has a simple name which is referenced in the virtual machine
 configuration file.
@@ -2183,6 +2199,7 @@ Limit guest disk write iops to the specified number of operations per second.
 .Xr vlan 4 ,
 .Xr bhyve 8 ,
 .Xr bhyveload 8 ,
+.Xr doas 1 ,
 .Xr rctl 8 ,
 .Xr zfs 8
 .\" ============ BUGS =============
