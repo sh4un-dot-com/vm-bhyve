@@ -99,3 +99,15 @@ Review user-facing feature changes using the following steps.
 6. Update the changelog with the user-facing effect, upgrade requirements and validation scope.
 
 Keep the manual authoritative for installed command syntax and the topic guides authoritative for practical workflows. Keep the README focused on discovery and navigation. Documentation updates should accompany the feature changes they describe.
+
+## Release preparation
+
+Use a versioned source release with a tag matching `VERSION` in [vm-base](../lib/vm-base). For a beta, use a prerelease version such as `1.8.0-beta.1` and tag it as `v1.8.0-beta.1`.
+
+1. Update the changelog, version output, README release links and any release-specific installation examples.
+2. Run the applicable fixture, documentation, native FreeBSD and staging checks. Review the actual CI results and record any hardware validation still outstanding.
+3. Tag the reviewed source revision and create a source archive directly from the tag. Include its SHA-256 checksum alongside the archive. Keep release artifacts outside the working tree.
+4. Publish the GitHub release with the corresponding tag, installation and upgrade instructions, compatibility scope, feature highlights and links to the guides. Mark development previews as prereleases.
+5. Verify the public release, uploaded checksums and issue-reporting path.
+
+Use [GitHub Issues](https://github.com/sh4un-dot-com/vm-bhyve/issues) for beta feedback. Hardware reports and repeatable performance comparisons help establish the supported configurations for later releases.

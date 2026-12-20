@@ -21,6 +21,13 @@ vm-bhyve requires administrative access for guest management. A dedicated deskto
 
 Install from this repository to obtain its current catalog, profile, performance and Plasma features. FreeBSD's `sysutils/vm-bhyve` package and [upstream releases](https://github.com/freebsd/vm-bhyve/releases) follow their own release schedule.
 
+For the first public beta, download and verify the versioned source archive using the [release quick start](../README.md#download-the-beta). If you use Git, clone the tagged source instead.
+
+```sh
+git clone --branch v1.8.0-beta.1 --single-branch https://github.com/sh4un-dot-com/vm-bhyve.git
+cd vm-bhyve
+```
+
 From the source directory, choose an install target and run it as root.
 
 | Target | Installed components |

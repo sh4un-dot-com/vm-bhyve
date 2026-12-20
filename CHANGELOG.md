@@ -1,8 +1,10 @@
 # Changelog
 
-The development branch currently reports **1.8-devel** through `vm version`. The entries below summarize the development baseline for this fork accumulated in the current source history. Future versions should record user-facing changes, platform requirements, configuration migrations and validation in this file.
+This file records user-facing changes, platform requirements, configuration migrations and validation for releases of the fork.
 
-## 1.8-devel (unreleased)
+## 1.8.0-beta.1 — 2026-12-20
+
+First public beta of the fork, following the upstream 1.7 release series and the 1.8 development line. The release includes the complete core and optional Plasma source distribution. See the [GitHub release](https://github.com/sh4un-dot-com/vm-bhyve/releases/tag/v1.8.0-beta.1) for downloads, SHA-256 verification and beta feedback.
 
 ### Provisioning and host readiness
 

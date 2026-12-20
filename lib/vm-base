@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # SPDX-FileCopyrightText: 2018 Matt Churchyard <churchers@gmail.com>
 
-VERSION=1.8-devel
+VERSION=1.8.0-beta.1
 VERSION_BSD=$(uname -K)
 # MidnightBSD reports __MidnightBSD_version from uname -K.
 # Translate it before any FreeBSD version gate runs.

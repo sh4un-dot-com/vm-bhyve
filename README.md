@@ -1,10 +1,25 @@
 # vm-bhyve
 
+<img align="right" src="ui/vm-bhyve.svg" width="72" alt="vm-bhyve icon">
+
 **Virtual machine, GPU workspace and service management for FreeBSD.**
+
+[![GitHub release](https://img.shields.io/github/v/release/sh4un-dot-com/vm-bhyve?include_prereleases&label=release)](https://github.com/sh4un-dot-com/vm-bhyve/releases)
+[![FreeBSD CI](https://github.com/sh4un-dot-com/vm-bhyve/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/sh4un-dot-com/vm-bhyve/actions/workflows/ci.yml)
+[![FreeBSD amd64 and arm64](https://img.shields.io/badge/FreeBSD-amd64%20%7C%20arm64-AB2B28)](docs/getting-started.md#host-requirements)
+[![BSD 2-Clause](https://img.shields.io/badge/license-BSD%202--Clause-blue)](LICENSE)
 
 vm-bhyve manages bhyve guests through a shell-based command line and an optional KDE Plasma application. Install operating systems, deploy cloud images, move dedicated PCI devices between the host and guests, manage ZFS recovery points, and measure the performance of a running workspace from one interface.
 
-This fork extends the original vm-bhyve project for FreeBSD desktops, gaming and development workstations, and headless virtualization hosts. It retains the lightweight configuration files, virtual switches, serial consoles, datastores and rc.d integration of upstream vm-bhyve.
+**1.8.0 Beta 1** is the first public beta of this fork, bringing desktop virtualization, GPU workspaces, cloud provisioning, ZFS management and performance tools together for FreeBSD workstations and headless hosts.
+
+[Download Beta 1](https://github.com/sh4un-dot-com/vm-bhyve/releases/tag/v1.8.0-beta.1) · [Quick start](#quick-start) · [Documentation](#documentation) · [Beta feedback](https://github.com/sh4un-dot-com/vm-bhyve/issues/new/choose)
+
+![Plasma guest manager displaying bridged and SLIRP guests, device state and graphical console endpoints](docs/images/plasma-guests.png)
+
+*Illustrative capture from the current Qt application with synthetic host and guest data.*
+
+[Cloud deployment](docs/images/plasma-cloud-deploy.png) · [GPU wizard](docs/images/plasma-gpu-wizard.png) · [Profile preview](docs/images/plasma-profile-plan.png) · [Snapshots](docs/images/plasma-snapshots.png) · [Performance](docs/images/plasma-performance.png)
 
 ## What's new on this fork
 
@@ -23,18 +38,32 @@ This fork extends the original vm-bhyve project for FreeBSD desktops, gaming and
 
 ## Quick start
 
-These commands use the current source checkout and assume a root shell on a FreeBSD host. Choose an existing pool and an unused dataset name, or use an ordinary directory as described in the [installation guide](docs/getting-started.md). For commands executed from an administrator's desktop, use the site's configured privilege mechanism, such as `doas`.
+The following installation and setup commands are for a FreeBSD host. Use an administrative shell or the site's configured privilege mechanism, such as `doas`. The beta is distributed as a source release, including the command-line tools, templates, catalog, Qt source and documentation.
+
+### Download the beta
+
+Download the versioned source archive and checksum from [the Beta 1 release](https://github.com/sh4un-dot-com/vm-bhyve/releases/tag/v1.8.0-beta.1). Verify the archive before extracting it.
+
+```sh
+fetch https://github.com/sh4un-dot-com/vm-bhyve/releases/download/v1.8.0-beta.1/vm-bhyve-1.8.0-beta.1.tar.gz &&
+    fetch https://github.com/sh4un-dot-com/vm-bhyve/releases/download/v1.8.0-beta.1/SHA256SUMS &&
+    sha256sum -c SHA256SUMS &&
+    tar -xzf vm-bhyve-1.8.0-beta.1.tar.gz
+```
 
 ### Install
 
+After checksum verification and extraction, run the following from the source directory as an administrator.
+
 ```sh
+cd vm-bhyve-1.8.0-beta.1
 make install-core
 vm version
 vm doctor
 vm limits
 ```
 
-Install the Plasma component with `make install-ui`, or use `make install` for both components. The [installation guide](docs/getting-started.md#install-from-source) covers dependencies, custom prefixes, staging and upgrades.
+The CLI reports `v1.8.0-beta.1`. Install the Plasma component with `make install-ui`, or use `make install` for both components. The [installation guide](docs/getting-started.md#install-from-source) covers dependencies, Git checkouts, custom prefixes, staging and upgrades.
 
 ### Initial configuration
 
@@ -97,10 +126,6 @@ On arm64, install `u-boot-bhyve-arm64` in place of the amd64 firmware and use th
 ## KDE Plasma
 
 The optional application provides nine pages for guests, profiles, catalog, devices, snapshots, jails, diagnostics, performance and application information. Install the Qt binding for the system Python, Polkit and the KDE authentication agent before running `make install-ui`.
-
-![Plasma guest manager displaying bridged and SLIRP guests, device state and graphical console endpoints](docs/images/plasma-guests.png)
-
-*Illustrative capture from the current Qt application with synthetic host and guest data.*
 
 Launch **vm-bhyve** from the System menu or run `vm-bhyve-plasma` as your desktop user. The **Authorize** button opens the desktop authentication dialog. The tray starts at login on KDE and continues monitoring when the window is closed.
 
@@ -209,7 +234,7 @@ The manager uses guest IP discovery and SLIRP forwarding endpoints for remote co
 | [Performance and streaming](docs/performance.md) | CPU/NUMA tuning, resource limits, metrics, benchmarks, Sunshine, Moonlight and PipeWire |
 | [Automation](docs/automation.md) | CLI contracts, JSON/TSV, watch streams, inventory, tags, authentication and completion |
 | [Development and validation](docs/development.md) | Architecture, tests, CI, packaging and documentation standards |
-| [Changes in development](CHANGELOG.md) | New capabilities, compatibility changes and upgrade considerations |
+| [Changelog](CHANGELOG.md) | Release changes, compatibility and upgrade considerations |
 
 The installed command and configuration reference is `man vm` ([source](vm.8)). For command syntax use `vm help <command>` or `vm <command> --help`. The annotated [configuration reference](sample-templates/config.sample) and [sample templates](sample-templates/) are shipped with the application. The [upstream wiki](https://github.com/freebsd/vm-bhyve/wiki) remains useful for historical configurations.
 
@@ -229,6 +254,14 @@ mandoc -Tlint vm.8
 ```
 
 Shell fixtures and offscreen Qt tests can run on Linux. The native integration test uses disposable ZFS and jail resources and requires root on FreeBSD. Real hardware validation is required for PCI reset, live guest boot, GPU rendering, VR and streaming latency. See [development and validation](docs/development.md#test-matrix) for the scope of each suite.
+
+## Beta feedback and contributions
+
+We welcome compatibility reports, bug reports and suggestions from FreeBSD users testing the beta. Include the output of `vm version`, your FreeBSD release and architecture, the guest OS and the relevant diagnostic or operation output. For passthrough or streaming reports, include the GPU model, driver and workload.
+
+- [Report a problem or share a compatibility result](https://github.com/sh4un-dot-com/vm-bhyve/issues/new/choose)
+- [Read the development and validation guide](docs/development.md)
+- [Review changes in Beta 1](CHANGELOG.md)
 
 ## About
 
