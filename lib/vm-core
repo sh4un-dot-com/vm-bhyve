@@ -12,6 +12,7 @@ core::list(){
     local _name _loader _cpu _our_host
     local _memory _run _vm _auto _num _vnc _pid
     local _state _pcpu _rss _uptime _tags _filter_tag
+    local _pids _stats _stat_pid _stat_cpu _stat_rss _stat_time
     local _format="%s^%s^%s^%s^%s^%s^%s^%s^%s\n"
 
     while getopts arvTJt: _opt ; do
@@ -33,6 +34,12 @@ core::list(){
     _our_host=$(hostname)
 
     vm::running_load
+    if [ -n "${VM_OPT_VERBOSE}" ]; then
+        _pids=$(printf '%s\n%s\n' "${VM_RUN_BHYVE}" "${VM_RUN_LOAD}" | awk '$1~/^[0-9]+$/ && !seen[$1]++ {printf "%s%s",n++?",":"",$1}')
+        if [ -n "${_pids}" ]; then
+            _stats=$(LC_ALL=C ps -p "${_pids}" -o pid= -o pcpu= -o rss= -o etime= 2>/dev/null) || true
+        fi
+    fi
     if [ -n "${_tsv}" ] && util::check_bhyve_suspend >/dev/null 2>&1; then _suspend=Yes; fi
 
     [ -n "${VM_OPT_VERBOSE}" ] && _format="%s^%s^%s^%s^%s^%s^%s^%5s^%8s^%14s^%s^%s\n";
@@ -62,11 +69,14 @@ core::list(){
 
                 # filter guests by tag if specified by -t option
                 if [ -n "${_filter_tag}" ]; then
-                    printf "%s\n" ${_tags} | grep -Fqx "${_filter_tag}" || continue
+                    util::contains_word "${_tags}" "${_filter_tag}" || continue
                 fi
 
                 # convert tags to comma-separated
-                _tags=$(echo ${_tags:--} | tr ' ' ',')
+                case "${_tags}" in
+                    *[[:space:]]*) _tags=$(echo ${_tags:--} | tr ' ' ',') ;;
+                    *) _tags="${_tags:--}" ;;
+                esac
 
                 # defaults
                 _vnc="-"
@@ -77,7 +87,7 @@ core::list(){
                 _uptime="-"
 
                 # check if the guest is running
-                if vm::running_check "_run" "_pid" "${_name}" || \
+                if vm::running_check "_run" "_pid" "${_name}" resolved "${_our_host}" || \
                     [ -e "${VM_DS_PATH}/${_name}/run.lock" -a "$(head -n1 "${VM_DS_PATH}/${_name}/run.lock" 2>/dev/null)" = "${_our_host}" ]; then
 
                     # if running and graphics, try to get vnc port
@@ -88,16 +98,16 @@ core::list(){
                 fi
 
                 if [ -n "${_pid}" -a -n "${VM_OPT_VERBOSE}" ]; then
-                    _state=$(ps -o"%cpu"= -o"rss"= -o"etime"= -p "${_pid}")
-
-                    if [ -n "${_state}" ]; then
-                        util::get_part "_pcpu" "${_state}" 1
-                        util::get_part "_rss" "${_state}" 2
-                        util::get_part "_uptime" "${_state}" 3
-
-                        [ -n "${_rss}" ] && _rss=$(info::__bytes_human "${_rss}" 1 2)
-                        _uptime=$(echo "${_uptime}" |sed 's/\-/d /')
-                    fi
+                    while read -r _stat_pid _stat_cpu _stat_rss _stat_time; do
+                        [ "${_stat_pid}" = "${_pid}" ] || continue
+                        _pcpu="${_stat_cpu:--}"
+                        [ -z "${_stat_rss}" ] || _rss=$(info::__bytes_human "${_stat_rss}" 1 2)
+                        _uptime="${_stat_time:--}"
+                        case "${_stat_time}" in *-*) _uptime="${_stat_time%%-*}d ${_stat_time#*-}" ;; esac
+                        break
+                    done << EOF_STATS
+${_stats}
+EOF_STATS
                 fi
 
                 _num=1
@@ -160,15 +170,16 @@ core::create(){
     local _zfs_opts _disk_size _template="default" _ds="default" _ds_path _img _cpu _memory _uuid
     local _enable_cloud_init _cloud_init_dir _ssh_public_keys _ssh_public_key _ssh_key_file _network_config _mac
     local _user_data_file
+    local _fast _ds_explicit VM_STORAGE_PRESET="${VM_STORAGE_PRESET:-}"
     local _network_config_interface _network_config_ipaddress _network_config_gateway4 \
           _network_config_gateway6 _network_config_nameservers _network_config_searchdomains \
           _network_config_hostname
 
-    while getopts d:t:s:i:c:m:Ck:n:u: _opt ; do
+    while getopts d:t:s:i:c:m:Ck:n:u:FP: _opt ; do
         case $_opt in
             t) _template=${OPTARG} ;;
             s) _size=${OPTARG} ;;
-            d) _ds=${OPTARG} ;;
+            d) _ds=${OPTARG}; _ds_explicit=1 ;;
             c) _cpu=${OPTARG} ;;
             m) _memory=${OPTARG} ;;
             i) _img=${OPTARG} ;;
@@ -176,6 +187,8 @@ core::create(){
             C) _enable_cloud_init='true' ;;
             n) _network_config=${OPTARG} ;;
             u) _user_data_file=${OPTARG} ;;
+            F) _fast=1 ;;
+            P) VM_STORAGE_PRESET=${OPTARG} ;;
 
             *) help::show "create" 1 ;;
         esac
@@ -189,6 +202,14 @@ core::create(){
     # check guest name
     util::check_name "${_name}" || util::err "invalid virtual machine name - '${_name}'"
     datastore::get_guest "${_name}" && util::err "virtual machine already exists in ${VM_DS_PATH}/${_name}"
+    case "${VM_STORAGE_PRESET}" in ""|latency|throughput) ;; *) util::err "storage preset must be latency or throughput" ;; esac
+    if [ -n "${_fast}" ]; then
+        [ -z "${_ds_explicit}" ] || util::err "choose a datastore with -d or automatic placement with -F"
+        [ -f "${vm_dir}/.templates/${_template}.conf" ] || util::err "unknown guest template ${_template}"
+        _disk_size=$(perf::template_bytes "${vm_dir}/.templates/${_template}.conf" "${_size}") || util::err "unable to estimate template storage requirements"
+        _ds=$(perf::storage_select "${_disk_size}") || util::err "no datastore with sufficient available space"
+        echo "Selected datastore ${_ds}"
+    fi
     datastore::get "${_ds}" || util::err "unable to load datastore - '${_ds}'"
     [ ! -e "${VM_DS_PATH}/${_name}" ] && [ ! -L "${VM_DS_PATH}/${_name}" ] || util::err "guest directory already exists: ${VM_DS_PATH}/${_name}"
 
@@ -238,7 +259,15 @@ core::create(){
     fi
 
     # if we're on zfs, make a new filesystem
-    zfs::make_dataset "${VM_DS_ZFS_DATASET}/${_name}" "${_zfs_opts}"
+    if [ -n "${VM_STORAGE_PRESET}" ]; then
+        _zfs_opts=$(perf::zfs_options "${VM_STORAGE_PRESET}" dataset "${_zfs_opts}") || return 1
+    fi
+    if [ -n "${VM_CLOUD_BASE}" ]; then
+        zfs::__format_options "_zfs_opts" "${_zfs_opts}"
+        zfs clone ${_zfs_opts} -o readonly=off "${VM_CLOUD_BASE}" "${VM_DS_ZFS_DATASET}/${_name}" || util::err "failed to clone cloud base"
+    else
+        zfs::make_dataset "${VM_DS_ZFS_DATASET}/${_name}" "${_zfs_opts}"
+    fi
 
     [ ! -d "${VM_DS_PATH}/${_name}" ] && mkdir "${VM_DS_PATH}/${_name}" >/dev/null 2>&1
     [ ! -d "${VM_DS_PATH}/${_name}" ] && util::err "unable to create virtual machine directory ${VM_DS_PATH}/${_name}"
@@ -252,6 +281,9 @@ core::create(){
 
     # get any zvol options
     config::get "_zfs_opts" "zfs_zvol_opts"
+    if [ -n "${VM_STORAGE_PRESET}" ]; then
+        _zfs_opts=$(perf::zfs_options "${VM_STORAGE_PRESET}" zvol "${_zfs_opts}") || return 1
+    fi
 
     # generate mac address - it's saved in _mac variable
     vm::generate_static_mac || util::err "unable to configure guest MAC address"
@@ -278,12 +310,17 @@ core::create(){
             iscsi)
                 ;;
             *)
-                truncate -s "${_disk_size}" "${VM_DS_PATH}/${_name}/${_disk}"
-                [ $? -eq 0 ] || util::err "failed to create sparse file for disk image"
+                if [ "${_num}" -eq 0 ] && [ -n "${VM_CLOUD_BASE}" ]; then
+                    mv "${VM_DS_PATH}/${_name}/.cloud-base.raw" "${VM_DS_PATH}/${_name}/${_disk}" || util::err "failed to prepare linked boot disk"
+                    qemu-img resize -q -f raw "${VM_DS_PATH}/${_name}/${_disk}" "${_disk_size}" || util::err "failed to resize linked boot disk"
+                else
+                    truncate -s "${_disk_size}" "${VM_DS_PATH}/${_name}/${_disk}"
+                    [ $? -eq 0 ] || util::err "failed to create sparse file for disk image"
 
-                # make sure only owner can read the disk image
-                chmod 600 "${VM_DS_PATH}/${_name}/${_disk}"
-                [ $_num -eq 0 ] && [ ! -z "$_img" ] && core::write_img "${VM_DS_PATH}/${_name}/${_disk}" "${_img}" "file" "${_disk_size}"
+                    # make sure only owner can read the disk image
+                    chmod 600 "${VM_DS_PATH}/${_name}/${_disk}"
+                    [ $_num -eq 0 ] && [ ! -z "$_img" ] && core::write_img "${VM_DS_PATH}/${_name}/${_disk}" "${_img}" "file" "${_disk_size}"
+                fi
                 ;;
         esac
 
@@ -981,6 +1018,9 @@ core::__start(){
     if ! device::preflight "${_name}"; then
         return 1
     fi
+    if config::get "_util" cpu_affinity || config::get "_util" cpu_pool || config::get "_util" cpu_numa_domain || config::get "_util" perf_reserve_memory; then
+        perf::validate_guest "${_name}" || return 1
+    fi
 
     if util::check_bhyve_suspend >/dev/null 2>&1 && vm::has_saved_state "${_name}"; then
         echo "  * found saved vm state, resuming..."
@@ -1258,6 +1298,7 @@ core::destroy(){
     # make sure it's stopped!
     datastore::get_guest "${_name}" || util::err "${_name} doesn't appear to be a valid virtual machine"
     vm::confirm_stopped "${_name}" || exit 1
+    backup::lock_guest "${_name}" || return 1
 
     if [ -z "${VM_OPT_FORCE}" ]; then
         util::confirm "Are you sure you want to completely remove this virtual machine" || exit 0
@@ -1318,6 +1359,7 @@ core::rename(){
 
     datastore::get_guest "${_new}" && util::err "directory ${VM_DS_PATH}/${_new} already exists"
     datastore::get_guest "${_old}" || util::err "${_old} doesn't appear to be a valid virtual machine"
+    backup::lock_guest "${_old}" || return 1
 
     # confirm guest stopped
     vm::confirm_stopped "${_old}" || exit 1
@@ -1611,5 +1653,66 @@ core::set(){
 
         shift
         _pair="$1"
+    done
+}
+
+# A single batched JSON state snapshot for desktop and automation clients.
+# Watch emits a complete snapshot only when its contents change (NDJSON).
+core::status_snapshot(){
+    local _guests _profile _jails='[]'
+    _guests=$(core::list -J -a ${1:+-v}) || return 1
+    _profile=$(profile::status -J) || return 1
+    [ -z "$2" ] || _jails=$(jail::list -J) || return 1
+    printf '{"guests":%s,"profile":%s,"jails":%s}\n' "${_guests}" "${_profile}" "${_jails}" | tr -d '\n'
+}
+
+core::watch_wait(){
+    local _seconds="$1" _client="$2" _ds _file _rc=0
+    set -- "${_seconds}" ${_client:+-q} "${vm_dir}/.config" "$(device::rundir)"
+    for _ds in ${VM_DATASTORE_LIST}; do
+        datastore::get "${_ds}" || continue
+        set -- "$@" "${VM_DS_PATH}"
+        for _file in "${VM_DS_PATH}"/*/*.conf; do
+            [ -f "${_file}" ] && set -- "$@" "${_file%/*}" "${_file}"
+        done
+    done
+    if [ -x "${LIB}/vm-waitchange" ]; then
+        "${LIB}/vm-waitchange" "$@" || _rc=$?
+        [ "${_rc}" -ne 2 ] || return 2
+        [ "${_rc}" -eq 0 ] || sleep "${_seconds}"
+    elif [ -n "${_client}" ]; then
+        timeout "${_seconds}" cat >/dev/null && return 2
+    else
+        sleep "${_seconds}"
+    fi
+    return 0
+}
+
+core::watch(){
+    local OPTIND=1 _opt _interval=15 _count=0 _iteration=0 _verbose _jails _client _state _previous=""
+    while getopts i:n:vjq _opt; do
+        case "${_opt}" in
+            i) _interval="${OPTARG}"; perf::duration "${_interval}" 1 60 || help::show watch 1 ;;
+            n) _count="${OPTARG}"; perf::duration "${_count}" 1 3600 || help::show watch 1 ;;
+            v) _verbose=1 ;;
+            j) _jails=1 ;;
+            q) _client=1 ;;
+            *) help::show watch 1 ;;
+        esac
+    done
+    shift $((OPTIND-1)); [ "$#" -eq 0 ] || help::show watch 1
+    while [ "${_count}" -eq 0 ] || [ "${_iteration}" -lt "${_count}" ]; do
+        config::core::load_readonly
+        datastore::load
+        _state=$(core::status_snapshot "${_verbose}" "${_jails}") || return 1
+        if [ "${_state}" != "${_previous}" ]; then
+            printf '%s\n' "${_state}" || return 1
+            _previous="${_state}"
+        fi
+        _iteration=$((_iteration+1))
+        [ "${_iteration}" -ne "${_count}" ] || break
+        core::watch_wait "${_interval}" "${_client}" || return 0
+        # Coalesce a burst of state changes from a single guest operation.
+        sleep 0.1
     done
 }

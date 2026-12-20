@@ -1356,23 +1356,59 @@ os::list(){
     return 0
 }
 
-os::versions(){
-    local _id _ver _tsv
-    [ "$1" = -J ] && { util::json_output os::versions -T; return $?; }
-    [ "$1" = -T ] && _tsv=1
+# Version display can use short-lived results. Fetch, show and deployment
+# still resolve upstream metadata and verify the image on every request.
+os::version_cached(){
+    local _refresh="$1" _cache _key _now _cached _stamp _version _dir
+    _dir="${vm_dir}/.config/.versions/${VM_HOST_ARCH}"
+    _cache="${_dir}/${OS_ID}"
+    _key=$(printf '%s\n' "${OS_RESOLVER}" "${OS_INDEX_URL}" "${OS_ISO_URL}" "${OS_SUM_URL}" "${OS_SUM_KIND}" "${OS_SUM_PATTERN}" "${OS_VERSION_HINT}" "${OS_PAGE_URL}" "${OS_VARIANT}" "${OS_ARCH}" | cksum)
+    _now=$(date +%s)
+    if [ -z "${_refresh}" ] && [ -f "${_cache}" ]; then
+        { IFS= read -r _cached; IFS= read -r _stamp; IFS= read -r _version; } < "${_cache}"
+        case "${_stamp}" in ""|*[!0-9]*) _stamp=0 ;; esac
+        if [ "${_cached}" = "${_key}" ] && [ "${_stamp}" -le "${_now}" ] && [ "$((_now - _stamp))" -lt 300 ] && [ -n "${_version}" ]; then
+            printf '%s\n' "${_version}"
+            return 0
+        fi
+    fi
+    if os::resolve_loaded; then
+        (umask 077; mkdir -p "${_dir}") && util::write_record "${_cache}" "${_key}" "${_now}" "${OS_VERSION}" || true
+        printf '%s\n' "${OS_VERSION}"
+    else
+        printf 'unavailable\n'
+    fi
+}
 
-    util::table_row "${_tsv}" '%-18s %s\n' "NAME" "LATEST"
+os::versions() (
+    local _id _tsv _refresh _tmp _i=0 _jobs="" _pid _file _ver
+    if [ "$1" = -J ]; then shift; util::json_output os::versions -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then _tsv=1; shift; fi
+    if [ "$1" = -R ]; then _refresh=1; shift; fi
+    [ "$#" -eq 0 ] || help::show os 1
+    _tmp=$(mktemp -d) || return 1
+    trap 'for _pid in ${_jobs}; do kill "${_pid}" 2>/dev/null || true; wait "${_pid}" 2>/dev/null || true; done; rm -rf "${_tmp}"' EXIT
+    trap 'exit 1' HUP INT TERM
+    util::table_row "${_tsv}" '%-18s %s\n' NAME LATEST
     for _id in $(os::ids); do
         os::load "${_id}" && os::host_compatible || continue
-        if os::resolve_loaded; then
-            _ver="${OS_VERSION}"
-        else
-            _ver="unavailable"
+        _i=$((_i+1))
+        _file="${_tmp}/$(printf '%06d' "${_i}")"
+        (
+            _ver=$(os::version_cached "${_refresh}") || _ver=unavailable
+            util::table_row "${_tsv}" '%-18s %s\n' "${_id}" "${_ver}"
+        ) > "${_file}" &
+        _jobs="${_jobs} $!"
+        if [ "$((_i % 4))" -eq 0 ]; then
+            for _pid in ${_jobs}; do wait "${_pid}" || return 1; done
+            _jobs=""
         fi
-        util::table_row "${_tsv}" '%-18s %s\n' "${_id}" "${_ver}"
     done
+    for _pid in ${_jobs}; do wait "${_pid}" || return 1; done
+    _jobs=""
+    for _file in "${_tmp}"/*; do [ ! -f "${_file}" ] || cat "${_file}"; done
     return 0
-}
+)
 
 os::show(){
     local _id="$1"
@@ -1435,9 +1471,10 @@ os::provision(){
     shift
     local _id _guest _iso _key _opt
     local _cpu _memory _disk _net _datastore _size
-    local OS_DEPLOY_NETWORK="" OS_DEPLOY_DATASTORE="" OS_DEPLOY_NOSTART=""
+    local OS_DEPLOY_NETWORK="" OS_DEPLOY_DATASTORE="" OS_DEPLOY_NOSTART="" OS_DEPLOY_LINK="" OS_DEPLOY_FAST=""
+    local VM_STORAGE_PRESET=""
     local OPTIND=1
-    while getopts c:m:s:d:k:n:N _opt; do
+    while getopts c:m:s:d:k:n:NLFP: _opt; do
         case "${_opt}" in
             c) _cpu="${OPTARG}" ;;
             m) _memory="${OPTARG}" ;;
@@ -1446,6 +1483,9 @@ os::provision(){
             k) _key="${OPTARG}" ;;
             n) _net="${OPTARG}" ;;
             N) OS_DEPLOY_NOSTART=1 ;;
+            L) OS_DEPLOY_LINK=1 ;;
+            F) OS_DEPLOY_FAST=1 ;;
+            P) VM_STORAGE_PRESET="${OPTARG}" ;;
             *) help::show "os" 1 ;;
         esac
     done
@@ -1459,7 +1499,7 @@ os::provision(){
         os::load_deploy "${_id}" || util::err "no compatible cloud image for ${_id}"
     else
         os::load "${_id}" || util::err "no operating system named ${_id}"
-        [ -z "${_cpu}${_memory}${_disk}${_datastore}${_net}${OS_DEPLOY_NOSTART}" ] || util::err "use vm os deploy to customize cloud guests"
+        [ -z "${_cpu}${_memory}${_disk}${_datastore}${_net}${OS_DEPLOY_NOSTART}${OS_DEPLOY_LINK}${OS_DEPLOY_FAST}${VM_STORAGE_PRESET}" ] || util::err "use vm os deploy to customize cloud guests"
     fi
     : "${_guest:=${_id}}"
 
@@ -1483,6 +1523,12 @@ os::provision(){
             printf '%s\n' "${_size}" | grep -Eq '^[1-9][0-9]*[mMgGtT]$' || util::err "memory and disk size require a positive M, G or T suffix"
         done
         OS_DEPLOY_NETWORK="${_net}"
+        case "${VM_STORAGE_PRESET}" in ""|latency|throughput) ;; *) util::err "storage preset must be latency or throughput" ;; esac
+        if [ -n "${OS_DEPLOY_FAST}" ]; then
+            [ -z "${_datastore}" ] || util::err "choose a datastore with -d or automatic placement with -F"
+            _datastore=$(perf::storage_select "${OS_DISK}") || util::err "no datastore with sufficient available space"
+            echo "Selected datastore ${_datastore}"
+        fi
         OS_DEPLOY_DATASTORE="${_datastore}"
         if [ -n "${_datastore}" ] && [ -z "${VM_TEST_ROOT}" ]; then datastore::get "${_datastore}" || util::err "unknown datastore ${_datastore}"; fi
         if [ -n "${_net}" ]; then ( core::parse_netconfig "${_net}" ) || return 1; fi
@@ -1539,7 +1585,8 @@ os::install_guest(){
 
 os::deploy_image() (
     local _guest="$1" _image="$2" _key="$3" _temp=""
-    local _network_config_ipaddress _path _dataset _zfs _creating="" _committed=""
+    local _network_config_ipaddress _path _dataset _zfs _creating="" _committed="" _template_path _disk_dev _examples _zfs_options _prop _compatible=1
+    local VM_CLOUD_BASE=""
     trap '
         if [ -n "${_creating}" ] && [ -z "${_committed}" ]; then
             if [ "${_zfs}" = 1 ]; then
@@ -1553,8 +1600,42 @@ os::deploy_image() (
         if [ -n "${_temp}" ]; then rm -f "${_temp}"; fi
     ' EXIT
     trap 'exit 1' HUP INT TERM
-    case "${_image}" in
-        *.xz)
+    if [ -n "${OS_DEPLOY_FAST}" ] && [ -z "${VM_TEST_ROOT}" ]; then
+        _template_path="${vm_dir}/.templates/${OS_TEMPLATE}.conf"
+        if [ ! -f "${_template_path}" ]; then
+            _examples=$(profile::examples_dir) || return 1
+            _template_path="${_examples}/${OS_TEMPLATE}.conf"
+        fi
+        _zfs_options=$(perf::template_bytes "${_template_path}" "${OS_DISK}") || util::err "unable to estimate cloud template storage"
+        OS_DEPLOY_DATASTORE=$(perf::storage_select "${_zfs_options}") || util::err "no datastore with sufficient available space"
+        echo "Deploying to datastore ${OS_DEPLOY_DATASTORE}"
+    fi
+    if [ -n "${OS_DEPLOY_LINK}" ] && [ -z "${VM_TEST_ROOT}" ]; then
+        datastore::get "${OS_DEPLOY_DATASTORE:-default}" || return 1
+        _template_path="${vm_dir}/.templates/${OS_TEMPLATE}.conf"
+        if [ ! -f "${_template_path}" ]; then
+            _examples=$(profile::examples_dir) || return 1
+            _template_path="${_examples}/${OS_TEMPLATE}.conf"
+        fi
+        config::load "${_template_path}"
+        config::get "_disk_dev" disk0_dev file || true
+        config::get "_zfs_options" zfs_dataset_opts "" || true
+        for _prop in ${_zfs_options}; do
+            case "${_prop}" in mountpoint=*|canmount=*|readonly=*|encryption=*|keyformat=*|keylocation=*|pbkdf2iters=*) _compatible=0 ;; esac
+        done
+        if [ "${VM_DS_ZFS}" = 1 ] && [ "${_compatible}" = 1 ] && { [ "${_disk_dev}" = file ] || [ -z "${_disk_dev}" ]; }; then
+            case "${OS_SUM_KIND:-sha256}" in
+                sha256|sha512)
+                    os::valid_digest "${OS_SHA}" "${OS_SUM_KIND:-sha256}" || util::err "linked cloud images require a verified checksum"
+                    VM_CLOUD_BASE=$(os::cloud_base "${_image}") || return 1 ;;
+                *) util::err "linked cloud images require SHA-256 or SHA-512 verification" ;;
+            esac
+        else
+            echo "Using a full image import (linked bases require compatible ZFS dataset properties and a file-backed boot disk)"
+        fi
+    fi
+    case "${VM_CLOUD_BASE}:${_image}" in
+        :*.xz)
             command -v xz >/dev/null 2>&1 || util::err "xz required for compressed cloud images"
             _temp=$(mktemp "$(dirname "${_image}")/.cloud-image.XXXXXX") || return 1
             echo "Decompressing verified image ${_image##*/}"
@@ -1741,3 +1822,68 @@ os::dispatch(){
         help)     help::show "os" ;;
     esac
 }
+
+# Build a content-addressed, immutable base containing only the verified
+# raw system disk. Every deployment clones the snapshot, then uses the
+# normal core::create path for its UUID, MAC addresses and cloud-init seed.
+os::cloud_base(){
+    local _image="$1" _lock
+    _lock="${_image%/*}/.${_image##*/}.lock"
+    (
+        util::lock_fd 7 30 || return 1
+        os::cloud_base_locked "${_image}"
+    ) 7>>"${_lock}"
+}
+
+os::cloud_base_locked() (
+    local _image="$1" _kind="${OS_SUM_KIND:-sha256}" _digest _want _parent _base _build="" _path _id _source _opts _tag _created="" _key _key_file
+    _want=$(printf '%s' "${OS_SHA}" | tr 'A-F' 'a-f')
+    _parent="${VM_DS_ZFS_DATASET}/.cloud-bases"
+    _tag="raw-v1:${_kind}:${_want}:${VM_STORAGE_PRESET:-default}"
+    # Hash the provenance record to keep dataset names bounded even for
+    # SHA-512 images. Each base is independent of guest credentials/size.
+    _key_file=$(mktemp) || return 1
+    printf '%s\n' "${_tag}" > "${_key_file}" || { rm -f "${_key_file}"; return 1; }
+    _key=$(os::hash_file sha256 "${_key_file}") || { rm -f "${_key_file}"; return 1; }
+    rm -f "${_key_file}"
+    _base="${_parent}/sha256-${_key}"
+    if zfs list -H -t snapshot "${_base}@base" >/dev/null 2>&1; then
+        [ "$(zfs get -H -o value vm-bhyve:cloud-source "${_base}@base")" = "${_tag}" ] || { echo "cloud base provenance mismatch" >&2; return 1; }
+        echo "Reusing verified cloud base ${_base}" >&2
+        printf '%s\n' "${_base}@base"
+        return 0
+    fi
+    _digest=$(os::hash_file "${_kind}" "${_image}") || return 1
+    [ "${_digest}" = "${_want}" ] || { echo "cloud image changed since verification" >&2; return 1; }
+    if ! zfs list -H "${_parent}" >/dev/null 2>&1; then
+        zfs create -o mountpoint="${VM_DS_PATH}/.cloud-bases" "${_parent}" >&2 || return 1
+    fi
+    [ "$(zfs get -H -o value mountpoint "${_parent}")" = "${VM_DS_PATH}/.cloud-bases" ] || { echo "unexpected cloud cache mountpoint" >&2; return 1; }
+    # Refuse a preexisting dataset at the final name without its expected
+    # snapshot. Build into a unique temporary dataset and publish last.
+    if zfs list -H "${_base}" >/dev/null 2>&1; then echo "incomplete or unrecognized cloud base ${_base}" >&2; return 1; fi
+    _id=$(uuidgen) || return 1
+    _build="${_parent}/build-${_id}"
+    _path="${VM_DS_PATH}/.cloud-bases/build-${_id}"
+    trap '[ -z "${_created}" ] || zfs destroy -r "${_build}" >&2 || true' EXIT
+    trap 'exit 1' HUP INT TERM
+    _opts=$(perf::zfs_options "${VM_STORAGE_PRESET:-throughput}" dataset "") || return 1
+    zfs::__format_options "_opts" "${_opts}"
+    zfs create ${_opts} -o "vm-bhyve:cloud-source=${_tag}" "${_build}" >&2 || return 1
+    _created=1
+    _source="${_image}"
+    case "${_image}" in
+        *.xz) _source="${_path}/.compressed-input"; xz -dc "${_image}" > "${_source}" || return 1 ;;
+    esac
+    echo "Preparing verified cloud base ${_base}" >&2
+    qemu-img convert -O raw "${_source}" "${_path}/.cloud-base.raw" >&2 || return 1
+    [ "${_source}" = "${_image}" ] || rm -f "${_source}" || return 1
+    chmod 600 "${_path}/.cloud-base.raw" || return 1
+    zfs snapshot -o "vm-bhyve:cloud-source=${_tag}" "${_build}@base" >&2 || return 1
+    # The inherited mountpoint follows the dataset rename. Clones
+    # explicitly request readonly=off.
+    zfs set readonly=on "${_build}" >&2 || return 1
+    zfs rename "${_build}" "${_base}" >&2 || return 1
+    _created=""
+    printf '%s\n' "${_base}@base"
+)

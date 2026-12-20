@@ -158,7 +158,7 @@ datastore::__resolve_path(){
 # @modifies VM_DATASTORE_LIST
 #
 datastore::load(){
-    config::core::get "VM_DATASTORE_LIST" "datastore_list"
+    config::core::get "VM_DATASTORE_LIST" "datastore_list" || true
     VM_DATASTORE_LIST="default${VM_DATASTORE_LIST:+ }${VM_DATASTORE_LIST}"
 }
 

@@ -199,6 +199,22 @@ zfs::valid_snapshot(){
     [ "${#1}" -le 255 ]
 }
 
+# A replication stream (-R) can encode a clone's external origin as an
+# incremental dependency. Independent full streams are needed for a
+# self-contained copy when that origin is outside the guest dataset tree.
+zfs::external_origins(){
+    local _root="$1" _origins
+    _origins=$(zfs get -H -r -t filesystem,volume -o name,value origin "${_root}" 2>/dev/null) || return 2
+    printf '%s\n' "${_origins}" | awk -v root="${_root}" 'NF==2 && $2~/@/ {
+        origin=$2; sub(/@.*/,"",origin)
+        if(origin!=root && index(origin,root "/")!=1) external=1
+    } END {exit !external}'
+}
+
+zfs::send_datasets(){
+    zfs list -H -r -t filesystem,volume -o name,type -s name "$1"
+}
+
 zfs::snapshot_rows(){
     local _guest="$1" _dataset="$2" _rows _keep
     config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"

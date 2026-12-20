@@ -37,7 +37,7 @@ network::neighbors(){
 # The config override is useful for routed/VNET environments where the host
 # never sees the guest in its neighbor cache. Keep discovery metadata visible.
 network::guest_addresses(){
-    local _run="$1" _macs="" _configured _found _addr _addresses=""
+    local _run="$1" _configured _found _addr _addresses=""
     VM_GUEST_IP="-"
     VM_GUEST_IP_SOURCE="-"
     config::get "VM_GUEST_SSH_USER" "ssh_user" "" || true
@@ -57,21 +57,21 @@ network::guest_addresses(){
     fi
     case "${_run}" in Running*) ;; *) return 0 ;; esac
 
-    _macs=$(printf '%s\n' "${VM_CONFIG}" | awk '/^network[0-9]+_mac=/ {
-        sub(/^[^=]*=/,""); n=split(tolower($0),a,":")
-        if(n!=6) next
-        printf " "
-        for(i=1;i<=n;i++) printf "%s%s%s",i==1?"":":",length(a[i])==1?"0":"",a[i]
-    }')
-    _found=$(printf '%s\n' "${VM_NEIGHBORS}" | awk -v macs="${_macs} " '
-        NF==3 && index(macs," " $1 " ") && !seen[$2]++ {
-            printf "%s%s",n++?",":"",$2; sources[$3]=1
+    _found=$(printf '%s\n%s\n%s\n' "${VM_CONFIG}" '--neighbors--' "${VM_NEIGHBORS}" | awk '
+        $0=="--neighbors--" {neighbors=1; next}
+        !neighbors && /^network[0-9]+_mac=/ {
+            sub(/^[^=]*=/,""); n=split(tolower($0),a,":"); if(n!=6) next
+            mac=""; for(i=1;i<=n;i++) mac=mac (i==1?"":":") (length(a[i])==1?"0":"") a[i]
+            macs[mac]=1; next
         }
-        END { if(n) printf "\n%s",sources["lease"]?(sources["neighbor"]?"neighbor cache/DHCP lease":"DHCP lease"):"neighbor cache" }
+        neighbors && NF==3 && ($1 in macs) && !seen[$2]++ {
+            printf "%s%s",found++?",":"",$2; sources[$3]=1
+        }
+        END { if(found) printf "\n%s",sources["lease"]?(sources["neighbor"]?"neighbor cache/DHCP lease":"DHCP lease"):"neighbor cache" }
     ')
     if [ -n "${_found}" ]; then
-        VM_GUEST_IP=$(printf '%s\n' "${_found}" | sed -n '1p')
-        VM_GUEST_IP_SOURCE=$(printf '%s\n' "${_found}" | sed -n '2p')
+        VM_GUEST_IP="${_found%%$'\n'*}"
+        VM_GUEST_IP_SOURCE="${_found#*$'\n'}"
     else
         VM_GUEST_IP="-"
     fi

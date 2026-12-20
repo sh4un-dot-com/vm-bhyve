@@ -7,6 +7,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+from io import StringIO
 from pathlib import Path
 from importlib.machinery import SourceFileLoader
 
@@ -95,6 +96,24 @@ eq(mod.vnc_target("host:70000"), "", "invalid port")
 eq(mod.parse_table('[{"NAME":"myguest","IP":"192.0.2.10"}]'), [{"NAME": "myguest", "IP": "192.0.2.10"}], "JSON table")
 eq(mod.guest_addresses("-,192.0.2.10,2001:db8::1,invalid"), ["192.0.2.10", "2001:db8::1"], "address list")
 eq(mod.remote_url("rdp", "2001:db8::1"), "rdp://[2001:db8::1]", "IPv6 RDP")
+eq(mod.moonlight_options({"resolution": "1920x1080", "fps": 120, "bitrate": 25000,
+                         "codec": "HEVC", "decoder": "hardware", "frame_pacing": False, "overlay": True}),
+   ["--resolution", "1920x1080", "--fps", "120", "--bitrate", "25000", "--video-codec", "HEVC",
+    "--video-decoder", "hardware", "--no-frame-pacing", "--performance-overlay"], "Moonlight preset arguments")
+eq(mod.audio_environment({"audio_quantum": 128})["PIPEWIRE_LATENCY"], "128/48000", "per-client audio latency")
+try:
+    mod.moonlight_options({"fps": 99999})
+except ValueError:
+    pass
+else:
+    fail("invalid Moonlight FPS accepted")
+capture = mod.telemetry_rows(StringIO("Application,ProcessID,SwapChainAddress,MsBetweenPresents\n"
+                                      "game,1,A,5\ngame,1,A,10\ngame,1,A,20\nother,2,B,1000\n"))
+eq(next(row["VALUE"] for row in capture if row["METRIC"] == "Frame time p99"), "20.000", "PresentMon capture percentile")
+eq(next(row["VALUE"] for row in capture if row["METRIC"].startswith("1% low")), "50.000", "slowest frame samples")
+guest_metrics = mod.telemetry_rows(StringIO("metric,value,unit\nGPU usage,50,percent\nGPU usage,70,percent\n"))
+eq(guest_metrics[0]["VALUE"], "60.000", "guest telemetry import")
+eq(mod.compare_metrics(guest_metrics, guest_metrics)[0]["DELTA_PERCENT"], "+0.00", "capture comparison")
 long_name = "a-profile-whose-name-exceeds-the-human-column-width"
 eq(mod.parse_table(f"PROFILE\tDESCRIPTION\n{long_name}\tA\\tB\\\\C\\nD\n"),
    [{"PROFILE": long_name, "DESCRIPTION": "A\tB\\C\nD"}], "escaped long profile")
@@ -157,6 +176,22 @@ eq(helper.validate("control", ["backup", "send", "myguest@next", "-F", "tank/gue
 eq(helper.validate("read", ["jail", "console", "web"]), False, "jail console protected")
 eq(helper.validate("control", ["jail", "start", "web"]), True, "jail lifecycle")
 
+eq(helper.validate("read", ["watch", "-q", "-i", "5", "-v", "-j"]), True, "batched watcher")
+eq(helper.validate("read", ["watch", "-i", "5000"]), False, "watch interval bounds")
+eq(helper.validate("read", ["perf", "plan", "-J", "gaming"]), True, "performance preview")
+eq(helper.validate("read", ["perf", "apply", "gaming"]), False, "performance mutation protected")
+eq(helper.validate("control", ["perf", "benchmark", "-J", "-n", "10", "-s", "baseline", "myguest"]), True, "saved benchmark")
+eq(helper.validate("control", ["perf", "benchmark", "-J", "-n", "10", "-s", "../escape", "myguest"]), False, "benchmark path escape")
+eq(bool(helper.validate("control", ["perf", "nic", "myguest", "add", "virtio-net", "fastnet", "1500"])), True, "virtio staging")
+eq(bool(helper.validate("control", ["perf", "nic", "myguest", "0", "virtio-net", "fastnet", "9999"])), False, "MTU bounds")
+eq(helper.validate("control", ["switch", "create", "-t", "vale", "fastnet"]), True, "VALE switch")
+eq(helper.validate("control", ["os", "deploy", "-F", "-L", "-P", "latency", "-k", "/tmp/key.pub", "debian", "devbox"]), True, "optimized deployment")
+eq(helper.validate("control", ["os", "deploy", "-F", "-d", "default", "-k", "/tmp/key.pub", "debian", "devbox"]), False, "conflicting placement")
+eq(helper.validate("control", ["backup", "send", "-c", "-l", "40M", "-i", "base", "myguest@next", "backup@nas", "tank/guests/myguest"]), True, "throttled backup")
+eq(helper.validate("read", ["perf", "jail-limits", "-J", "web"]), True, "jail RCTL read")
+eq(helper.validate("read", ["perf", "jail-limit", "web", "cpu", "100"]), False, "jail RCTL mutation protected")
+eq(helper.validate("control", ["perf", "jail-limit", "web", "writebps", "40M"]), True, "jail I/O cap")
+
 menu = open(os.path.join(UI, "vm-bhyve.desktop"), encoding="utf-8").read()
 tray = open(os.path.join(UI, "vm-bhyve-tray.desktop"), encoding="utf-8").read()
 for key in ("OnlyShowIn=KDE", "Icon=vm-bhyve", "Type=Application"):
@@ -206,6 +241,8 @@ Path(fake).write_text(
     "snapshot) printf '%s\\n' '[{\"SNAPSHOT\":\"cachyos@base\",\"CREATED\":\"1797770000\",\"USED\":\"1024\",\"REFERENCED\":\"2048\",\"CLONES\":\"-\",\"HOLDS\":\"0\",\"KEEP\":\"7\"}]' ;;\n"
     "jail) printf '%s\\n' '[{\"NAME\":\"web\",\"STATE\":\"Running\",\"BACKEND\":\"Bastille\",\"JID\":\"1\"}]' ;;\n"
     "doctor) printf '%s\\n' '[{\"CHECK\":\"Firmware\",\"STATUS\":\"OK\",\"DETAILS\":\"available\"}]' ;;\n"
+    "watch) printf '%s\\n' '{\"guests\":[{\"NAME\":\"cachyos\",\"DATASTORE\":\"default\",\"LOADER\":\"uefi\",\"CPU\":\"4\",\"MEMORY\":\"8G\",\"VNC\":\"-\",\"AUTO\":\"No\",\"STATE\":\"Stopped\",\"TAGS\":\"games\",\"ZFS\":\"Yes\",\"SUSPEND\":\"Yes\",\"IP\":\"-\",\"IP_SOURCE\":\"-\",\"SSH_USER\":\"-\",\"MOONLIGHT_APP\":\"Desktop\"},{\"NAME\":\"myguest\",\"DATASTORE\":\"default\",\"LOADER\":\"uefi\",\"CPU\":\"2\",\"MEMORY\":\"2G\",\"VNC\":\"127.0.0.1:5901\",\"AUTO\":\"Yes\",\"STATE\":\"Running\",\"TAGS\":\"dev\",\"ZFS\":\"Yes\",\"SUSPEND\":\"Yes\",\"IP\":\"192.0.2.10\",\"IP_SOURCE\":\"configured\",\"SSH_USER\":\"debian\",\"MOONLIGHT_APP\":\"Steam\"}],\"profile\":[{\"PROFILE\":\"desktop\",\"STATE\":\"Active\"}],\"jails\":[{\"NAME\":\"web\",\"STATE\":\"Running\",\"BACKEND\":\"Bastille\",\"JID\":\"1\"}]}'; cat >/dev/null ;;\n"
+    "perf) printf '%s\n' '[{\"METRIC\":\"Host_CPU\",\"VALUE\":\"15.0\",\"UNIT\":\"percent\",\"SOURCE\":\"fixture\"}]' ;;\n"
     "fail) printf 'simulated failure\\n' >&2; exit 1 ;;\n"
     "esac\n"
     "exit 0\n",
@@ -213,6 +250,7 @@ Path(fake).write_text(
 )
 os.chmod(fake, 0o755)
 os.environ["VM_PLASMA_VM"] = fake
+os.environ["XDG_CONFIG_HOME"] = fixture.name
 from PySide6.QtWidgets import QApplication, QPushButton
 import plasma_window
 
@@ -221,7 +259,7 @@ window = plasma_window.MainWindow()
 eq(window.windowTitle(), "vm-bhyve", "title")
 if window.tray is None:
     fail("tray icon")
-eq(window.nav.count(), 8, "nav pages")
+eq(window.nav.count(), 9, "nav pages")
 if window.search is None:
     fail("search")
 if "sh4un" in plasma_window.ABOUT_HTML:
@@ -308,7 +346,20 @@ while time.monotonic() < deadline and (window._busy or window._queue or window.d
     app.processEvents()
     time.sleep(0.01)
 eq(window.diagnostics.rowCount(), 1, "doctor report data")
+window.nav.setCurrentRow(7)
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline and (window._busy or window._queue or window.performance.rowCount() != 1):
+    app.processEvents()
+    time.sleep(0.01)
+eq(window.performance.rowCount(), 1, "performance report data")
+eq(window._watch_received, True, "state watcher delivered snapshot")
+eq(window.perf_guest.findText("myguest") >= 0, True, "performance guest selection")
 window.nav.setCurrentRow(0)
+window.guests.selectRow(0)
+rows = list(window._guest_rows)
+item = window.guests.item(0, 0)
+window._got_guests(mod.json.dumps(rows))
+eq(window.guests.item(0, 0) is item, True, "unchanged table retained")
 
 # Keep explicitly requested operations while coalescing a burst of reads.
 window._run(mod.command_argv(["start", "cachyos"]), mutation=True)
@@ -329,6 +380,8 @@ while time.monotonic() < deadline and (window._busy or window._queue):
 eq(window._status.text(), "simulated failure", "failed command status retained")
 
 window._poll_timer.stop()
+window._metrics_timer.stop()
+window._stop_watch()
 window._detail_timer.stop()
 fixture.cleanup()
 print("plasma-ui: ok")

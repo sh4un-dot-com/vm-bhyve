@@ -57,7 +57,7 @@ profile::load(){
 
     # Same parser as config::load, into its own variable so a guest load
     # later cannot clobber the profile.
-    PROFILE_CONFIG=$(grep '^[a-z]' "${_file}" 2>/dev/null | awk -F# '{print $1}' | sed -e 's@ *$@@' | tr -d '"')
+    PROFILE_CONFIG=$(config::read "${_file}") || return 1
     PROFILE_NAME="${_name}"
     return 0
 }
@@ -390,7 +390,8 @@ profile::jail_running(){
 }
 
 profile::already_active(){
-    local _name="$1" _cur _g _bsf _owner _drv _file _keep=""
+    local _name="$1" _readonly="$2" _cur _g _bsf _owner _drv _file _keep="" _line
+    local DEVICE_INVENTORY_CACHE=""
 
     _cur=$(profile::active_name 2>/dev/null || true)
     [ "${_cur}" = "${_name}" ] || return 1
@@ -401,11 +402,19 @@ profile::already_active(){
     for _g in ${PROF_STOP}; do
         device::guest_is_running "${_g}" && return 1
     done
+    if [ -n "${_readonly}" ] && [ -n "${PROF_HANDOFF}" ] && [ -z "${VM_TEST_ROOT}" ]; then
+        DEVICE_INVENTORY_CACHE=$(device::inventory_live) || return 1
+    fi
     for _bsf in ${PROF_HANDOFF}; do
         _owner=$(device::owner_get "${_bsf}" 2>/dev/null || true)
         [ -n "${_owner}" ] && util::contains_word "${PROF_START}" "${_owner}" || return 1
         util::contains_word "$(profile::guest_bsfs "${_owner}" | tr '\n' ' ')" "${_bsf}" || return 1
-        _drv=$(device::driver_of "${_bsf}") || return 1
+        if [ -n "${DEVICE_INVENTORY_CACHE}" ]; then
+            _line=$(device::lookup "${_bsf}") || return 1
+            _drv="${_line%% *}"
+        else
+            _drv=$(device::driver_of "${_bsf}") || return 1
+        fi
         case "${_drv}" in ppt*) ;; *) return 1 ;; esac
     done
     for _file in "$(device::rundir)/handoff"/*; do
@@ -536,6 +545,9 @@ profile::validate(){
             _fail=1
         fi
     done
+    if [ "${_fail}" -eq 0 ] && command -v perf::check_profile >/dev/null 2>&1; then
+        perf::check_profile || _fail=1
+    fi
     return "${_fail}"
 }
 
@@ -610,6 +622,9 @@ profile::plan(){
             [ "${_state}" = Stopped ] && _action=Keep
         fi
         profile::plan_row "${_action}" "${_guest}" "${_state}" "${_cpu} vCPU, ${_memory} memory (${VM_DS_NAME})"
+        if [ "${_action}" = Start ] && config::get "_details" cpu_affinity; then
+            profile::plan_row Affinity "${_guest}" Pending "host logical CPUs ${_details}"
+        fi
         if util::yesno "${PROF_SNAPSHOT}"; then
             _details="recursive snapshot before switching"
             [ "${VM_DS_ZFS}" = 1 ] || _details="requires ZFS datastore"
@@ -835,7 +850,7 @@ profile::status(){
         _state=Degraded
         if profile::load "${_name}"; then
             profile::read_fields
-            if profile::already_active "${_name}"; then
+            if profile::already_active "${_name}" readonly; then
                 _state=Active
             fi
         fi
@@ -867,7 +882,7 @@ profile::dispatch(){
         check) profile::check "$@" ;;
         plan) profile::plan "$@" ;;
         apply) profile::apply "$@" ;;
-        status) profile::status ;;
+        status) profile::status "$@" ;;
         help) help::show "profile" ;;
         *) help::show "profile" 1 ;;
     esac

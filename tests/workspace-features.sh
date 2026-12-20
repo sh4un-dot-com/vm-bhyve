@@ -37,12 +37,19 @@ pool/vms/guest/disk0@auto-new	40	1024	2048	-	0
 EOF
 zfs(){
     case "$1" in
-        list) cat "${fixture}/snapshots" ;;
+        list)
+            case "$*" in *filesystem,volume*) printf 'pool/vms/guest\tfilesystem\n' ;; *) cat "${fixture}/snapshots" ;; esac ;;
         destroy)
             printf '%s\n' "$*" >> "${fixture}/zfs.log"
             case "$*" in *auto-held*) return 1 ;; esac ;;
-        send) printf 'stream data'; [ -z "${FAIL_SEND}" ] ;;
-        get) printf '987654\n' ;;
+        send) printf '%s\n' "$*" >> "${fixture}/zfs.log"; printf 'stream data'; [ -z "${FAIL_SEND}" ] ;;
+        hold|release) printf '%s\n' "$*" >> "${fixture}/zfs.log" ;;
+        get)
+            case "$*" in
+                *'name,value origin'*)
+                    if [ -n "${EXTERNAL_ORIGIN}" ]; then printf 'pool/vms/guest\tpool/images/base@seed\n'; else printf 'pool/vms/guest\t-\n'; fi ;;
+                *) printf '987654\n' ;;
+            esac ;;
         *) return 1 ;;
     esac
 }
@@ -56,8 +63,15 @@ if grep -q 'destroy -r pool/vms/guest@auto-held' "${fixture}/zfs.log"; then fail
 
 ssh(){
     case "$*" in
-        *'zfs get'*) printf '%s\n' "${REMOTE_GUID:-987654}" ;;
-        *'zfs receive'*) cat > "${fixture}/received"; [ -z "${FAIL_RECEIVE}" ] ;;
+        *'zfs get'*)
+            if [ -n "${EXTERNAL_ORIGIN}" ] && [ ! -f "${fixture}/independent-received" ]; then return 1; fi
+            printf '%s\n' "${REMOTE_GUID:-987654}" ;;
+        *'zfs receive'*)
+            ( util::lock_fd 9 0 ) 9>>"${fixture}/run/profile.lock" || fail "backup held global lifecycle lock during receive"
+            if ( util::lock_fd 4 0 ) 4>>"${fixture}/run/backup/guest-guest.lock"; then fail "backup did not hold guest lock"; fi
+            cat > "${fixture}/received"
+            if [ -n "${EXTERNAL_ORIGIN}" ]; then touch "${fixture}/independent-received"; fi
+            [ -z "${FAIL_RECEIVE}" ] ;;
         *) return 1 ;;
     esac
 }
@@ -66,6 +80,12 @@ backup::dispatch send -i base guest@next backup@nas pool/replicas/guest >/dev/nu
 if ( REMOTE_GUID=123; backup::dispatch send -i base guest@next backup@nas pool/replicas/guest ) >/dev/null 2>&1; then fail "mismatched remote base accepted"; fi
 if ( FAIL_SEND=yes; backup::dispatch send guest@next backup@nas pool/replicas/guest ) >/dev/null 2>&1; then fail "send failure masked"; fi
 if ( FAIL_RECEIVE=yes; backup::dispatch send guest@next backup@nas pool/replicas/guest ) >/dev/null 2>&1; then fail "receive failure masked"; fi
+mbuffer(){ cat; }
+backup::dispatch send -c -l 40M guest@next backup@nas pool/replicas/guest >/dev/null
+grep -q 'send -v -R -c pool/vms/guest@next' "${fixture}/zfs.log" || fail "compressed send option lost"
+grep -q 'release -r .*pool/vms/guest@next' "${fixture}/zfs.log" || fail "backup hold not released"
+( EXTERNAL_ORIGIN=1; backup::dispatch send guest@next backup@nas pool/replicas/guest ) >/dev/null
+grep -q 'send -v -p pool/vms/guest@next' "${fixture}/zfs.log" || fail "external clone backup requires independent full stream"
 
 # Diagnostics must report problems without trying to initialize modules or
 # migrate core configuration. Use the fixture datastore and mock probes.

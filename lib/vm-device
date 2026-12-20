@@ -156,25 +156,26 @@ device::driver_of(){
     # topology snapshot for a live driver check.
     local DEVICE_INVENTORY_CACHE=""
 
-    _sel=$(device::selector "${_bsf}") || return 1
+    _line=$(device::lookup "${_bsf}") || return 1
+    set -- ${_line}
+    _drv="$1"
+    _sel="$2"
 
     # A test log records the last successful rebind. The fixture file
     # stays as it was when the test started.
     if [ -n "${VM_TEST_ROOT}" ] && [ -f "${VM_TEST_ROOT}/devctl.log" ]; then
-        _drv=$(awk -v s="${_sel}" '
+        _line=$(awk -v s="${_sel}" '
             $1 == "set" && $2 == "driver" && $3 == "-f" && $4 == s { d = $5 }
             $1 == "clear" && $2 == "driver" && $3 == "-f" && $4 == s { d = "" }
             END { print d }
         ' "${VM_TEST_ROOT}/devctl.log")
-        if [ -n "${_drv}" ]; then
-            echo "${_drv}"
+        if [ -n "${_line}" ]; then
+            echo "${_line}"
             return 0
         fi
     fi
 
-    _line=$(device::lookup "${_bsf}") || return 1
-    set -- ${_line}
-    echo "$1"
+    echo "${_drv}"
 }
 
 device::read_cfg(){

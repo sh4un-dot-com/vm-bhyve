@@ -44,8 +44,10 @@ migration::run(){
 
     # basic checks
     [ -z "${_name}" -o -z "${_host}" ] && util::usage
-    datastore::get_guest "${_name}" || util:err "unable to locate guest - '${_name}'"
-    [ -z "${VM_DS_ZFS}" ] && util:err "the source datastore must be ZFS to support migration"
+    backup::valid_host "${_host}" || util::err "invalid migration SSH host"
+    datastore::get_guest "${_name}" || util::err "unable to locate guest - '${_name}'"
+    [ -z "${VM_DS_ZFS}" ] && util::err "the source datastore must be ZFS to support migration"
+    backup::lock_guest "${_name}" || return 1
     [ -n "${_stage}" -a -n "${_triple}" ] && util::err "single stage and triple stage are mutually exclusive"
     [ "${_stage}" = "2" -a -z "${_inc}" ] && util::err "source snapshot must be given when running stage 2"
 
@@ -68,13 +70,14 @@ migration::run(){
 
     # try to get pid
     if [ -n "${_running}" ]; then
-        _pid=$(pgrep -fx "bhyve: ${_name}")
+        _pid=$(vm::bhyve_pid "${_name}")
         [ -z "${_pid}" ] && util::err "guest seems to be running but can't find its pid"
     fi
 
     # try to get remote config
     _rdataset=$(ssh "${_host}" vm migrate -cd "${_ds}" 2>/dev/null)
     [ $? = "1" -o -z "${_rdataset}" ] && util::err "unable to get config from ${_host}"
+    backup::valid_dataset "${_rdataset}/${_rname}" || util::err "invalid remote migration dataset"
 
     echo "Attempting to send ${_name} to ${_host}"
     echo "  * remote dataset ${_rdataset}/${_rname}"
@@ -122,6 +125,7 @@ migration::run(){
             sleep 2
             kill -0 ${_pid} >/dev/null 2>&1 || break
             echo -n "."
+            _count=$((_count+1))
             _count=$((_count + 1))
         done
 
@@ -189,7 +193,7 @@ migrate::__rename_config(){
     ssh "${_host}" zfs mount "${_rdataset}/${_rname}" >/dev/null 2>&1
 
     echo "  * renaming configuration file to ${_rname}.conf"
-    ssh "${_host}" mv "${_path}/${_rname}/${_name}.conf" "${_path}/${_rname}/${_rname}.conf" >/dev/null 2>1
+    ssh "${_host}" mv "${_path}/${_rname}/${_name}.conf" "${_path}/${_rname}/${_rname}.conf" >/dev/null 2>&1
 
     if [ $? -ne 0 ]; then
         echo "  ! failed to find rename remote configuration file. guest may not start"
@@ -201,17 +205,34 @@ migrate::__send(){
     local _stage="$1"
     local _snap="$2"
     local _inc="$3"
+    local _root="${VM_DS_ZFS_DATASET}/${_name}" _dest="${_rdataset}/${_rname}" _flags="" _list _fs _type _from _rc
 
-    # are we sending incremental?
-    if [ -n "${_inc}" ]; then
-        echo "  * stage ${_stage}: sending ${VM_DS_ZFS_DATASET}/${_name}@${_snap} (incremental source ${_inc})"
-        zfs send -Ri "${_inc}" "${VM_DS_ZFS_DATASET}/${_name}@${_snap}" | ssh ${_host} zfs recv "${_rdataset}/${_rname}"
+    echo "  * stage ${_stage}: sending ${_root}@${_snap}${_inc:+ (incremental source ${_inc})}"
+    if zfs get -H -r -o value encryption "${_root}" 2>/dev/null | grep -q '^aes-'; then _flags=-w; fi
+    if zfs::external_origins "${_root}"; then
+        # The destination may not have the verified cloud base (or any
+        # other external clone origin). Send independent datasets instead.
+        _list=$(zfs::send_datasets "${_root}") || util::err_inline "unable to enumerate guest datasets"
+        while IFS="$(printf '\t')" read -r _fs _type; do
+            [ -n "${_fs}" ] || continue
+            _from=""
+            if [ -n "${_inc}" ]; then
+                _from="${_fs}@${_inc##*@}"
+                if [ "${_fs}" = "${_root}" ]; then
+                    case "${_inc}" in *@*) _from="${_inc}" ;; esac
+                elif ! zfs get -H -o value guid "${_from}" >/dev/null 2>&1; then
+                    _from=""
+                fi
+            fi
+            backup::transfer "${_fs}@${_snap}" "${_from}" "${_host}" "${_dest}${_fs#${_root}}" "${_flags}" "" -p "${_type}" migrate || util::err_inline "error detected while sending snapshot"
+        done << EOF_DATASETS
+${_list}
+EOF_DATASETS
     else
-        echo "  * stage ${_stage}: sending ${VM_DS_ZFS_DATASET}/${_name}@${_snap}"
-        zfs send -R "${VM_DS_ZFS_DATASET}/${_name}@${_snap}" | ssh ${_host} zfs recv "${_rdataset}/${_rname}"
+        _rc=$?
+        [ "${_rc}" -eq 1 ] || util::err_inline "unable to inspect clone dependencies"
+        backup::transfer "${_root}@${_snap}" "${_inc}" "${_host}" "${_dest}" "${_flags}" "" -R filesystem migrate || util::err_inline "error detected while sending snapshot"
     fi
-
-    [ $? -eq 0 ] || util::err_inline "error detected while sending snapshot"
     echo "  * stage ${_stage}: snapshot sent"
 }
 

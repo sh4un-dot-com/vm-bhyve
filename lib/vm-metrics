@@ -1,0 +1,531 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+perf::metric(){
+    util::table_row "${_tsv}" '%-30s %-25s %-12s %s\n' "$1" "${2:--}" "$3" "$4"
+}
+
+perf::sysctl(){
+    sysctl -n "$1" 2>/dev/null || true
+}
+
+perf::tap_counters(){
+    local _taps
+    _taps=$(ifconfig -a 2>/dev/null | awk -v guest="$1" '
+        /^[^[:space:]]/ {iface=$1;sub(/:$/,"",iface)}
+        $1=="description:" && index($2,"vmnet/" guest "/")==1 {print iface}')
+    [ -n "${_taps}" ] || return 0
+    netstat -ibdnW 2>/dev/null | awk -v taps="${_taps}" '
+        BEGIN {n=split(taps,a,"\n");for(i=1;i<=n;i++) selected[a[i]]=1}
+        $1=="Name" {for(i=1;i<=NF;i++) field[$i]=i;next}
+        ($1 in selected) && $3~/^<Link#/ && field["Ibytes"] && field["Obytes"] {
+            if($(field["Ibytes"])!~/^[0-9]+$/ || $(field["Obytes"])!~/^[0-9]+$/) next
+            print $1,$(field["Ibytes"]),$(field["Obytes"]),$(field["Ierrs"])+$(field["Oerrs"]),$(field["Idrop"])+$(field["Drop"])
+        }'
+}
+
+perf::audit(){
+    local _tsv _groups _tool _cpu _g _domain _mask
+    if [ "$1" = -J ]; then shift; util::json_output perf::audit -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then _tsv=1; shift; fi
+    [ "$#" -eq 0 ] || help::show perf 1
+    perf::metric METRIC VALUE UNIT SOURCE
+    perf::metric Host "$(hostname)" - host
+    perf::metric Architecture "${VM_HOST_ARCH}" - host
+    perf::metric Logical_CPUs "$(perf::sysctl hw.ncpu)" cores sysctl
+    if _groups=$(perf::topology); then
+        perf::metric Allowed_physical_cores "$(printf '%s\n' "${_groups}" | awk 'NF{n++} END{print n+0}')" cores scheduler
+        _cpu=0
+        for _g in ${_groups}; do
+            perf::metric "Core_${_cpu}" "${_g}" "logical CPUs" scheduler
+            _cpu=$((_cpu + 1))
+        done
+    else
+        perf::metric CPU_topology unavailable - "check kern.sched.topology_spec and cpuset"
+    fi
+    perf::metric Physical_memory "$(perf::sysctl hw.physmem)" bytes sysctl
+    perf::metric NUMA_domains "$(perf::sysctl vm.ndomains)" count sysctl
+    perf::domains | while read -r _domain _mask; do
+        perf::metric "NUMA_${_domain}_CPUs" "${_mask}" "logical CPUs" cpuset
+    done
+    if /usr/bin/rctl >/dev/null 2>&1; then
+        perf::metric RCTL available - "CPU and background I/O limits"
+    else
+        perf::metric RCTL unavailable - "enable RACCT/RCTL for resource limits"
+    fi
+    for _tool in zpool iperf3 fio nvidia-smi pw-top tailscale mbuffer qemu-img; do
+        if command -v "${_tool}" >/dev/null 2>&1; then perf::metric "Tool_${_tool}" available - host; else perf::metric "Tool_${_tool}" missing - host; fi
+    done
+    perf::metric Guest_GPU guest-side - "use the guest's GPU telemetry exporter for passthrough devices"
+    perf::metric Frame_times guest-side - "capture frame times with MangoHud or PresentMon"
+    return 0
+}
+
+# A passive one-second sample. ZFS statistics are interval averages, while
+# process %CPU is the kernel's decaying estimate in units of one host CPU.
+perf::sample(){
+    local _tsv _guest _pid _page _count _before _after _load _rss _cpu _pool _io _path _value _gpu _pin _state _memory
+    local _net_before _net_after _start _end _duration _rx _tx _errors _drops _queue _pending _active
+    if [ "$1" = -J ]; then shift; util::json_output perf::sample -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then _tsv=1; shift; fi
+    [ "$#" -le 1 ] || help::show perf 1
+    _guest="$1"
+    if [ -n "${_guest}" ]; then
+        util::check_name "${_guest}" && datastore::get_guest "${_guest}" || util::err "unknown guest ${_guest}"
+        _path="${VM_DS_PATH}/${_guest}"
+        [ "${VM_DS_ZFS}" != 1 ] || _pool="${VM_DS_ZFS_DATASET%%/*}"
+    fi
+    _before=$(perf::sysctl kern.cp_time)
+    if [ -n "${_guest}" ]; then _net_before=$(perf::tap_counters "${_guest}"); fi
+    _start=$(date +%s.%N)
+    # Request one interval report, excluding the since-boot report.
+    if [ -n "${_pool}" ]; then
+        _io=$(LC_ALL=C timeout 5 zpool iostat -H -p -l -y "${_pool}" 1 1 2>/dev/null) || _io=""
+        [ -n "${_io}" ] || sleep 1
+    else
+        sleep 1
+    fi
+    _after=$(perf::sysctl kern.cp_time)
+    _end=$(date +%s.%N)
+    if [ -n "${_guest}" ]; then _net_after=$(perf::tap_counters "${_guest}"); fi
+    perf::metric METRIC VALUE UNIT SOURCE
+    perf::metric Host "$(hostname)" - identity
+    perf::metric Guest "${_guest:--}" - identity
+    perf::metric Timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" - UTC
+    _load=$(printf '%s\n%s\n' "${_before}" "${_after}" | awk 'NR==1 && NF==5 {for(i=1;i<=5;i++) old[i]=$i; valid=1; next} NR==2 && NF==5 && valid {for(i=1;i<=5;i++) {d=$i-old[i]; if(d<0) exit; total+=d}; if(total>0) printf "%.2f",100*(total-($5-old[5]))/total}')
+    perf::metric Host_CPU "${_load}" percent "kern.cp_time interval"
+    perf::metric Host_memory "$(perf::sysctl hw.physmem)" bytes sysctl
+    _page=$(perf::sysctl vm.stats.vm.v_page_size)
+    for _value in free wire inactive; do
+        _count=$(perf::sysctl "vm.stats.vm.v_${_value}_count")
+        if [ -n "${_count}" ] && [ -n "${_page}" ]; then _count=$((_count * _page)); else _count=""; fi
+        perf::metric "Memory_${_value}" "${_count}" bytes sysctl
+    done
+    perf::metric ZFS_ARC "$(perf::sysctl kstat.zfs.misc.arcstats.size)" bytes sysctl
+    if [ -n "${_guest}" ]; then
+        config::load "${_path}/${_guest}.conf"
+        config::get "_cpu" cpu "" || true
+        config::get "_memory" memory "" || true
+        config::get "_pin" cpu_affinity "" || true
+        perf::metric Guest_vCPUs "${_cpu}" cores configuration
+        perf::metric Guest_memory "$(perf::memory_bytes "${_memory}" || true)" bytes configuration
+        perf::metric Configured_affinity "${_pin}" "logical CPUs" configuration
+        config::get "_pin" cpu_pool "" || true
+        perf::metric Configured_CPU_pool "${_pin}" "logical CPUs" configuration
+        config::get "_pin" cpu_numa_domain "" || true
+        perf::metric Preferred_NUMA_domain "${_pin}" domain configuration
+        _pid=$(vm::bhyve_pid "${_guest}")
+        case "${_pid}" in ""|*[!0-9]*) _pid="" ;; esac
+        if [ -n "${_pid}" ]; then
+            _value=$(LC_ALL=C ps -p "${_pid}" -o pcpu= -o rss= 2>/dev/null) || _value=""
+            read -r _cpu _rss << EOF_PS
+${_value}
+EOF_PS
+            _state=Running
+            [ -z "${_rss}" ] || _rss=$((_rss * 1024))
+            perf::metric Guest_CPU "${_cpu}" percent "bhyve process (100% = one CPU)"
+            perf::metric Guest_RSS "${_rss}" bytes "bhyve process"
+            perf::metric Active_affinity "$(perf::record "${_guest}" 2>/dev/null || true)" "logical CPUs" runtime
+        else
+            _state=Stopped
+            vm::running_load
+            vm::running_check "_state" "_pid" "${_guest}" || true
+            perf::metric Guest_CPU - percent "bhyve process"
+            perf::metric Guest_RSS - bytes "bhyve process"
+        fi
+        perf::metric Guest_state "${_state}" - runtime
+        _value=$({ printf 'START %s\n%s\nEND %s\n%s\n' "${_start}" "${_net_before}" "${_end}" "${_net_after}"; } | awk '
+            $1=="START" {start=$2;next} $1=="END" {end=$2;later=1;next}
+            NF==5 && !later {for(i=2;i<=5;i++) old[$1,i]=$i;seen[$1]=1;next}
+            NF==5 && ($1 in seen) {valid=1;for(i=2;i<=5;i++) if($i<old[$1,i]) valid=0; if(valid) {n++;for(i=2;i<=5;i++) delta[i]+=$i-old[$1,i]}}
+            END {if(n && start~/^[0-9]+\.[0-9]+$/ && end~/^[0-9]+\.[0-9]+$/ && end-start>0) printf "%.3f %.0f %.0f %.0f %.0f",end-start,delta[2]/(end-start),delta[3]/(end-start),delta[4],delta[5]}')
+        if [ -n "${_value}" ]; then
+            read -r _duration _rx _tx _errors _drops << EOF_NET
+${_value}
+EOF_NET
+            perf::metric Tap_RX_rate "${_rx}" bytes/s "host tap interfaces (${_duration}s interval)"
+            perf::metric Tap_TX_rate "${_tx}" bytes/s "host tap interfaces (${_duration}s interval)"
+            perf::metric Tap_errors "${_errors}" count "host tap interfaces (${_duration}s interval)"
+            perf::metric Tap_drops "${_drops}" count "host tap interfaces (${_duration}s interval)"
+        fi
+    fi
+    if [ -n "${_pool}" ]; then
+        perf::metric ZFS_pool "${_pool}" - datastore
+        # The first pool row has capacity, IOPS, bandwidth, then total-wait
+        # read/write nanoseconds (if the installed ZFS supports -l).
+        printf '%s\n' "${_io}" | awk -v pool="${_pool}" '$1==pool && NF>=9 {print $4,$5,$6,$7,$8,$9;exit}' | while read -r _r _w _rb _wb _rl _wl; do
+            perf::metric Pool_read_IOPS "${_r}" ops/s "pool-wide interval"
+            perf::metric Pool_write_IOPS "${_w}" ops/s "pool-wide interval"
+            perf::metric Pool_read_rate "${_rb}" bytes/s "pool-wide interval"
+            perf::metric Pool_write_rate "${_wb}" bytes/s "pool-wide interval"
+            perf::metric Pool_read_wait "${_rl}" ns "pool-wide average total wait"
+            perf::metric Pool_write_wait "${_wl}" ns "pool-wide average total wait"
+        done
+        _queue=$(LC_ALL=C timeout 3 zpool iostat -H -p -q "${_pool}" 2>/dev/null | awk -v pool="${_pool}" '$1==pool && NF>=11 {for(i=8;i+1<=NF;i+=2) {p+=$i;a+=$(i+1)};print p+0,a+0;exit}')
+        if [ -n "${_queue}" ]; then
+            read -r _pending _active << EOF_QUEUE
+${_queue}
+EOF_QUEUE
+            perf::metric Pool_pending_IO "${_pending}" count "pool-wide queue snapshot"
+            perf::metric Pool_active_IO "${_active}" count "pool-wide queue snapshot"
+        fi
+    fi
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        _gpu=$(timeout 3 nvidia-smi --query-gpu=index,utilization.gpu,memory.used,temperature.gpu --format=csv,noheader,nounits 2>/dev/null) || _gpu=""
+        printf '%s\n' "${_gpu}" | awk -F ',[[:space:]]*' 'NF==4 {print $1,$2,$3,$4}' | while read -r _id _util _ram _temp; do
+            perf::metric "Host_GPU_${_id}_usage" "${_util}" percent nvidia-smi
+            perf::metric "Host_GPU_${_id}_memory" "${_ram}" MiB nvidia-smi
+            perf::metric "Host_GPU_${_id}_temperature" "${_temp}" C nvidia-smi
+        done
+    fi
+    return 0
+}
+
+perf::duration(){
+    case "$1" in ""|*[!0-9]*|0) return 1 ;; esac
+    [ "${#1}" -le 4 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+perf::monitor(){
+    local _json _count=0 _i=0 _interval=2 _opt _guest _sample OPTIND=1
+    while getopts Jn:i: _opt; do
+        case "${_opt}" in J) _json=1 ;; n) _count="${OPTARG}"; perf::duration "${_count}" 1 3600 || help::show perf 1 ;; i) _interval="${OPTARG}" ;; *) help::show perf 1 ;; esac
+    done
+    shift $((OPTIND-1))
+    [ "$#" -le 1 ] && perf::duration "${_interval}" 1 60 || help::show perf 1
+    _guest="$1"
+    while [ "${_count}" -eq 0 ] || [ "${_i}" -lt "${_count}" ]; do
+        if [ -n "${_json}" ]; then
+            # One compact JSON table per interval (NDJSON).
+            _sample=$(perf::sample -J ${_guest:+"${_guest}"}) || return 1
+            printf '%s' "${_sample}" | tr -d '\n'; printf '\n'
+        else
+            perf::sample ${_guest:+"${_guest}"} || return 1
+        fi
+        _i=$((_i+1))
+        [ "${_i}" -ne "${_count}" ] || break
+        sleep "${_interval}"
+    done
+}
+
+# Benchmark reports are passive observations of the workload the user is
+# running, with nearest-rank percentiles of interval samples. They never
+# write to a guest disk or start an artificial stress test implicitly.
+perf::benchmark() (
+    local _tsv _json _count=5 _label=latest _opt _guest _dir _tmp _report _i=0 OPTIND=1
+    while getopts TJn:s: _opt; do
+        case "${_opt}" in T) _tsv=1 ;; J) _json=1; _tsv=1 ;; n) _count="${OPTARG}" ;; s) _label="${OPTARG}" ;; *) help::show perf 1 ;; esac
+    done
+    shift $((OPTIND-1))
+    _guest="$1"
+    [ "$#" -eq 1 ] && perf::duration "${_count}" 1 60 && profile::valid_name "${_label}" && [ "${#_label}" -le 60 ] && util::check_name "${_guest}" && datastore::get_guest "${_guest}" || help::show perf 1
+    _dir="${vm_dir}/.config/performance/${_guest}"
+    (umask 077; mkdir -p "${_dir}") || return 1
+    _tmp=$(mktemp -d "${_dir}/.benchmark.XXXXXX") || return 1
+    trap 'rm -rf "${_tmp}"' EXIT
+    trap 'exit 1' HUP INT TERM
+    while [ "${_i}" -lt "${_count}" ]; do
+        perf::sample -T "${_guest}" > "${_tmp}/sample" || return 1
+        sed '1d' "${_tmp}/sample" >> "${_tmp}/samples" || return 1
+        _i=$((_i+1))
+        printf 'Collected sample %s/%s\n' "${_i}" "${_count}" >&2
+    done
+    _report="${_tmp}/report"
+    {
+        util::tsv_row METRIC VALUE UNIT SOURCE
+        util::tsv_row Host "$(hostname)" - identity
+        util::tsv_row Guest "${_guest}" - identity
+        util::tsv_row Timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" - UTC
+        util::tsv_row Samples "${_count}" count requested
+        awk -F '\t' '$1=="Guest_state" || $1=="Configured_affinity" || $1=="Configured_CPU_pool" || $1=="Active_affinity" {print}' "${_tmp}/sample"
+        # Sample count is bounded, so insertion sort is sufficient.
+        awk -F '\t' 'function rank(n,p, r) {r=int(n*p); return r<n*p?r+1:r}
+            $2 ~ /^[0-9]+([.][0-9]+)?$/ && $1!="Timestamp" {
+                key=$1 SUBSEP $3; if(!count[key]) order[++keys]=key
+                j=++count[key]; sum[key]+=$2
+                while(j>1 && val[key,j-1]>$2+0) {val[key,j]=val[key,j-1]; j--}
+                val[key,j]=$2+0; metric[key]=$1; unit[key]=$3
+            }
+            END {for(k=1;k<=keys;k++) {key=order[k]; n=count[key]; m=metric[key]; u=unit[key]
+                printf "%s_mean\t%.3f\t%s\t%d samples\n",m,sum[key]/n,u,n
+                printf "%s_p50\t%.3f\t%s\t%d samples\n",m,val[key,rank(n,.50)],u,n
+                printf "%s_p95\t%.3f\t%s\t%d samples\n",m,val[key,rank(n,.95)],u,n
+                printf "%s_p99\t%.3f\t%s\t%d samples\n",m,val[key,rank(n,.99)],u,n
+            }}' "${_tmp}/samples"
+    } > "${_report}" || return 1
+    mv -f "${_report}" "${_dir}/${_label}.tsv" || return 1
+    if [ -n "${_json}" ]; then util::json_table < "${_dir}/${_label}.tsv"; else cat "${_dir}/${_label}.tsv"; fi
+)
+
+perf::compare(){
+    local _tsv _guest _before _after _dir
+    if [ "$1" = -J ]; then shift; util::json_output perf::compare -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then shift; _tsv=1; fi
+    [ "$#" -ge 1 ] && [ "$#" -le 3 ] || help::show perf 1
+    _guest="$1"; _before="${2:-baseline}"; _after="${3:-latest}"
+    util::check_name "${_guest}" && profile::valid_name "${_before}" && profile::valid_name "${_after}" || help::show perf 1
+    _dir="${vm_dir}/.config/performance/${_guest}"
+    [ -f "${_dir}/${_before}.tsv" ] && [ -f "${_dir}/${_after}.tsv" ] || util::err "benchmark reports not found for ${_guest} (${_before}, ${_after})"
+    util::tsv_row METRIC BEFORE AFTER UNIT DELTA_PERCENT
+    awk -F '\t' 'NR==FNR {if(FNR>1) {key=$1 SUBSEP $3; old[key]=$2; names[key]=$1; units[key]=$3; order[++n]=key};next}
+        FNR>1 {
+            key=$1 SUBSEP $3; seen[key]=1
+            printf "%s\t%s\t%s\t%s\t",$1,(key in old?old[key]:"-"),$2,$3
+            if(!(key in old) || old[key]!~/^[0-9]+([.][0-9]+)?$/ || $2!~/^[0-9]+([.][0-9]+)?$/ || old[key]+0==0) print "-"
+            else printf "%+.2f\n",100*($2-old[key])/old[key]
+        }
+        END {for(i=1;i<=n;i++) {key=order[i]; if(!seen[key]) printf "%s\t%s\t-\t%s\t-\n",names[key],old[key],units[key]}}' "${_dir}/${_before}.tsv" "${_dir}/${_after}.tsv"
+}
+
+# Test only a known guest endpoint and only when explicitly invoked.
+perf::network(){
+    local _json _throughput _reverse _opt _guest _address _data _rc=0 _count=8 OPTIND=1
+    local VM_NEIGHBORS VM_GUEST_IP VM_GUEST_IP_SOURCE VM_GUEST_SSH_USER VM_GUEST_STREAM_APP
+    while getopts Jbr _opt; do
+        case "${_opt}" in J) _json=1 ;; b) _throughput=1 ;; r) _reverse=-R ;; *) help::show perf 1 ;; esac
+    done
+    shift $((OPTIND-1))
+    [ "$#" -eq 1 ] && util::check_name "$1" && datastore::get_guest "$1" || help::show perf 1
+    [ -z "${_reverse}" ] || [ -n "${_throughput}" ] || help::show perf 1
+    _guest="$1"
+    [ -n "$(vm::bhyve_pid "${_guest}")" ] || util::err "guest must be running"
+    config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
+    VM_NEIGHBORS=$(network::neighbors)
+    network::guest_addresses Running
+    _address="${VM_GUEST_IP%%,*}"
+    util::valid_ip "${_address}" || util::err "guest address unavailable"
+    if [ -n "${_throughput}" ]; then
+        command -v iperf3 >/dev/null 2>&1 || util::err "install iperf3 on the host and run iperf3 -s in the guest"
+        timeout 15 iperf3 -c "${_address}" -t 5 ${_reverse} ${_json:+-J}
+        return $?
+    fi
+    case "${_address}" in *:*) _data=$(LC_ALL=C timeout 12 ping6 -n -c "${_count}" -i 0.25 "${_address}" 2>&1) || _rc=$? ;; *) _data=$(LC_ALL=C timeout 12 ping -n -c "${_count}" -i 0.25 "${_address}" 2>&1) || _rc=$? ;; esac
+    if [ -z "${_json}" ]; then
+        printf '%s\n' "${_data}"
+        route -n get "${_address}" 2>/dev/null || true
+        return "${_rc}"
+    fi
+    {
+        util::tsv_row METRIC VALUE UNIT SOURCE
+        util::tsv_row Address "${_address}" - "${VM_GUEST_IP_SOURCE}"
+        printf '%s\n' "${_data}" | awk -v total="${_count}" '
+            !/DUP!/ && match($0,/time[=<][0-9.]+/) {v=substr($0,RSTART+5,RLENGTH-5)+0; j=++n; sum+=v; squares+=v*v; while(j>1 && a[j-1]>v){a[j]=a[j-1];j--};a[j]=v}
+            function rank(p, r) {r=int(n*p);return r<n*p?r+1:r}
+            END {printf "Packet_loss\t%.2f\tpercent\tICMP\n",100*(total-n)/total
+                if(n) {avg=sum/n; variance=squares/n-avg*avg;printf "RTT_mean\t%.3f\tms\tICMP\n",avg;printf "RTT_p50\t%.3f\tms\tICMP\nRTT_p95\t%.3f\tms\tICMP\nRTT_p99\t%.3f\tms\tICMP\n",a[rank(.50)],a[rank(.95)],a[rank(.99)];printf "RTT_stddev\t%.3f\tms\tICMP\nRTT_jitter_range\t%.3f\tms\tICMP\n",sqrt(variance>0?variance:0),a[n]-a[1]}}'
+        _data=$(route -n get "${_address}" 2>/dev/null | awk '/interface:/ {print $2;exit}')
+        util::tsv_row Interface "${_data:--}" - routing
+    } | util::json_table
+}
+
+# Detect only unambiguous device names; GPT labels, mixed pools and remote
+# storage can be classified explicitly with perf tier.
+perf::nvme_pool(){
+    zpool status -P "$1" 2>/dev/null | awk '
+        $1~/^\// && $2~/^(ONLINE|DEGRADED|FAULTED|OFFLINE|UNAVAIL|REMOVED)$/ {
+            devices++; if($1!~/^\/dev\/(nda[0-9]+|nvd[0-9]+|nvme[0-9]+ns[0-9]+)(p[0-9]+)?$/) other=1
+        }
+        END {exit !(devices && !other)}'
+}
+
+# The fast selector checks free space and ranks tagged or detected fast
+# stores before others. Unknown device layers keep the auto tier.
+perf::storage(){
+    local _tsv _ds _tier _available _type _source _disk
+    if [ "$1" = -J ]; then shift; util::json_output perf::storage -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then _tsv=1; shift; fi
+    [ "$#" -eq 0 ] || help::show perf 1
+    util::table_row "${_tsv}" '%-18s %-10s %-16s %-10s %-30s %s\n' DATASTORE TIER AVAILABLE_BYTES TYPE PATH TIER_SOURCE
+    for _ds in ${VM_DATASTORE_LIST}; do
+        datastore::get "${_ds}" || continue
+        config::core::get "_tier" "perf_tier_${_ds}" auto || true
+        _source=configured
+        [ "${_tier}" != auto ] || _source=unknown
+        if [ "${VM_DS_ZFS}" = 1 ]; then
+            _type=ZFS
+            _available=$(zfs get -H -p -o value available "${VM_DS_ZFS_DATASET}" 2>/dev/null) || _available="-"
+            if [ "${_tier}" = auto ] && perf::nvme_pool "${VM_DS_ZFS_DATASET%%/*}"; then _tier=fast; _source="NVMe pool"; fi
+        else
+            _type=Directory
+            _available=$(df -Pk "${VM_DS_PATH}" 2>/dev/null | awk 'NR==2 {printf "%.0f",$4*1024}')
+            if [ "${_tier}" = auto ]; then
+                _disk=$(df -Pk "${VM_DS_PATH}" 2>/dev/null | awk 'NR==2 {print $1}')
+                if printf '%s\n' "${_disk}" | grep -Eq '^/dev/(nda[0-9]+|nvd[0-9]+|nvme[0-9]+ns[0-9]+)(p[0-9]+)?$'; then _tier=fast; _source="NVMe device"; fi
+            fi
+        fi
+        util::table_row "${_tsv}" '%-18s %-10s %-16s %-10s %-30s %s\n' "${_ds}" "${_tier}" "${_available:--}" "${_type}" "${VM_DS_PATH}" "${_source}"
+    done
+    return 0
+}
+
+perf::tier(){
+    [ "$#" -eq 2 ] && datastore::get "$1" || help::show perf 1
+    case "$2" in fast|bulk|auto) ;; *) help::show perf 1 ;; esac
+    config::core::set "perf_tier_$1" "$2"
+}
+
+perf::storage_select(){
+    local _bytes
+    _bytes=$(perf::size_bytes "$1") || return 1
+    perf::storage -T | awk -F '\t' -v bytes="${_bytes}" 'NR>1 && $3~/^[0-9]+$/ && $3>=bytes {
+        priority=($2=="fast"?3:($2=="bulk"?1:2)); if(priority>best || (priority==best && $3>space)) {best=priority;space=$3;name=$1}
+    } END {if(!best) exit 1;print name}'
+}
+
+perf::template_bytes() (
+    local _template="$1" _override="$2" _disk _dev _size _bytes _num=0 _total=0
+    [ -f "${_template}" ] || return 1
+    config::load "${_template}"
+    while config::get "_disk" "disk${_num}_name" && [ -n "${_disk}" ]; do
+        config::get "_dev" "disk${_num}_dev" file || true
+        config::get "_size" "disk${_num}_size" 20G || true
+        if [ "${_num}" -eq 0 ] && [ -n "${_override}" ]; then _size="${_override}"; fi
+        case "${_dev}" in custom|iscsi) ;; *)
+            _bytes=$(perf::size_bytes "${_size}") || return 1
+            _total=$((_total+_bytes)) ;;
+        esac
+        _num=$((_num+1))
+    done
+    printf '%s\n' "${_total}"
+)
+
+# Run bounded synthetic I/O only against a private scratch file on the
+# selected datastore. No guest image, zvol or physical disk is opened.
+perf::disk_test() (
+    local _json _tmp _space _version
+    if [ "$1" = -J ]; then _json=--output-format=json; shift; fi
+    [ "$#" -eq 1 ] && datastore::get "$1" || help::show perf 1
+    _version=$(fio --version 2>/dev/null) || util::err "install the fio storage benchmarking tool"
+    case "${_version}" in fio-*) ;; *) util::err "the installed fio command is not the Flexible I/O Tester" ;; esac
+    _space=$(df -Pk "${VM_DS_PATH}" | awk 'NR==2 {print $4}')
+    [ "${_space:-0}" -ge 262144 ] || util::err "at least 256 MiB of datastore space is required"
+    _tmp=$(mktemp -d "${VM_DS_PATH}/.perf-fio.XXXXXX") || return 1
+    trap 'rm -rf "${_tmp}"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cd "${_tmp}" || return 1
+    timeout -k 5 30 fio ${_json} --name=global --filename=scratch --size=128m --ioengine=psync \
+        --direct=1 --iodepth=1 --numjobs=1 --name=sequential-write --rw=write --bs=1m --end_fsync=1 \
+        --name=random-read --stonewall --rw=randread --bs=4k --time_based=1 --runtime=5
+)
+
+perf::bases(){
+    local _tsv _ds _root _name _used _referenced _clones _source
+    if [ "$1" = -J ]; then shift; util::json_output perf::bases -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then _tsv=1; shift; fi
+    [ "$#" -eq 0 ] || help::show perf 1
+    util::table_row "${_tsv}" '%-15s %-40s %-15s %-15s %-25s %s\n' DATASTORE SNAPSHOT USED_BYTES REFERENCED_BYTES CLONES SOURCE
+    for _ds in ${VM_DATASTORE_LIST}; do
+        datastore::get "${_ds}" && [ "${VM_DS_ZFS}" = 1 ] || continue
+        _root="${VM_DS_ZFS_DATASET}/.cloud-bases"
+        zfs list -H -p -r -t snapshot -o name,used,referenced,clones,vm-bhyve:cloud-source "${_root}" 2>/dev/null | \
+        while IFS="$(printf '\t')" read -r _name _used _referenced _clones _source; do
+            case "${_name}" in "${_root}"/sha*@base)
+                util::table_row "${_tsv}" '%-15s %-40s %-15s %-15s %-25s %s\n' "${_ds}" "${_name}" "${_used}" "${_referenced}" "${_clones}" "${_source}" ;; esac
+        done
+    done
+    return 0
+}
+
+# Inspect or change NIC configuration with explicit driver selection. The
+# staged-add path lets Windows keep its existing e1000 until virtio drivers
+# have been installed and tested in the guest.
+perf::nics(){
+    local _tsv _guest _num=0 _type _switch _mtu _mac _sid _actual
+    if [ "$1" = -J ]; then shift; util::json_output perf::nics -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then shift; _tsv=1; fi
+    [ "$#" -eq 1 ] && util::check_name "$1" && datastore::get_guest "$1" || help::show perf 1
+    _guest="$1"
+    config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
+    util::table_row "${_tsv}" '%-7s %-14s %-16s %-12s %-12s %s\n' INDEX MODEL SWITCH MTU SWITCH_MTU MAC
+    while config::get "_type" "network${_num}_type" && [ -n "${_type}" ]; do
+        config::get "_switch" "network${_num}_switch" "" || true
+        config::get "_mtu" "network${_num}_mtu" "" || true
+        config::get "_mac" "network${_num}_mac" "" || true
+        _actual=""; _sid=""
+        if switch::id "_sid" "${_switch}"; then _actual=$(switch::interface_mtu "${_sid}"); fi
+        util::table_row "${_tsv}" '%-7s %-14s %-16s %-12s %-12s %s\n' "${_num}" "${_type}" "${_switch:--}" "${_mtu:-default}" "${_actual:--}" "${_mac:--}"
+        _num=$((_num+1))
+    done
+    return 0
+}
+
+perf::nic_set() (
+    local _guest="$1" _num="$2" _model="$3" _switch="$4" _mtu="${5:-}" _type _list _sid _actual _path _temp _settings _mac=""
+    [ "$#" -ge 4 ] && [ "$#" -le 5 ] && util::check_name "${_guest}" && datastore::get_guest "${_guest}" || help::show perf 1
+    case "${_model}" in virtio-net|e1000) ;; *) help::show perf 1 ;; esac
+    vm::confirm_stopped "${_guest}" && ! vm::has_saved_state "${_guest}" || util::err "power off the guest completely before changing virtual hardware"
+    _path="${VM_DS_PATH}/${_guest}/${_guest}.conf"
+    config::load "${_path}"
+    if [ "${_num}" = add ]; then
+        _num=0
+        while config::get "_type" "network${_num}_type" && [ -n "${_type}" ]; do _num=$((_num+1)); done
+        _mac=$(vm::new_mac) || return 1
+    else
+        case "${_num}" in ""|*[!0-9]*) help::show perf 1 ;; esac
+        config::get "_type" "network${_num}_type" && [ -n "${_type}" ] || util::err "unknown NIC index"
+        if [ "${_switch}" = - ]; then config::get "_switch" "network${_num}_switch" "" || true; fi
+    fi
+    config::core::get "_list" switch_list "" || true
+    switch::check_name "${_switch}" && util::contains_word "${_list}" "${_switch}" || util::err "select an existing virtual switch"
+    if [ -n "${_mtu}" ]; then
+        [ "${_model}" = virtio-net ] && perf::duration "${_mtu}" 1280 9000 || util::err "MTU requires virtio-net and 1280-9000 bytes"
+        switch::type "_type" "${_switch}" || true
+        case "${_type}" in
+            vale|netgraph) [ "${_mtu}" = 1500 ] || util::err "jumbo MTU requires a verified bridge path" ;;
+            *) switch::id "_sid" "${_switch}" && [ "$(switch::interface_mtu "${_sid}")" = "${_mtu}" ] || util::err "MTU must match the host switch" ;;
+        esac
+    fi
+    _settings=$(mktemp) || return 1
+    _temp=$(mktemp "${_path}.XXXXXX") || { rm -f "${_settings}"; return 1; }
+    trap 'rm -f "${_settings}" "${_temp}"' EXIT
+    trap 'exit 1' HUP INT TERM
+    {
+        printf '%s\n' "network${_num}_type=${_model}" "network${_num}_switch=${_switch}" "network${_num}_mtu=${_mtu}"
+        [ -z "${_mac}" ] || printf '%s\n' "network${_num}_mac=${_mac}"
+    } > "${_settings}" || return 1
+    cp -p "${_path}" "${_temp}" && config::render_settings "${_path}" "${_settings}" > "${_temp}" && mv -f "${_temp}" "${_path}" || return 1
+    echo "Configured network${_num} (${_model}) for ${_guest}"
+)
+
+perf::dispatch(){
+    local _cmd="$1"
+    [ "$#" -ge 1 ] || help::show perf 1
+    shift
+    case "${_cmd}" in
+        audit) perf::audit "$@" ;;
+        plan) perf::plan "$@" ;;
+        apply) profile::guard perf::apply_locked "$@" ;;
+        sample) perf::sample "$@" ;;
+        monitor) perf::monitor "$@" ;;
+        benchmark) perf::benchmark "$@" ;;
+        compare) perf::compare "$@" ;;
+        network) perf::network "$@" ;;
+        nics) perf::nics "$@" ;;
+        nic) profile::guard perf::nic_set "$@" ;;
+        jail-limits) rctl::jail_limits "$@" ;;
+        jail-limit) rctl::jail_limit "$@" ;;
+        storage) perf::storage "$@" ;;
+        disk) perf::disk_test "$@" ;;
+        bases) perf::bases "$@" ;;
+        tier) profile::guard perf::tier "$@" ;;
+        help) help::show perf ;;
+        *) help::show perf 1 ;;
+    esac
+}
+
+# Presets only affect newly created datasets/volumes. Preserve unrelated
+# template properties (especially sync and encryption settings).
+perf::zfs_options(){
+    local _preset="$1" _kind="$2" _options="$3" _size _property _option
+    case "${_preset}:${_kind}" in
+        latency:dataset) _property=recordsize; _size=16K ;;
+        throughput:dataset) _property=recordsize; _size=128K ;;
+        latency:zvol) _property=volblocksize; _size=16K ;;
+        throughput:zvol) _property=volblocksize; _size=64K ;;
+        *) return 1 ;;
+    esac
+    for _option in ${_options}; do
+        case "${_option}" in compression=*|${_property}=*) ;; *) printf '%s ' "${_option}" ;; esac
+    done
+    printf 'compression=lz4 %s=%s\n' "${_property}" "${_size}"
+}

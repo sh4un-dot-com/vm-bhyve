@@ -31,7 +31,10 @@ install: install-core install-ui
 vm-lockfd: src/vm-lockfd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/vm-lockfd.c
 
-install-core: vm-lockfd
+vm-waitchange: src/vm-waitchange.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/vm-waitchange.c
+
+install-core: vm-lockfd vm-waitchange
 	$(MKDIR) -p "$(BINDIR)" "$(LIBDIR)" "$(LIBDIR)/os"
 	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
 	    sed -e 's|/usr/local/lib/vm-bhyve|$(PREFIX)/lib/vm-bhyve|g' $(PROG) > "$$tmp" && \
@@ -41,6 +44,7 @@ install-core: vm-lockfd
 	    $(INSTALL) -m 555 "$$tmp" "$(BINDIR)/vm-bhyve-inventory"
 	$(INSTALL) lib/* "$(LIBDIR)/"
 	$(INSTALL) -m 555 vm-lockfd "$(LIBDIR)/vm-lockfd"
+	$(INSTALL) -m 555 vm-waitchange "$(LIBDIR)/vm-waitchange"
 	$(INSTALL) os/* "$(LIBDIR)/os/"
 
 	$(MKDIR) -p "$(EXAMPLESDIR)"
@@ -97,11 +101,11 @@ vmdir:
 
 .MAIN: clean
 clean:
-	rm -f vm-lockfd
+	rm -f vm-lockfd vm-waitchange
 
 test: test-shell test-ui
 
-test-shell: vm-lockfd
+test-shell: vm-lockfd vm-waitchange
 	@set -e; case $$(uname -s) in FreeBSD|MidnightBSD) shell=sh ;; *) shell=bash ;; esac; \
 	for script in vm lib/* rc.d/* ui/vm-bhyve-plasma src/vm-bhyve-inventory; do "$$shell" -n "$$script"; done; \
 	export LIB="$$(pwd)"; \

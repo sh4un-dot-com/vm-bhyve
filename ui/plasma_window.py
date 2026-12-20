@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt, QProcess, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, QProcess, QSettings, QTemporaryDir, QTimer
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -61,6 +61,11 @@ from PySide6.QtWidgets import (
 )
 
 from vm_bhyve_plasma import (
+    STREAM_PRESETS,
+    audio_environment,
+    compare_metrics,
+    moonlight_options,
+    telemetry_rows,
     columns_for,
     command_argv,
     guest_actions,
@@ -134,7 +139,8 @@ GROUP_COLUMNS = ["GROUP", "MEMBERS"]
 SNAPSHOT_COLUMNS = ["SNAPSHOT", "CREATED", "USED", "REFERENCED", "CLONES", "HOLDS", "KEEP"]
 JAIL_COLUMNS = ["NAME", "STATE", "BACKEND", "JID", "IPV4", "IPV6", "PATH"]
 DOCTOR_COLUMNS = ["CHECK", "STATUS", "DETAILS"]
-PAGE_TITLES = ["Guests", "Profiles", "Catalog", "Devices", "Snapshots", "Jails", "Diagnostics", "About"]
+PERF_COLUMNS = ["METRIC", "VALUE", "UNIT", "SOURCE"]
+PAGE_TITLES = ["Guests", "Profiles", "Catalog", "Devices", "Snapshots", "Jails", "Diagnostics", "Performance", "About"]
 QUICK_PROFILES = ["desktop", "work", "dev", "gaming", "clean"]
 
 
@@ -167,30 +173,77 @@ def themed_icon(widget, name, fallback):
 
 
 def fill_table(table, rows, columns, select_column=None, select_value=None):
+    # Preserve row objects, selection and scroll position during polling.
+    # QTableWidget can resort rows after changes, so address them by key.
+    columns = list(columns)
+    values = [tuple(row.get(key, "") for key in columns) for row in rows]
+    fingerprint = (tuple(columns), tuple(values))
+    if getattr(table, "_vm_fingerprint", None) == fingerprint:
+        return False
+    old_columns = [table.horizontalHeaderItem(i).text() if table.horizontalHeaderItem(i) else ""
+                   for i in range(table.columnCount())]
+    same_schema = old_columns == columns
+    key = select_column or (columns[0] if columns else None)
+    key_column = columns.index(key) if key in columns else None
+    keyed = key_column is not None and len({row[key_column] for row in values}) == len(values)
     table.blockSignals(True)
+    table.setUpdatesEnabled(False)
     table.setSortingEnabled(False)
-    table.clear()
-    table.setColumnCount(len(columns))
-    table.setHorizontalHeaderLabels(columns)
-    table.setRowCount(len(rows))
-    for r, row in enumerate(rows):
-        for c, key in enumerate(columns):
-            item = QTableWidgetItem(row.get(key, ""))
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            table.setItem(r, c, item)
-    header = table.horizontalHeader()
-    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-    if columns:
-        header.setSectionResizeMode(len(columns) - 1, QHeaderView.ResizeMode.Stretch)
-    table.setSortingEnabled(True)
-    if select_column and select_value and select_column in columns:
-        index = columns.index(select_column)
-        for row in range(table.rowCount()):
-            if table.item(row, index).text() == select_value:
-                table.selectRow(row)
-                break
-    table.blockSignals(False)
+    try:
+        if not same_schema:
+            table.clear()
+            table.setColumnCount(len(columns))
+            table.setHorizontalHeaderLabels(columns)
+            table.setRowCount(0)
+        if keyed:
+            wanted = {row[key_column] for row in values}
+            seen = set()
+            for index in reversed(range(table.rowCount())):
+                cell = table.item(index, key_column)
+                if cell is None or cell.text() not in wanted or cell.text() in seen:
+                    table.removeRow(index)
+                else:
+                    seen.add(cell.text())
+            positions = {table.item(index, key_column).text(): index for index in range(table.rowCount())}
+            for row in values:
+                index = positions.get(row[key_column])
+                if index is None:
+                    index = table.rowCount()
+                    table.insertRow(index)
+                for col, value in enumerate(row):
+                    _update_cell(table, index, col, value)
+        else:
+            table.setRowCount(len(values))
+            for index, row in enumerate(values):
+                for col, value in enumerate(row):
+                    _update_cell(table, index, col, value)
+        if not same_schema:
+            header = table.horizontalHeader()
+            header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            if columns:
+                header.setSectionResizeMode(len(columns) - 1, QHeaderView.ResizeMode.Stretch)
+        table.setSortingEnabled(True)
+        if select_column and select_value and select_column in columns:
+            index = columns.index(select_column)
+            for row in range(table.rowCount()):
+                if table.item(row, index).text() == select_value:
+                    table.selectRow(row)
+                    break
+    finally:
+        table.setUpdatesEnabled(True)
+        table.blockSignals(False)
+    table._vm_fingerprint = fingerprint
+    return True
 
+
+def _update_cell(table, row, column, value):
+    item = table.item(row, column)
+    if item is None:
+        item = QTableWidgetItem(value)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        table.setItem(row, column, item)
+    elif item.text() != value:
+        item.setText(value)
 
 def selected_text(table, column):
     row = table.currentRow()
@@ -270,6 +323,24 @@ class MainWindow(QMainWindow):
         self._device_mode = "list"
         self._controls = {}
         self._guest_rows = []
+        self._profile_rows = []
+        self._stream_settings = QSettings("vm-bhyve", "Plasma")
+        self._moonlight_help = {}
+        self._ssh_controls = None
+        self._watch_proc = QProcess(self)
+        self._watch_buffer = bytearray()
+        self._watch_args = []
+        self._watch_failed = False
+        self._watch_replacing = False
+        self._watch_received = False
+        self._watch_proc.readyReadStandardOutput.connect(self._read_watch)
+        self._watch_proc.readyReadStandardError.connect(lambda: self._watch_proc.readAllStandardError())
+        self._watch_proc.finished.connect(self._watch_finished)
+        self._watch_proc.errorOccurred.connect(self._watch_error)
+        QApplication.instance().aboutToQuit.connect(self._stop_watch)
+        self._metrics_proc = QProcess(self)
+        self._metrics_proc.finished.connect(self._metrics_finished)
+        self._metrics_proc.errorOccurred.connect(self._metrics_error)
         self._guest_states = None
         self._jail_states = None
         self._proc.readyReadStandardOutput.connect(self._read_out)
@@ -289,6 +360,7 @@ class MainWindow(QMainWindow):
         self.snapshots = self._table()
         self.jails = self._table()
         self.diagnostics = self._table()
+        self.performance = self._table()
         self.guest_name = QLineEdit()
         self.guest_name.setPlaceholderText("guest name, or leave blank to use the catalog name")
         self.profile_label = QLabel("no profile is active")
@@ -324,6 +396,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._snapshots_tab())
         self.stack.addWidget(self._jails_tab())
         self.stack.addWidget(self._diagnostics_tab())
+        self.stack.addWidget(self._performance_tab())
         self.stack.addWidget(self._about_tab())
 
         self.nav = QListWidget()
@@ -340,6 +413,7 @@ class MainWindow(QMainWindow):
             ("Snapshots", "document-save", QStyle.StandardPixmap.SP_DriveHDIcon),
             ("Jails", "network-server", QStyle.StandardPixmap.SP_ComputerIcon),
             ("Diagnostics", "dialog-information", QStyle.StandardPixmap.SP_MessageBoxInformation),
+            ("Performance", "utilities-system-monitor", QStyle.StandardPixmap.SP_ComputerIcon),
             ("About", "help-about", QStyle.StandardPixmap.SP_MessageBoxInformation),
         )
         for label, icon_name, fallback in nav_items:
@@ -403,6 +477,10 @@ class MainWindow(QMainWindow):
         self._poll_timer.setInterval(5000)
         self._poll_timer.timeout.connect(self._poll)
         self._poll_timer.start()
+        self._metrics_timer = QTimer(self)
+        self._metrics_timer.setInterval(3000)
+        self._metrics_timer.timeout.connect(self._poll_metrics)
+        self._metrics_timer.start()
 
     def _table(self):
         table = QTableWidget()
@@ -505,6 +583,8 @@ class MainWindow(QMainWindow):
         connections = QMenu(self.connect_menu)
         for key in ("ssh", "rdp", "guest_vnc", "pair", "stream"):
             connections.addAction(self._controls[key]["action"])
+        connections.addSeparator()
+        connections.addAction("Streaming settings", lambda: self.configure_stream(self._need_guest()))
         self.connect_menu.setMenu(connections)
         more_menu.addSeparator()
         more_menu.addAction("Export Ansible inventory", self.export_inventory)
@@ -635,6 +715,8 @@ class MainWindow(QMainWindow):
                                   mutation=action in ("start", "stop", "restart"))
             self.jail_buttons[action] = button
             buttons.append(button)
+        self.jail_buttons["limits"] = self._button("Resource limits", self.jail_limits, mutation=True)
+        buttons.append(self.jail_buttons["limits"])
         layout.addLayout(self._row(*buttons))
         layout.addWidget(self.jails, 1)
         return page
@@ -646,6 +728,382 @@ class MainWindow(QMainWindow):
         layout.addLayout(self._row(self._button("Run host diagnostics", self.refresh_diagnostics)))
         layout.addWidget(self.diagnostics, 1)
         return page
+
+    def _performance_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.perf_guest = QComboBox()
+        self.perf_guest.addItem("Host (all)")
+        self.perf_profile = QComboBox()
+        self.perf_live = QCheckBox("Live metrics")
+        self.perf_live.toggled.connect(lambda enabled: self._poll_metrics() if enabled else None)
+        layout.addLayout(self._row(
+            QLabel("Guest"), self.perf_guest,
+            self._button("Sample", self.refresh_performance), self.perf_live,
+            self._button("Benchmark", self.benchmark_guest, mutation=True),
+            self._button("Compare", self.compare_benchmarks),
+        ))
+        layout.addLayout(self._row(
+            QLabel("Profile"), self.perf_profile,
+            self._button("Plan tuning", lambda: self.performance_plan(False)),
+            self._button("Save tuning", lambda: self.performance_plan(True), mutation=True),
+            self._button("Host audit", self.performance_audit),
+        ))
+        tools = QToolButton()
+        tools.setText("Tests and integrations")
+        tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(tools)
+        menu.addAction("Network test", self.performance_network)
+        menu.addAction("Storage benchmark (fio)", self.performance_disk)
+        menu.addAction("ZFS cloud bases", lambda: self._performance_command(["bases", "-J"]))
+        menu.addAction("Virtio network configuration", self.configure_nic)
+        menu.addAction("Create isolated VALE switch", self.create_vale_switch)
+        menu.addAction("Moonlight settings", lambda: self.configure_stream(self.performance_guest_name()))
+        menu.addAction("PipeWire diagnostics", self.audio_diagnostics)
+        menu.addAction("Import guest telemetry", lambda: self.import_telemetry(False))
+        menu.addAction("Compare guest captures", lambda: self.import_telemetry(True))
+        tools.setMenu(menu)
+        layout.addLayout(self._row(self._button("Storage", self.performance_storage),
+                                   self._button("Set storage tier", self.storage_tier, mutation=True), tools))
+        layout.addWidget(self.performance, 1)
+        return page
+
+    @staticmethod
+    def _update_choices(combo, choices):
+        old = combo.currentText()
+        if [combo.itemText(i) for i in range(combo.count())] == choices:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(choices)
+        if old in choices:
+            combo.setCurrentText(old)
+        combo.blockSignals(False)
+
+    def performance_guest_name(self):
+        name = self.perf_guest.currentText()
+        return name if valid_name(name) else ""
+
+    def _require_performance_guest(self):
+        name = self.performance_guest_name()
+        if not name:
+            self._status.setText("Select a guest on the Performance page")
+        return name
+
+    def _performance_rows(self, rows):
+        if rows and not {"METRIC", "VALUE"}.issubset(rows[0]):
+            columns = list(rows[0])
+        else:
+            columns = columns_for(rows, PERF_COLUMNS)
+        self._fill(self.performance, rows, columns)
+
+    def _performance_result(self, out):
+        self._performance_rows(parse_table(out))
+
+    def _performance_command(self, args, after=None, *, mutation=False):
+        self.perf_live.setChecked(False)
+        self._run(command_argv(["perf", *args]), after or self._performance_result, mutation=mutation)
+
+    def performance_audit(self):
+        self._performance_command(["audit", "-J"])
+
+    def refresh_performance(self):
+        name = self.performance_guest_name()
+        self._performance_command(["sample", "-J", *([name] if name else [])])
+
+    def performance_plan(self, apply):
+        name = self.perf_profile.currentText()
+        if not valid_identifier(name):
+            self._status.setText("Select a workspace profile")
+            return
+
+        def preview(out):
+            rows = parse_table(out)
+            self._performance_rows(rows)
+            if not apply:
+                return
+            if any(row.get("STATUS") == "Blocked" for row in rows):
+                self._status.setText("Performance plan is blocked")
+                return
+            body = "\n".join(f"{row['TARGET']}  {row['SETTING']} = {row['VALUE']}" for row in rows)
+            body += "\n\nSettings take effect when guests next start from a powered-off state."
+            if self._review(f"Save tuning for {name}", body, "Save settings"):
+                self._performance_command(["apply", name], lambda out: self._show_detail("Performance settings", out), mutation=True)
+
+        self._performance_command(["plan", "-J", name], preview)
+
+    def benchmark_guest(self):
+        name = self._require_performance_guest()
+        if not name:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Benchmark {name}")
+        layout = QVBoxLayout(dialog)
+        note = QLabel("Run the workload you want to measure inside the guest. The benchmark records host and VM metrics while it runs.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        label = QComboBox()
+        label.setEditable(True)
+        label.addItems(["baseline", "latest"])
+        count = QSpinBox()
+        count.setRange(1, 60)
+        count.setValue(10)
+        form.addRow("Report name", label)
+        form.addRow("One-second samples", count)
+        layout.addLayout(form)
+        self._dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        report = label.currentText().strip()
+        if not valid_identifier(report) or len(report) > 60:
+            self._status.setText("Invalid report name")
+            return
+        self._performance_command(["benchmark", "-J", "-n", str(count.value()), "-s", report, name], mutation=True)
+
+    def compare_benchmarks(self):
+        name = self._require_performance_guest()
+        if not name:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Compare {name} benchmarks")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        before, after = QLineEdit("baseline"), QLineEdit("latest")
+        form.addRow("Before", before)
+        form.addRow("After", after)
+        layout.addLayout(form)
+        self._dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        labels = [before.text().strip(), after.text().strip()]
+        if not all(valid_identifier(label) and len(label) <= 60 for label in labels):
+            self._status.setText("Invalid report label")
+            return
+        self._performance_command(["compare", "-J", name, *labels])
+
+    def performance_network(self):
+        name = self._require_performance_guest()
+        if not name:
+            return
+        choices = ["Latency and packet loss", "Throughput to guest (iperf3)",
+                   "Throughput from guest (iperf3)", "Tailscale connection path"]
+        choice, ok = QInputDialog.getItem(self, "Network test", "Test", choices, 0, False)
+        if not ok:
+            return
+        if choice == choices[3]:
+            tailscale = shutil.which("tailscale")
+            row = next((row for row in self._guest_rows if row.get("NAME") == name), {})
+            addresses = guest_addresses(row.get("IP", ""))
+            if not tailscale or not addresses:
+                self._status.setText("Tailscale and a guest address are required")
+                return
+            self._run([tailscale, "ping", "--c", "3", "--timeout=3s", addresses[0]],
+                      lambda out: self._show_detail("Tailscale connection path", out))
+            return
+        args = ["network", "-J"]
+        if choice != choices[0]:
+            args.append("-b")
+            if choice == choices[2]:
+                args.append("-r")
+            self._show_detail("Network throughput", "Run iperf3 -s inside the guest. The test transfers data for five seconds.")
+            self._performance_command([*args, name], self._iperf_result)
+        else:
+            self._performance_command([*args, name])
+
+    def configure_nic(self):
+        name = self._require_performance_guest()
+        if not name:
+            return
+        if self._guest_state(name) != "stopped":
+            self._status.setText("Power off the guest before changing network hardware")
+            return
+
+        def choose(out):
+            rows = parse_table(out)
+            self._performance_rows(rows)
+            dialog = QDialog(self)
+            dialog.setWindowTitle(f"Virtual network — {name}")
+            layout = QVBoxLayout(dialog)
+            form = QFormLayout()
+            nic = QComboBox()
+            nic.addItem("Add a secondary NIC", "add")
+            for row in rows:
+                nic.addItem(f"NIC {row['INDEX']} ({row['MODEL']})", row["INDEX"])
+            model = QComboBox()
+            model.addItems(["virtio-net", "e1000"])
+            switch = QLineEdit("public")
+            mtu = QLineEdit()
+            mtu.setPlaceholderText("Default, or match the switch MTU")
+            for label, widget in (("Adapter", nic), ("Model", model), ("Switch", switch), ("Guest MTU", mtu)):
+                form.addRow(label, widget)
+            layout.addLayout(form)
+            note = QLabel("For Windows, add a secondary virtio NIC first and install/test the driver in the guest before changing the existing adapter. A VALE switch is an isolated fabric unless its ports are connected separately.")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+
+            def populate():
+                row = next((row for row in rows if row["INDEX"] == nic.currentData()), None)
+                if row:
+                    model.setCurrentText(row["MODEL"])
+                    switch.setText(row["SWITCH"] if row["SWITCH"] != "-" else "public")
+                    mtu.setText(row["MTU"] if row["MTU"] != "default" else "")
+                else:
+                    model.setCurrentText("virtio-net")
+                    mtu.clear()
+            nic.currentIndexChanged.connect(lambda _index: populate())
+            self._dialog_buttons(dialog, layout)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            switch_name = switch.text().strip()
+            if not valid_identifier(switch_name):
+                self._status.setText("Enter an existing switch name")
+                return
+            args = ["nic", name, str(nic.currentData()), model.currentText(), switch_name]
+            if mtu.text().strip():
+                args.append(mtu.text().strip())
+            self._performance_command(args, lambda _out: self._performance_command(["nics", "-J", name]), mutation=True)
+        self._performance_command(["nics", "-J", name], choose)
+
+    def create_vale_switch(self):
+        name, ok = QInputDialog.getText(self, "Create isolated VALE switch", "Switch name", text="fastnet")
+        if not ok or not valid_identifier(name.strip()):
+            return
+        self._run(command_argv(["switch", "create", "-t", "vale", name.strip()]), mutation=True)
+
+    def _iperf_result(self, out):
+        report = json.loads(out)
+        if report.get("error"):
+            raise ValueError(report["error"])
+        end = report.get("end", {})
+        rows = []
+        for name, key in (("Send throughput", "sum_sent"), ("Receive throughput", "sum_received")):
+            data = end.get(key, {})
+            if "bits_per_second" in data:
+                rows.append({"METRIC": name, "VALUE": f"{data['bits_per_second'] / 1e6:.2f}", "UNIT": "Mbps", "SOURCE": "iperf3"})
+            if "retransmits" in data:
+                rows.append({"METRIC": "Retransmissions", "VALUE": str(data["retransmits"]), "UNIT": "packets", "SOURCE": "iperf3 sender"})
+        if not rows:
+            raise ValueError("No throughput data returned by iperf3")
+        self._performance_rows(rows)
+
+    def performance_disk(self):
+        def choose(out):
+            rows = parse_table(out)
+            if not rows:
+                return
+            name, ok = QInputDialog.getItem(self, "Storage benchmark", "Datastore (128 MiB scratch file)",
+                                             [row["DATASTORE"] for row in rows], 0, False)
+            if ok:
+                self._performance_command(["disk", "-J", name], self._fio_result, mutation=True)
+        self._performance_command(["storage", "-J"], choose)
+
+    def _fio_result(self, out):
+        report = json.loads(out)
+        rows = []
+        for job in report.get("jobs", []):
+            if job.get("error", 0):
+                raise ValueError(f"fio job {job.get('jobname')} failed ({job['error']})")
+            for operation in ("read", "write"):
+                metrics = job.get(operation, {})
+                if not metrics.get("io_bytes"):
+                    continue
+                source = job.get("jobname", "fio")
+                prefix = f"{source} {operation}"
+                for label, key, unit, scale in (("throughput", "bw_bytes", "MiB/s", 1048576),
+                                                 ("IOPS", "iops", "ops/s", 1)):
+                    if key in metrics:
+                        rows.append({"METRIC": f"{prefix} {label}", "VALUE": f"{metrics[key] / scale:.3f}", "UNIT": unit, "SOURCE": "fio, direct I/O requested"})
+                latency = metrics.get("clat_ns", {}).get("percentile", {})
+                for percentile in ("95.000000", "99.000000"):
+                    if percentile in latency:
+                        rows.append({"METRIC": f"{prefix} completion p{int(float(percentile))}", "VALUE": f"{latency[percentile] / 1e6:.3f}", "UNIT": "ms", "SOURCE": "fio"})
+        if not rows:
+            raise ValueError("No storage measurements returned by fio")
+        self._performance_rows(rows)
+
+    def performance_storage(self):
+        self._performance_command(["storage", "-J"])
+
+    def storage_tier(self):
+        def choose(out):
+            rows = parse_table(out)
+            if not rows:
+                return
+            names = [row["DATASTORE"] for row in rows]
+            name, ok = QInputDialog.getItem(self, "Storage tier", "Datastore", names, 0, False)
+            if not ok:
+                return
+            tiers = ["auto", "fast", "bulk"]
+            current = next((row.get("TIER") for row in rows if row["DATASTORE"] == name), "auto")
+            tier, ok = QInputDialog.getItem(self, "Storage tier", "Preferred storage tier", tiers,
+                                            tiers.index(current) if current in tiers else 0, False)
+            if ok:
+                self._performance_command(["tier", name, tier], lambda _out: self.performance_storage(), mutation=True)
+        self._performance_command(["storage", "-J"], choose)
+
+    def audio_diagnostics(self):
+        tool = shutil.which("pw-top")
+        if not tool:
+            self._show_detail("PipeWire diagnostics", "Install PipeWire tools in the desktop or Linux guest. Use pw-top to inspect QUANT, RATE and ERR. At 48 kHz, 128, 256 and 512 frames take 2.67, 5.33 and 10.67 ms per audio period.")
+            return
+        self._run([tool, "-b", "-n", "1"], lambda out: self._show_detail("PipeWire diagnostics", out +
+                  "\nPeriod in milliseconds = 1000 × QUANT / RATE. ERR counts underruns/errors. Choose the lowest stable audio quantum."))
+
+    def import_telemetry(self, compare):
+        def choose(title):
+            path, _ = QFileDialog.getOpenFileName(self, title, str(Path.home()), "CSV files (*.csv);;All files (*)")
+            if not path:
+                return None
+            source = Path(path)
+            if source.stat().st_size > 100 * 1024 * 1024:
+                raise ValueError("Choose a capture under 100 MiB")
+            with source.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
+                return telemetry_rows(stream)
+
+        try:
+            first = choose("Select baseline guest capture" if compare else "Import guest telemetry")
+            if first is None:
+                return
+            if compare:
+                second = choose("Select comparison guest capture")
+                if second is None:
+                    return
+                first = compare_metrics(first, second)
+            self.perf_live.setChecked(False)
+            self._performance_rows(first)
+        except (OSError, ValueError) as error:
+            self._status.setText(str(error))
+
+    def _poll_metrics(self):
+        if not self.perf_live.isChecked() or not self.isVisible() or self.stack.currentIndex() != 7 or not self._poll_allowed:
+            return
+        if self._metrics_proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        name = self.performance_guest_name()
+        self._metrics_guest = name
+        args = command_argv(["perf", "sample", "-J", *([name] if name else [])])
+        self._metrics_proc.start(args[0], args[1:])
+        self._metrics_proc.closeWriteChannel()
+
+    def _metrics_finished(self, code, status):
+        out = bytes(self._metrics_proc.readAllStandardOutput()).decode("utf-8", "replace")
+        err = bytes(self._metrics_proc.readAllStandardError()).decode("utf-8", "replace")
+        if not self.perf_live.isChecked() or self.stack.currentIndex() != 7 or self.performance_guest_name() != self._metrics_guest:
+            return
+        try:
+            if code or status != QProcess.ExitStatus.NormalExit:
+                raise ValueError(err.strip() or "Performance sample failed")
+            self._performance_result(out)
+        except ValueError as error:
+            self.perf_live.setChecked(False)
+            self._status.setText(str(error))
+
+    def _metrics_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.perf_live.setChecked(False)
+            self._status.setText(self._metrics_proc.errorString())
 
     def _about_tab(self):
         page = QWidget()
@@ -774,10 +1232,12 @@ class MainWindow(QMainWindow):
         self._apply_search()
         if index == 3 and self.devices.rowCount() == 0:
             self.refresh_devices()
-        if index in (4, 5, 6):
+        if index in (4, 5, 6, 7):
             self.refresh_current()
         if index == 0:
             self._sync_guest_actions()
+        if hasattr(self, "_poll_timer") and not self._watch_failed:
+            self._poll()
 
     def _apply_search(self):
         table = self._current_table()
@@ -786,7 +1246,7 @@ class MainWindow(QMainWindow):
         self._sync_guest_actions()
 
     def _current_table(self):
-        tables = [self.guests, self.profiles, self.catalog, self.devices, self.snapshots, self.jails, self.diagnostics, None]
+        tables = [self.guests, self.profiles, self.catalog, self.devices, self.snapshots, self.jails, self.diagnostics, self.performance, None]
         index = self.stack.currentIndex()
         if index < 0 or index >= len(tables):
             return None
@@ -888,10 +1348,13 @@ class MainWindow(QMainWindow):
         if self._needs_initial_refresh:
             self._needs_initial_refresh = False
             self.refresh_all()
+        if hasattr(self, "_poll_timer") and not self._watch_failed:
+            self._poll()
 
     def closeEvent(self, event):
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.hide()
+            self._poll()
             event.ignore()
             return
         if self._mutation_pending():
@@ -944,6 +1407,123 @@ class MainWindow(QMainWindow):
             return
         self._status.setText(f"Opened graphical console for {name}")
 
+    def stream_settings(self, name):
+        raw = self._stream_settings.value(f"stream/{name}", "{}", type=str)
+        settings = json.loads(raw)
+        moonlight_options(settings)
+        audio_environment(settings)
+        return settings
+
+    def configure_stream(self, name):
+        if not valid_name(name):
+            self._status.setText("Select a guest for streaming settings")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Moonlight streaming — {name}")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        preset = QComboBox()
+        preset.addItems([*STREAM_PRESETS, "Custom"])
+        resolution = QComboBox()
+        resolution.setEditable(True)
+        resolution.addItems(["Client default", "1280x720", "1920x1080", "2560x1440", "3840x2160"])
+        fps, bitrate, packet = QSpinBox(), QSpinBox(), QSpinBox()
+        for spin, maximum in ((fps, 240), (bitrate, 150000), (packet, 9000)):
+            spin.setRange(0, maximum)
+            spin.setSpecialValueText("Client default")
+        codec, decoder, pacing, overlay, audio = (QComboBox() for _ in range(5))
+        ssh_reuse = QCheckBox("Reuse SSH connections for up to 60 seconds")
+        codec.addItems(["Client default", "auto", "H.264", "HEVC", "AV1"])
+        decoder.addItems(["Client default", "auto", "hardware", "software"])
+        for control in (pacing, overlay):
+            control.addItems(["Client default", "Enabled", "Disabled"])
+        audio.addItems(["Client default", "128", "256", "512", "1024"])
+        fields = (("Preset", preset), ("Resolution", resolution), ("Frame rate", fps), ("Bitrate (Kbps)", bitrate),
+                  ("Packet size (bytes)", packet), ("Codec", codec), ("Decoder", decoder),
+                  ("Frame pacing", pacing), ("Performance overlay", overlay), ("PipeWire quantum (48 kHz)", audio))
+        for label, widget in fields:
+            form.addRow(label, widget)
+        layout.addLayout(form)
+        layout.addWidget(ssh_reuse)
+        note = QLabel("Choose a codec supported by both GPUs. The optional PipeWire quantum is a per-client latency request. Use the performance overlay to measure network and decoder delays.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        def load(settings):
+            resolution.setCurrentText(settings.get("resolution", "Client default"))
+            fps.setValue(settings.get("fps", 0))
+            bitrate.setValue(settings.get("bitrate", 0))
+            packet.setValue(settings.get("packet_size", 0))
+            codec.setCurrentText(settings.get("codec", "Client default"))
+            decoder.setCurrentText(settings.get("decoder", "Client default"))
+            for key, control in (("frame_pacing", pacing), ("overlay", overlay)):
+                control.setCurrentIndex((1 if settings[key] else 2) if key in settings else 0)
+            audio.setCurrentText(str(settings["audio_quantum"]) if settings.get("audio_quantum") else "Client default")
+            ssh_reuse.setChecked(settings.get("ssh_reuse") is True)
+
+        try:
+            saved = self.stream_settings(name)
+        except (ValueError, TypeError):
+            saved = {}
+        preset.setCurrentText("Custom" if saved else "Client defaults")
+        load(saved)
+        preset.currentTextChanged.connect(lambda value: load(STREAM_PRESETS[value]) if value in STREAM_PRESETS else None)
+        self._dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        settings = {}
+        for key, control in (("resolution", resolution), ("codec", codec), ("decoder", decoder)):
+            value = control.currentText().strip()
+            if value != "Client default":
+                settings[key] = value
+        for key, control in (("fps", fps), ("bitrate", bitrate), ("packet_size", packet)):
+            if control.value():
+                settings[key] = control.value()
+        for key, control in (("frame_pacing", pacing), ("overlay", overlay)):
+            if control.currentIndex():
+                settings[key] = control.currentIndex() == 1
+        if audio.currentIndex():
+            settings["audio_quantum"] = int(audio.currentText())
+        if ssh_reuse.isChecked():
+            settings["ssh_reuse"] = True
+        try:
+            moonlight_options(settings)
+            audio_environment(settings)
+        except ValueError as error:
+            self._status.setText(str(error))
+            return
+        self._stream_settings.setValue(f"stream/{name}", json.dumps(settings))
+        self._status.setText(f"Saved streaming settings for {name}")
+
+    def _launch_stream(self, argv, settings, name):
+        options = moonlight_options(settings)
+        env = audio_environment(settings)
+
+        def launch(help_text=None):
+            if help_text is not None:
+                self._moonlight_help[argv[0]] = help_text
+                missing = [option for option in options if option.startswith("--") and
+                           option.replace("--no-", "--") not in help_text]
+                if missing:
+                    self._status.setText("Moonlight client does not support " + ", ".join(missing))
+                    return
+            try:
+                if env is None:
+                    subprocess.Popen([*argv, *options])
+                else:
+                    subprocess.Popen([*argv, *options], env=env)
+            except OSError as error:
+                self._status.setText(str(error))
+                return
+            self._status.setText(f"Opened stream connection for {name}")
+
+        if not options:
+            launch()
+        elif argv[0] in self._moonlight_help:
+            launch(self._moonlight_help[argv[0]])
+        else:
+            self._run([argv[0], "stream", "--help"], launch, key="moonlight-capabilities")
+
     def connect_guest(self, protocol):
         name = self._need_guest()
         action = {"vnc": "guest_vnc", "stream": "stream", "pair": "pair"}.get(protocol, protocol)
@@ -967,6 +1547,14 @@ class MainWindow(QMainWindow):
                         self._status.setText("Invalid SSH user in guest configuration")
                         return
                     args += ["-l", user]
+                if self.stream_settings(name).get("ssh_reuse") is True:
+                    if self._ssh_controls is None:
+                        self._ssh_controls = QTemporaryDir()
+                    if not self._ssh_controls.isValid():
+                        self._status.setText("Could not create SSH connection socket directory")
+                        return
+                    args += ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+                             "-o", "ControlPath=" + self._ssh_controls.path() + "/%C"]
                 self._terminal([*args, "--", address])
                 return
             if protocol in ("rdp", "vnc"):
@@ -986,6 +1574,8 @@ class MainWindow(QMainWindow):
                         self._status.setText("Invalid Moonlight application name")
                         return
                     args.append(app)
+                    self._launch_stream(args, self.stream_settings(name), name)
+                    return
                 subprocess.Popen(args)
         except (OSError, ValueError) as error:
             self._status.setText(str(error))
@@ -1047,18 +1637,20 @@ class MainWindow(QMainWindow):
             self.refresh_snapshots,
             self.refresh_jails,
             self.refresh_diagnostics,
+            self.refresh_performance,
             lambda: None,
         ]
         if 0 <= index < len(actions):
             actions[index]()
 
     def refresh_all(self):
+        self._watch_failed = False
         self.refresh_guests()
         self.refresh_profiles()
         self.refresh_catalog()
         if self.stack.currentIndex() == 3:
             self.refresh_devices()
-        elif self.stack.currentIndex() in (4, 5, 6):
+        elif self.stack.currentIndex() in (4, 5, 6, 7):
             self.refresh_current()
 
     def refresh_guests(self, quiet=False):
@@ -1093,13 +1685,97 @@ class MainWindow(QMainWindow):
         self._run(command_argv(["doctor", "-J"]), self._got_diagnostics, key="diagnostics")
 
     def _poll(self):
-        # Never accumulate automatic reads behind downloads or transitions.
-        if self._busy or self._queue or self._completing or not self._poll_allowed:
+        # Keep the read-only watcher independent from long-running guest
+        # transitions, image downloads and backup transfers.
+        if not self._poll_allowed:
+            if self._watch_proc.state() != QProcess.ProcessState.NotRunning:
+                self._watch_replacing = True
+                self._watch_proc.closeWriteChannel()
+            return
+        active = any(state_kind(row.get("STATE", "")) in ("running", "starting", "stopping", "rebooting", "bootloader")
+                     for row in self._guest_rows)
+        interval = 30 if not self.isVisible() else (5 if active else 15)
+        if self._mutation_pending() and self.isVisible():
+            interval = 2
+        if self._poll_timer.interval() != interval * 1000:
+            self._poll_timer.setInterval(interval * 1000)
+        if not self._watch_failed:
+            args = ["watch", "-q", "-i", str(interval)]
+            if self.runtime.isChecked():
+                args.append("-v")
+            if self.stack.currentIndex() == 5:
+                args.append("-j")
+            if self._watch_proc.state() == QProcess.ProcessState.NotRunning:
+                self._watch_args = args
+                self._watch_received = False
+                self._watch_buffer.clear()
+                argv = command_argv(args)
+                self._watch_proc.start(argv[0], argv[1:])
+            elif self._watch_args != args and not self._watch_replacing:
+                self._watch_replacing = True
+                self._watch_proc.closeWriteChannel()
+            return
+        # Compatibility with an older backend that has no watch command.
+        if self._busy or self._queue or self._completing:
             return
         self.refresh_guests(quiet=True)
         self.refresh_profiles(quiet=True)
         if self.stack.currentIndex() == 5:
             self.refresh_jails(quiet=True)
+
+    def _read_watch(self):
+        self._watch_buffer.extend(bytes(self._watch_proc.readAllStandardOutput()))
+        if len(self._watch_buffer) > 16 * 1024 * 1024:
+            self._watch_failed = True
+            self._watch_proc.closeWriteChannel()
+            self._watch_buffer.clear()
+            return
+        while b"\n" in self._watch_buffer:
+            line, _, remaining = self._watch_buffer.partition(b"\n")
+            self._watch_buffer = bytearray(remaining)
+            try:
+                data = json.loads(line)
+                guests = data["guests"]
+                profile = data["profile"]
+                self._got_guests(json.dumps(guests))
+                if profile and isinstance(profile, list):
+                    row = profile[0]
+                    state, name = row.get("STATE"), row.get("PROFILE", "")
+                    self._got_profile_status(name if state == "Active" else f"{name} (degraded)" if state == "Degraded" else "no profile is active")
+                if "-j" in self._watch_args:
+                    self._got_jails(json.dumps(data["jails"]))
+                self._watch_received = True
+            except (ValueError, TypeError, KeyError, AttributeError):
+                self._watch_failed = True
+                self._watch_proc.closeWriteChannel()
+                return
+
+    def _watch_finished(self, code, status):
+        self._read_watch()
+        self._watch_proc.readAllStandardError()
+        if self._watch_replacing:
+            self._watch_replacing = False
+            if self._poll_allowed and not getattr(self, "_watch_shutdown", False):
+                QTimer.singleShot(0, self._poll)
+        else:
+            self._watch_failed = True
+            if code in (126, 127):
+                self._poll_allowed = False
+
+    def _watch_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._watch_failed = True
+
+    def _stop_watch(self):
+        self._watch_shutdown = True
+        self._poll_allowed = False
+        self._watch_replacing = True
+        if self._watch_proc.state() != QProcess.ProcessState.NotRunning:
+            self._watch_proc.closeWriteChannel()
+            self._watch_proc.waitForFinished(500)
+        if self._metrics_proc.state() != QProcess.ProcessState.NotRunning:
+            self._metrics_proc.terminate()
+            self._metrics_proc.waitForFinished(500)
 
     def _set_device_mode(self, mode):
         self.dev_list_btn.setChecked(mode == "list")
@@ -1363,9 +2039,14 @@ class MainWindow(QMainWindow):
         dataset.setPlaceholderText("tank/backups/guest")
         base = QLineEdit()
         base.setPlaceholderText("Optional existing snapshot name")
+        rate = QLineEdit()
+        rate.setPlaceholderText("Profile default, or 40M (requires mbuffer)")
+        compressed = QCheckBox("Send compressed ZFS blocks")
         form.addRow("SSH host", host)
         form.addRow("Remote dataset", dataset)
         form.addRow("Incremental base", base)
+        form.addRow("Bandwidth limit", rate)
+        form.addRow(compressed)
         layout.addLayout(form)
         buttons = self._dialog_buttons(dialog, layout)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Back up")
@@ -1375,9 +2056,33 @@ class MainWindow(QMainWindow):
             self._status.setText("Enter a backup host, remote dataset and valid incremental base")
             return
         args = ["backup", "send"]
+        if compressed.isChecked():
+            args.append("-c")
+        if rate.text().strip():
+            args += ["-l", rate.text().strip()]
         if base.text().strip():
             args += ["-i", base.text().strip()]
         self._run(command_argv([*args, target, host.text().strip(), dataset.text().strip()]), mutation=True)
+
+    def jail_limits(self):
+        name = selected_text(self.jails, "NAME")
+        if not valid_identifier(name) or selected_text(self.jails, "STATE") != "Running":
+            self._status.setText("Select a running jail")
+            return
+
+        def choose(out):
+            rows = parse_table(out)
+            self._show_detail(f"Resource limits — {name}", "\n".join(row["RULE"] for row in rows) or "No jail resource limits configured")
+            resource, ok = QInputDialog.getItem(self, "Jail resource limit", "Resource",
+                                                ["cpu", "readbps", "writebps", "readiops", "writeiops"], 0, False)
+            if not ok:
+                return
+            prompt = "Percent of one logical CPU, or off" if resource == "cpu" else "Rate (e.g. 40M for bandwidth or 1000 for IOPS), or off"
+            value, ok = QInputDialog.getText(self, "Jail resource limit", prompt)
+            if ok and value.strip():
+                self._run(command_argv(["perf", "jail-limit", name, resource, value.strip()]),
+                          lambda result: self._show_detail("Jail resource limit", result), mutation=True)
+        self._run(command_argv(["perf", "jail-limits", "-J", name]), choose)
 
     def jail_action(self, action):
         name = selected_text(self.jails, "NAME")
@@ -1561,6 +2266,11 @@ class MainWindow(QMainWindow):
         memory = QLineEdit(cloud.get("MEMORY", "4G"))
         disk = QLineEdit(cloud.get("DISK", "32G"))
         datastore = QLineEdit("default")
+        fast_storage = QCheckBox("Choose datastore by tier and available space")
+        fast_storage.toggled.connect(lambda enabled: datastore.setDisabled(enabled))
+        linked = QCheckBox("Reuse verified ZFS cloud base (linked clone)")
+        storage_preset = QComboBox()
+        storage_preset.addItems(["Template default", "latency", "throughput"])
         key = QLineEdit()
         default_key = Path.home() / ".ssh/id_ed25519.pub"
         if default_key.is_file():
@@ -1581,7 +2291,10 @@ class MainWindow(QMainWindow):
             form.addRow(label, widget)
         form.addRow("SSH public key", key_row)
         form.addRow("Network configuration", network)
+        form.addRow("ZFS storage preset", storage_preset)
         layout.addLayout(form)
+        layout.addWidget(fast_storage)
+        layout.addWidget(linked)
         layout.addWidget(start)
         self._dialog_buttons(dialog, layout)
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -1595,7 +2308,12 @@ class MainWindow(QMainWindow):
             self._status.setText("Choose a readable public SSH key")
             return
         args = ["os", "deploy", "-c", str(cpu.value()), "-m", memory.text().strip(), "-s", disk.text().strip(),
-                "-d", datastore.text().strip() or "default", "-k", str(path.absolute())]
+                "-k", str(path.absolute())]
+        args += ["-F"] if fast_storage.isChecked() else ["-d", datastore.text().strip() or "default"]
+        if linked.isChecked():
+            args.append("-L")
+        if storage_preset.currentIndex():
+            args += ["-P", storage_preset.currentText()]
         if network.text().strip():
             args += ["-n", network.text().strip()]
         if not start.isChecked():
@@ -1767,7 +2485,8 @@ class MainWindow(QMainWindow):
                 success = False
                 err = str(error)
         if not success:
-            self._poll_allowed = False
+            if job.quiet or not refresh:
+                self._poll_allowed = False
             message = err.strip() or "Command failed"
             self._last_status = message.splitlines()[-1]
             self._show_detail("Command failed", (out + "\n" + err).strip())
@@ -1801,7 +2520,9 @@ class MainWindow(QMainWindow):
         self._sync_guest_actions()
 
     def _fill(self, table, rows, columns, select_column=None, select_value=None):
-        fill_table(table, rows, columns, select_column, select_value)
+        changed = fill_table(table, rows, columns, select_column, select_value)
+        if not changed:
+            return
         if table in (self.guests, self.jails):
             self.paint_states(table)
         if table is self._current_table():
@@ -1811,6 +2532,7 @@ class MainWindow(QMainWindow):
     def _got_guests(self, out):
         rows = parse_table(out)
         self._guest_rows = rows
+        self._update_choices(self.perf_guest, ["Host (all)", *[row["NAME"] for row in rows]])
         states = {row.get("NAME", ""): state_kind(row.get("STATE", "")) for row in rows}
         self._notify_changes(self._guest_states, states, "Guest")
         self._guest_states = states
@@ -1855,6 +2577,10 @@ class MainWindow(QMainWindow):
 
     def _got_profiles(self, out):
         rows = parse_table(out)
+        if rows == self._profile_rows and self.profiles.columnCount():
+            return
+        self._profile_rows = rows
+        self._update_choices(self.perf_profile, [row["PROFILE"] for row in rows])
         self._fill(self.profiles, rows, columns_for(rows, PROFILE_COLUMNS), "PROFILE", selected_text(self.profiles, "PROFILE"))
         self._rebuild_quick(rows)
 

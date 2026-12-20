@@ -6,6 +6,7 @@
 # CLI must never enter fixture mode from its environment.
 unset VM_TEST_ROOT VM_TEST_QUIRKS VM_TEST_CFG_FAILS VM_OS_DIR VM_EXAMPLES
 unset DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE DEVICE_DESCRIPTIONS
+unset VM_CLOUD_BASE VM_STORAGE_PRESET
 
 # get libs
 if [ -e "/usr/local/lib/vm-bhyve" ]; then
@@ -38,5 +39,7 @@ fi
 . "${LIB}/vm-jail"
 . "${LIB}/vm-wizard"
 . "${LIB}/vm-backup"
+. "${LIB}/vm-perf"
+. "${LIB}/vm-metrics"
 
 . "${LIB}/vm-base"

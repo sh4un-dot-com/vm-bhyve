@@ -9,10 +9,13 @@ make install places a menu entry and a tray autostart file for KDE.
 """
 
 import ipaddress
+import csv
 import json
+import math
 import os
 import re
 import sys
+from statistics import mean
 
 VM_PATH = "/usr/local/sbin/vm"
 HELPER_PATH = "/usr/local/libexec/vm-bhyve-plasma-helper"
@@ -237,7 +240,7 @@ def columns_for(rows, preferred):
 def read_command(args):
     if not args:
         return False
-    if args[0] in ("version", "list", "info", "doctor", "inventory"):
+    if args[0] in ("version", "list", "info", "doctor", "inventory", "watch"):
         return True
     if len(args) < 2:
         return False
@@ -249,6 +252,7 @@ def read_command(args):
         "os": ("list", "show", "versions"),
         "snapshot": ("list", "retain") if "-f" not in args else ("list",),
         "jail": ("list", "info"),
+        "perf": ("audit", "plan", "sample", "compare", "storage", "nics", "bases", "jail-limits"),
     }.get(args[0], ())
 
 
@@ -276,6 +280,163 @@ def command_argv(args, control=False, interactive=False):
 def interactive_argv(args):
     return command_argv(args, interactive=True)
 
+
+
+# Moonlight's client defaults remain available for older installations.
+# All explicit arguments are validated before being passed to its CLI.
+STREAM_PRESETS = {
+    "Client defaults": {},
+    "Competitive (1080p / 120 FPS)": {"resolution": "1920x1080", "fps": 120, "bitrate": 25000,
+                                      "decoder": "hardware", "frame_pacing": False, "overlay": True},
+    "High quality (4K / 60 FPS)": {"resolution": "3840x2160", "fps": 60, "bitrate": 60000,
+                                    "decoder": "hardware", "frame_pacing": True, "overlay": True},
+    "Remote (720p / 60 FPS)": {"resolution": "1280x720", "fps": 60, "bitrate": 8000,
+                                "packet_size": 1024, "frame_pacing": True, "overlay": True},
+    "Desktop (1080p / 60 FPS)": {"resolution": "1920x1080", "fps": 60, "bitrate": 15000,
+                                  "frame_pacing": True, "overlay": True},
+}
+
+
+def moonlight_options(settings):
+    args = []
+    if not isinstance(settings, dict):
+        raise ValueError("Invalid streaming settings")
+    resolution = settings.get("resolution")
+    if resolution:
+        if not re.fullmatch(r"[0-9]{3,5}x[0-9]{3,5}", str(resolution)):
+            raise ValueError("Invalid streaming resolution")
+        width, height = map(int, resolution.split("x"))
+        if not (320 <= width <= 8192 and 240 <= height <= 8192):
+            raise ValueError("Streaming resolution is out of range")
+        args += ["--resolution", resolution]
+    for key, option, minimum, maximum in (
+        ("fps", "fps", 20, 240), ("bitrate", "bitrate", 500, 150000),
+        ("packet_size", "packet-size", 512, 9000),
+    ):
+        value = settings.get(key)
+        if value is not None:
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"Invalid streaming {key}")
+            args += [f"--{option}", str(value)]
+    for key, option, allowed in (
+        ("codec", "video-codec", ("auto", "H.264", "HEVC", "AV1")),
+        ("decoder", "video-decoder", ("auto", "hardware", "software")),
+    ):
+        value = settings.get(key)
+        if value:
+            if value not in allowed:
+                raise ValueError(f"Invalid streaming {key}")
+            args += [f"--{option}", value]
+    for key, option in (("frame_pacing", "frame-pacing"), ("overlay", "performance-overlay")):
+        if key in settings:
+            if type(settings[key]) is not bool:
+                raise ValueError(f"Invalid streaming {key}")
+            args.append(f"--{option}" if settings[key] else f"--no-{option}")
+    return args
+
+
+def audio_environment(settings):
+    quantum = settings.get("audio_quantum", 0)
+    if type(quantum) is not int or quantum not in (0, 128, 256, 512, 1024):
+        raise ValueError("Invalid PipeWire audio quantum")
+    if not quantum:
+        return None
+    return {**os.environ, "PIPEWIRE_LATENCY": f"{quantum}/48000"}
+
+
+def percentile(values, fraction):
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
+
+
+def telemetry_rows(stream):
+    """Analyze guest-exported PresentMon/MangoHud CSV or numeric metrics.
+
+    PresentMon captures may span several processes/swapchains. Analyze the
+    longest series and identify it in the results. MangoHud rows can be
+    interval samples, so describe percentiles as capture sample statistics.
+    """
+    reader = csv.reader(stream)
+    columns = None
+    for fields in reader:
+        headers = [re.sub(r"[^a-z0-9]", "", value.lower()) for value in fields]
+        if {"metric", "value", "unit"}.issubset(headers) or any(
+            header in headers for header in ("msbetweenpresents", "frametime", "frametimems")
+        ):
+            columns = headers
+            break
+    if columns is None:
+        raise ValueError("No supported frame-time or metric columns found")
+    series = {}
+    extra = {}
+    generic = {"metric", "value", "unit"}.issubset(columns)
+    frame_key = next((key for key in ("msbetweenpresents", "frametimems", "frametime") if key in columns), None)
+    for fields in reader:
+        if len(fields) != len(columns):
+            continue
+        row = dict(zip(columns, fields))
+        try:
+            if generic:
+                value = float(row["value"])
+                if math.isfinite(value) and row["metric"].strip():
+                    extra.setdefault((row["metric"], row["unit"]), []).append(value)
+                continue
+            value = float(row[frame_key])
+        except (ValueError, TypeError):
+            continue
+        if not math.isfinite(value) or value <= 0:
+            continue
+        identity = " / ".join(row[key] for key in ("application", "processid", "swapchainaddress") if row.get(key))
+        series.setdefault(identity or "Frame capture", []).append(value)
+        for key, unit in (("gpuload", "percent"), ("cpuload", "percent"), ("gputemp", "C"),
+                          ("cpustats", "percent"), ("gpustats", "percent"),
+                          ("msgpubusy", "ms"), ("msclicktophotonlatency", "ms")):
+            if key in row:
+                try:
+                    number = float(row[key])
+                    if math.isfinite(number) and number >= 0:
+                        extra.setdefault((identity, key, unit), []).append(number)
+                except ValueError:
+                    continue
+    report = []
+
+    def metric(name, value, unit, source):
+        report.append({"METRIC": name, "VALUE": f"{value:.3f}", "UNIT": unit, "SOURCE": source})
+
+    if series:
+        identity = max(series, key=lambda name: len(series[name]))
+        frames = series[identity]
+        source = f"{identity} ({len(frames)} samples)"
+        metric("Average FPS (from frame times)", 1000 / mean(frames), "FPS", source)
+        slowest = sorted(frames, reverse=True)[:max(1, math.ceil(len(frames) * 0.01))]
+        metric("1% low (slowest sample mean)", 1000 / mean(slowest), "FPS", source)
+        for fraction in (0.5, 0.95, 0.99):
+            metric(f"Frame time p{int(fraction * 100)}", percentile(frames, fraction), "ms", source)
+        metric("Maximum frame time", max(frames), "ms", source)
+        for (name, key, unit), values in extra.items():
+            if name == identity or (not name and identity == "Frame capture"):
+                metric(f"{key} mean", mean(values), unit, source)
+    else:
+        for (name, unit), values in extra.items():
+            metric(f"{name} mean", mean(values), unit, f"Guest export ({len(values)} samples)")
+            metric(f"{name} p95", percentile(values, 0.95), unit, "Guest export")
+            metric(f"{name} p99", percentile(values, 0.99), unit, "Guest export")
+    if not report:
+        raise ValueError("No valid numeric telemetry samples found")
+    return report
+
+
+def compare_metrics(before, after):
+    previous = {(row["METRIC"], row["UNIT"]): float(row["VALUE"]) for row in before}
+    rows = []
+    for row in after:
+        key = (row["METRIC"], row["UNIT"])
+        if key not in previous:
+            continue
+        old, new = previous[key], float(row["VALUE"])
+        rows.append({"METRIC": key[0], "BEFORE": f"{old:.3f}", "AFTER": f"{new:.3f}", "UNIT": key[1],
+                     "DELTA_PERCENT": f"{100 * (new - old) / old:+.2f}" if old else "-"})
+    return rows
 
 def main(argv=None):
     here = os.path.dirname(os.path.abspath(__file__))

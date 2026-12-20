@@ -673,6 +673,152 @@ Sunshine application name when a guest should launch something other than
 Desktop. The manager invokes the native Moonlight client as the desktop user.
 [Sunshine documentation](https://docs.lizardbyte.dev/projects/sunshine/latest/), [Moonlight Qt FreeBSD port](https://cgit.freebsd.org/ports/tree/games/moonlight-qt)
 
+### Performance manager
+
+The **Performance** page provides hardware-aware profile tuning, live host
+and guest metrics, saved benchmarks, storage placement, network tests and
+remote connection settings. The same operations are available through the
+CLI, with JSON output for automation.
+
+```sh
+vm perf audit
+vm perf plan gaming
+vm perf apply gaming
+vm profile plan gaming
+vm profile apply gaming
+vm perf sample cachyos
+vm perf monitor -J -i 2 cachyos
+vm watch -v -j
+```
+
+The tuning plan reads the scheduler's physical CPU groups and the host's
+allowed CPU mask. It allocates distinct sibling groups to managed vCPUs,
+checks projected guest memory plus the host reserve, prefers a single NUMA
+domain when one fits, and can assign a separate shared CPU pool to named
+background guests. Pinning and memory admission are checked again before a
+worker starts. Host processes can still run on those CPUs. Use the profile's
+existing jail and guest stop lists to reduce other contention.
+
+Set optional performance inputs in a profile such as
+`$vm_dir/.config/profiles/gaming.conf`. Save the plan, then fully stop and
+start guests to activate their updated CPU, memory and resource settings.
+
+```ini
+perf_reserve_cores="2"
+perf_reserve_memory="4G"
+perf_background="buildbox"
+perf_background_cores="1"
+perf_background_cpu="100"
+perf_background_readbps="40M"
+perf_background_writebps="20M"
+perf_backup_rate="40M"
+```
+
+Background caps use RCTL/RACCT, and CPU pools and memory-domain preferences
+use `cpuset`. The CPU percent limit is in units of one logical CPU. The
+generated `cpu_affinity`, `cpu_pool`, `cpu_numa_domain`, `perf_reserve_memory`
+and `perf_background_*` guest settings can also be edited with `vm configure`.
+Keep `wired_memory` enabled where the guest's hardware requires it. Manual
+`bhyve_options` pinning must be migrated to `cpu_affinity` before saving a
+managed tuning plan for that guest. [bhyve](https://man.freebsd.org/cgi/man.cgi?query=bhyve),
+[cpuset](https://man.freebsd.org/cgi/man.cgi?query=cpuset), [rctl](https://man.freebsd.org/cgi/man.cgi?query=rctl).
+
+Running service jails have resource-limit controls on the Jails page. Use
+`vm perf jail-limits -J web` to inspect the current RCTL rules, and set a
+specific cap using commands such as `vm perf jail-limit web cpu 100` or
+`vm perf jail-limit web writebps 20M`. The value `off` removes the selected
+cap. A profile's `post_hook` can reapply a live jail limit after starting
+its services.
+
+#### Measure performance before and after tuning
+
+Run the same gameplay or application workload when collecting each report.
+`benchmark` samples the live workload and saves means, median, p95 and p99
+under a named label in `$vm_dir/.config/performance/<guest>`. Pool I/O
+latency is the average reported by ZFS for each interval. Host GPU metrics
+are available through `nvidia-smi` for GPUs visible to the host driver.
+
+```sh
+vm perf benchmark -s baseline -n 20 cachyos
+vm perf benchmark -s latest -n 20 cachyos
+vm perf compare -J cachyos baseline latest
+vm perf network -J cachyos
+vm perf network -J -b cachyos
+vm perf network -J -b -r cachyos
+```
+
+The throughput tests require `iperf3` on the host and an `iperf3 -s` server
+in the guest. The Performance page also imports MangoHud and PresentMon
+CSV captures and compares frame-time percentiles and sample-based 1% lows.
+For guest GPU, audio or streaming counters, import a CSV with `metric`,
+`value` and `unit` columns. The guest's GPU driver and capture application
+provide measurements for passthrough hardware. [MangoHud](https://github.com/flightlessmango/MangoHud),
+[PresentMon](https://github.com/GameTechDev/PresentMon).
+
+#### Streaming, audio and networking
+
+Use **Connect → Streaming settings** or the Performance page to select a
+Moonlight preset. Competitive, 4K, remote and desktop presets expose
+resolution, refresh rate, bitrate, codec, decoder selection, packet size,
+frame pacing and the performance overlay. Settings are stored per guest
+in the desktop user's configuration. The manager checks CLI options
+against the installed Moonlight client before using them. Hardware codec
+support depends on the guest encoder and host decoder.
+
+PipeWire diagnostics show the audio quantum, rate and error counters when
+`pw-top` is installed. An optional 48 kHz latency request applies to the
+Moonlight process. Remote settings also offer SSH connection reuse, and the
+network test menu can inspect a Tailscale path when the client is installed.
+[Moonlight command-line options](https://github.com/moonlight-stream/moonlight-qt/blob/master/app/cli/commandlineparser.cpp),
+[PipeWire tools](https://docs.pipewire.org/page_man_pw-top_1.html).
+
+Create an isolated VALE network and add a secondary virtio NIC to an
+existing powered-off guest. For Windows, install and test the virtio drivers
+using the extra NIC before replacing an existing e1000 adapter. A configured
+`networkN_mtu` is advertised to virtio-net and checked against the TAP/bridge
+path. Use 1500 bytes for the managed VALE and netgraph paths.
+
+```sh
+vm switch create -t vale fastnet
+vm perf nic cachyos add virtio-net fastnet 1500
+vm perf nics cachyos
+```
+
+#### Fast storage and cloud deployment
+
+Tag configured datastores as `fast`, `bulk` or `auto`. The planner recognizes
+unambiguous NVMe device names in a pool or directly mounted filesystem, and
+automatic placement checks the template's disk capacity requirements. A
+storage benchmark uses a private temporary 128 MiB scratch file and requires
+the `fio` package. Storage presets apply compression and creation-time
+record or volume block sizes suitable as starting points for latency or
+throughput testing.
+
+```sh
+vm perf storage
+vm perf tier nvme fast
+vm perf disk -J nvme
+vm create -F -P latency -t linux-gpu gamingbox
+vm os deploy -F -L -P latency -c 4 -m 8G -k ~/.ssh/id_ed25519.pub debian devbox
+vm perf bases
+```
+
+The `-L` deployment option builds a ZFS base snapshot from a SHA-256 or
+SHA-512 verified image and reuses it for subsequent compatible file-backed
+cloud guests. Each linked guest gets a fresh UUID, virtual MAC and NoCloud
+seed. ZFS keeps origin dependencies while clones exist. Directory datastores
+and incompatible templates use the full image import path. Benchmark the
+presets against your storage workload before choosing one for new guests.
+[OpenZFS workload tuning](https://openzfs.github.io/openzfs-docs/Performance%20and%20Tuning/Workload%20Tuning.html).
+
+The Plasma state watcher uses filesystem notifications and periodic
+reconciliation on FreeBSD. It runs separately from lengthy commands, and
+updates changed table cells while preserving selection and scroll position.
+Inactive or tray-only sessions use a longer reconciliation interval.
+`vm watch -n 1` returns a single JSON object with guest and profile state.
+Catalog version queries use bounded parallel lookups and a five-minute
+cache. Use `vm os versions -R` for fresh lookups.
+
 ### Snapshot history, retention and NAS backups
 
 The Snapshots page shows ZFS restore points, timestamps, space use, clone
@@ -717,6 +863,19 @@ keeps datasets unmounted, inherits the destination mountpoint, and marks the
 replica read-only. Encrypted source datasets use raw ZFS send streams. In Plasma, select
 an existing snapshot, choose **Back up**, and enter the remote host, dataset
 and optional incremental base. [OpenZFS send/receive documentation](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Operations/Send%20and%20Receive.html)
+
+Use `-c` for compressed ZFS send records and `-l` to set an optional send
+bandwidth limit through the `mbuffer` package. Profiles can specify
+`perf_backup_rate` as their default. Backup transfers hold the source and
+incremental base snapshots recursively, serialize by source and destination,
+and release the global lifecycle lock before network I/O.
+Guests with clone origins outside their dataset tree use independent
+filesystem and volume streams so a NAS receives a self-contained copy of
+the chosen snapshot. Incremental sends continue from matching saved GUIDs.
+
+```sh
+vm backup send -c -l 40M -i before-upgrade devbox@next backup@nas tank/vms/devbox
+```
 
 ### Jails and notifications
 

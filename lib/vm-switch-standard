@@ -409,6 +409,8 @@ switch::standard::provision(){
     fi
 
     [ -z "${_tap}" ] && return 1;
+    [ -z "${_custom_tap}" ] && _taplist="${_taplist}${_taplist:+ }${_tap}"
+    switch::set_guest_mtu || { util::log guest "${_name}" "could not configure requested MTU on ${_tap}"; return 1; }
 
     util::log "guest" "${_name}" "initialising network device ${_tap}"
     ifconfig "${_tap}" descr "vmnet/${_name}/${_num}/${_switch:-custom}" group vm-port >/dev/null 2>&1
@@ -421,7 +423,7 @@ switch::standard::provision(){
         config::yesno "network${_num}_span" && _member_type="span"
 
         if [ -n "${_sid}" ]; then
-            _mtu=$(ifconfig "${_sid}" | head -n1 | awk '{print $NF}')
+            _mtu=$(switch::interface_mtu "${_sid}")
 
             if [ "${_mtu}" != "1500" ]; then
                 util::log "guest" "${_name}" "setting mtu of ${_tap} to ${_mtu}"
@@ -429,7 +431,10 @@ switch::standard::provision(){
             fi
 
             util::log "guest" "${_name}" "adding ${_tap} -> ${_sid} (${_switch} ${_member_type})"
-            ifconfig "${_sid}" "${_member_type}" "${_tap}" >/dev/null 2>&1 || util::log "guest" "${_name}" "failed to add ${_tap} to ${_sid}"
+            if ! ifconfig "${_sid}" "${_member_type}" "${_tap}" >/dev/null 2>&1; then
+                util::log "guest" "${_name}" "failed to add ${_tap} to ${_sid}"
+                [ -z "${_vm_mtu}" ] || return 1
+            fi
 
             util::log "guest" "${_name}" "bring up ${_tap} -> ${_sid} (${_switch} ${_member_type})"
             ifconfig "${_tap}" up >/dev/null 2>&1 || util::log "guest" "${_name}" "failed to bring up ${_tap} in ${_sid}"
@@ -445,5 +450,5 @@ switch::standard::provision(){
     [ -n "${_mac}" ] && _devices="${_devices},mac=${_mac}"
 
     _func=$((_func + 1))
-    [ -z "${_custom_tap}" ] && _taplist="${_taplist}${_taplist:+ }${_tap}"
+    return 0
 }

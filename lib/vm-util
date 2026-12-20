@@ -259,6 +259,8 @@ Help / Information
   help          Display help about any subcommand
   version       Display version information about vm-bhyve
   doctor        Check host readiness, firmware, storage, and guest configuration
+  perf          Plan and measure VM performance, resource allocation and storage
+  watch         Stream JSON guest and profile state changes
 
 Host and Infrastructure Management
   init          Initialize the host; should be run after each reboot

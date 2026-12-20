@@ -17,6 +17,77 @@
 .Op Fl TJ
 .Pp
 .Nm
+.Cm perf audit
+.Op Fl TJ
+.Nm
+.Cm perf plan
+.Op Fl TJ
+.Ar profile
+.Nm
+.Cm perf apply
+.Ar profile
+.Nm
+.Cm perf sample
+.Op Fl TJ
+.Op Ar guest
+.Nm
+.Cm perf monitor
+.Op Fl J
+.Op Fl i Ar seconds
+.Op Fl n Ar count
+.Op Ar guest
+.Nm
+.Cm perf benchmark
+.Op Fl J
+.Op Fl n Ar samples
+.Op Fl s Ar label
+.Ar guest
+.Nm
+.Cm perf compare
+.Op Fl TJ
+.Ar guest
+.Op Ar before after
+.Nm
+.Cm perf network
+.Op Fl J
+.Op Fl b
+.Op Fl r
+.Ar guest
+.Nm
+.Cm perf nics
+.Op Fl TJ
+.Ar guest
+.Nm
+.Cm perf nic
+.Ar guest index|add model switch
+.Op Ar mtu
+.Nm
+.Cm perf jail-limits
+.Op Fl J
+.Ar jail
+.Nm
+.Cm perf jail-limit
+.Ar jail resource limit|off
+.Nm
+.Cm perf storage
+.Op Fl TJ
+.Nm
+.Cm perf tier
+.Ar datastore fast|bulk|auto
+.Nm
+.Cm perf disk
+.Op Fl J
+.Ar datastore
+.Nm
+.Cm perf bases
+.Op Fl TJ
+.Nm
+.Cm watch
+.Op Fl vjq
+.Op Fl i Ar seconds
+.Op Fl n Ar count
+.Pp
+.Nm
 .Cm get
 .Ar all
 .Op Ar setting
@@ -80,6 +151,8 @@
 .Nm
 .Cm create
 .Op Fl d Ar datastore
+.Op Fl F
+.Op Fl P Ar preset
 .Op Fl t Ar template
 .Op Fl s Ar size
 .Op Fl c Ar vCPUs
@@ -209,6 +282,7 @@
 .Nm
 .Cm os Cm versions
 .Op Fl TJ
+.Op Fl R
 .Nm
 .Cm os Cm latest
 .Nm
@@ -228,6 +302,8 @@
 .Op Fl m Ar memory
 .Op Fl s Ar disk-size
 .Op Fl d Ar datastore
+.Op Fl FL
+.Op Fl P Ar preset
 .Op Fl n Ar netconfig
 .Op Fl N
 .Fl k Ar public-key
@@ -265,10 +341,14 @@
 .Ar name@snapshot
 .Nm
 .Cm backup create
+.Op Fl c
+.Op Fl l Ar rate
 .Op Fl i Ar base-snapshot
 .Ar guest host dataset
 .Nm
 .Cm backup send
+.Op Fl c
+.Op Fl l Ar rate
 .Op Fl i Ar base-snapshot
 .Ar guest@snapshot host dataset
 .Nm
@@ -819,6 +899,8 @@ network share) where you may want to store iso images.
 .It Xo
 .Cm create
 .Op Fl d Ar datastore
+.Op Fl F
+.Op Fl P Ar preset
 .Op Fl t Ar template
 .Op Fl s Ar size
 .Op Fl c Ar vCPUs
@@ -850,6 +932,14 @@ If not specified, the
 .Sy default
 dataset will be used, which is the location specified in
 .Pa /etc/rc.conf .
+.It Fl F
+Select a datastore by storage tier and available capacity for the template.
+.It Fl P Ar preset
+Apply new ZFS storage properties for the selected
+.Sy latency
+or
+.Sy throughput
+workload. These affect newly created datasets and volumes.
 .It Fl t Ar template
 Specifies the template to use from within the
 .Pa $vm_dir/.templates
@@ -926,6 +1016,92 @@ Report firmware, kernel modules, IOMMU, storage, networking, optional
 dependencies, and guest configuration checks.
 The report can run before normal VM initialization.
 Each row indicates OK, INFO, WARN or ERROR.
+.It Cm perf audit Op Fl TJ
+Report the allowed CPU topology, host NUMA domains, memory and optional
+performance tools. This command can run before normal VM initialization.
+.It Cm perf plan Op Fl TJ Ar profile
+Preview hardware-specific CPU allocation, memory admission and resource limits
+for the guests named in a workspace profile. Physical core sibling groups are
+allocated together, and the plan prefers a single NUMA domain when possible.
+.It Cm perf apply Ar profile
+Save the previewed performance settings to the selected guest configurations.
+Each new worker validates its affinity and memory headroom under the host
+lifecycle lock before allocating bhyve resources. Settings take effect on
+fresh guest starts. The profile can customize
+.Sy perf_reserve_cores ,
+.Sy perf_reserve_memory ,
+.Sy perf_background ,
+.Sy perf_background_cores ,
+.Sy perf_background_cpu ,
+.Sy perf_background_readbps
+and
+.Sy perf_background_writebps .
+Named background guests share a separate process CPU pool and receive
+lower scheduling priority and configured RCTL caps.
+.It Cm perf sample Op Fl TJ Op Ar guest
+Observe a one-second interval of host CPU counters, memory, guest process
+metrics, host tap activity and supported ZFS and GPU statistics.
+.It Cm perf monitor Op Fl J Op Fl i Ar seconds Op Fl n Ar count Op Ar guest
+Repeat passive monitoring. With
+.Fl J
+one complete JSON table is emitted on each line.
+.It Cm perf benchmark Op Fl J Op Fl n Ar samples Op Fl s Ar label Ar guest
+Capture between one and sixty passive samples of the workload and save
+means and nearest-rank percentiles to
+.Pa $vm_dir/.config/performance/ Ns Ar guest .
+The default report label is
+.Sy latest .
+.It Cm perf compare Op Fl TJ Ar guest Op Ar before after
+Compare available metrics in saved reports, including percentage changes.
+The default labels are
+.Sy baseline
+and
+.Sy latest .
+.It Cm perf network Op Fl J Op Fl b Op Fl r Ar guest
+Measure latency and packet loss against a known running guest address.
+.Fl b
+runs a five-second iperf3 client test against a server in the guest.
+.Fl r
+selects the reverse direction for that throughput test.
+.It Cm perf nics Op Fl TJ Ar guest
+List configured NICs, models, switches and guest/host MTUs.
+.It Cm perf nic Ar guest index|add model switch Op Ar mtu
+Configure an existing NIC or add a secondary virtio-net or e1000 adapter.
+Power off the guest and discard suspended state before changing hardware.
+An explicit virtio-net MTU must match a supported backend path.
+.It Cm perf jail-limits Op Fl J Ar jail
+List RCTL rules for a running service jail.
+.It Cm perf jail-limit Ar jail resource limit|off
+Replace a live jail resource cap. The resource can be
+.Sy cpu , readbps , writebps , readiops ,
+or
+.Sy writeiops .
+Use
+.Sy off
+to remove the selected cap. CPU limits are percentages of one logical CPU.
+.It Cm perf storage Op Fl TJ
+List datastore capacity and storage tiers. Recognizable NVMe device paths
+are classified automatically.
+.It Cm perf tier Ar datastore fast|bulk|auto
+Set a preferred datastore tier for automatic placement with
+.Fl F .
+.It Cm perf disk Op Fl J Ar datastore
+Run a bounded fio write/read benchmark against a temporary 128 MiB scratch
+file on the selected datastore. Direct I/O is requested and the scratch file
+is removed after the test.
+.It Cm perf bases Op Fl TJ
+List verified ZFS cloud-image base snapshots and their dependent clones.
+.It Cm watch Op Fl vjq Op Fl i Ar seconds Op Fl n Ar count
+Emit complete JSON objects on state changes, with filesystem notifications
+and periodic reconciliation. Use
+.Fl n Ar 1
+for one batched guest and profile snapshot.
+.Fl v
+includes process statistics,
+.Fl j
+includes jails, and
+.Fl q
+terminates the watcher when the client closes its input pipe.
 .It Cm inventory Op Cm --list | Cm --host Ar guest
 Generate Ansible dynamic inventory JSON from guest names, known IP addresses,
 SSH users, and tags.
@@ -1352,12 +1528,12 @@ Low-latency input is a whole USB controller in the handoff list.
 Per-device USB passthrough, a virtio HID fast path, Looking Glass, and a
 mediated GPU are not provided by this tool.
 .It Cm os Op Cm list Op Fl TJ
-.It Cm os Cm versions Op Fl TJ
+.It Cm os Cm versions Op Fl TJ Op Fl R
 .It Cm os Cm latest
 .It Cm os Cm show Ar name
 .It Cm os Cm fetch Ar name
 .It Cm os Cm install Op Fl k Ar public-key Ar name Op Ar guest
-.It Cm os Cm deploy Op Fl c Ar vCPUs Op Fl m Ar memory Op Fl s Ar disk-size Op Fl d Ar datastore Op Fl n Ar netconfig Op Fl N Fl k Ar public-key Ar name guest
+.It Cm os Cm deploy Op Fl c Ar vCPUs Op Fl m Ar memory Op Fl s Ar disk-size Op Fl d Ar datastore Op Fl FL Op Fl P Ar preset Op Fl n Ar netconfig Op Fl N Fl k Ar public-key Ar name guest
 .It Cm os Cm menu
 List guest operating systems, ask each upstream for the current image,
 and download it into the ISO store.
@@ -1366,7 +1542,9 @@ does not use the network.
 .Cm versions
 and
 .Cm latest
-print the current version.
+print versions with bounded parallel upstream requests and a five-minute display cache.
+.Fl R
+forces fresh version lookups.
 .Cm fetch
 downloads the image to a temporary file and checks its published checksum
 before making it available in the image store.
@@ -1383,6 +1561,14 @@ The CPU, memory, disk size, datastore and network configuration can be
 specified when deploying. Use
 .Fl N
 to leave the new guest stopped.
+.Fl F
+selects a datastore by tier and capacity,
+.Fl P
+sets the storage preset, and
+.Fl L
+reuses a checksum-verified ZFS base snapshot for compatible file-backed
+cloud disks. Linked guests receive separate UUIDs, MAC addresses and
+cloud-init seeds.
 .Cm menu
 uses
 .Nm bsddialog
@@ -1538,8 +1724,8 @@ option can be passed directly into
 .Pp
 The guest must be stopped and any saved execution state must be discarded
 before rollback.
-.It Cm backup create Op Fl i Ar base-snapshot Ar guest host dataset
-.It Cm backup send Op Fl i Ar base-snapshot Ar guest@snapshot host dataset
+.It Cm backup create Op Fl c Op Fl l Ar rate Op Fl i Ar base-snapshot Ar guest host dataset
+.It Cm backup send Op Fl c Op Fl l Ar rate Op Fl i Ar base-snapshot Ar guest@snapshot host dataset
 Create a recursive snapshot of a stopped guest and replicate it over SSH, or
 send an existing snapshot.
 Use
@@ -1550,6 +1736,13 @@ SSH requires batch-mode authentication and permission to receive datasets and
 read snapshot GUIDs. The destination receives the stream without mounting it.
 Both send and receive completion and the resulting remote GUID are checked.
 Local backup snapshots are retained for subsequent incremental sends.
+.Fl c
+requests compressed send records and
+.Fl l
+limits transfer rate with mbuffer. The active workspace profile may set
+.Sy perf_backup_rate
+as a default. Recursive snapshot holds and per-guest and destination locks
+protect a transfer while releasing the global profile lock during network I/O.
 .It Cm jail list Op Fl TJ
 .It Cm jail Cm start | stop | restart | info | console Ar name
 List configured and running native FreeBSD and Bastille jails and manage their
@@ -1865,6 +2058,18 @@ This can be specified in megabytes or gigabytes using the
 and
 .Sy G
 suffixes.
+.It cpu_affinity
+Comma-separated host logical CPU IDs in guest vCPU order. The count must
+match the configured CPU count. Managed mappings reserve physical sibling
+groups against other managed guests.
+.It cpu_pool
+Comma-separated host CPUs used as a whole-process affinity pool.
+Background guest pools may be shared by multiple guests.
+.It cpu_numa_domain
+Preferred host NUMA memory domain for the selected CPU mapping or pool.
+The process receives a cpuset preferred-domain allocation policy.
+.It perf_reserve_memory
+Additional host memory headroom checked before the guest starts.
 .It wired_memory
 Set this to yes in order to have the requested amount of memory wired to the
 guest.
@@ -1942,6 +2147,10 @@ and
 values, replacing
 .Sy X
 with the next available integer.
+.It network0_mtu
+Explicit virtio-net MTU in bytes, from 1280 to 9000. Tap and bridge
+provisioning validates an explicit MTU against the configured switch.
+Use a 1500-byte MTU for VALE or netgraph configurations managed by this tool.
 .It network0_switch
 The virtual switch to connect interface
 .Sy 0

@@ -15,6 +15,10 @@ cd "$(dirname "$0")/.."
 . ./lib/vm-profile
 . ./lib/vm-jail
 . ./lib/vm-backup
+. ./lib/vm-core
+. ./lib/vm-os
+. ./lib/vm-perf
+. ./lib/vm-metrics
 
 fixture=$(mktemp -d /tmp/vm-bhyve-native.XXXXXX)
 pool="vmtest_$$_$(date +%s)"
@@ -49,6 +53,8 @@ VM_TEST_ROOT="${fixture}"
 VM_HOST_ARCH=$(uname -m)
 LIB="${fixture}"
 cc -Wall -Wextra -Werror -o "${LIB}/vm-lockfd" src/vm-lockfd.c
+cc -Wall -Wextra -Werror -o "${LIB}/vm-waitchange" src/vm-waitchange.c
+if "${LIB}/vm-waitchange" 5 -q </dev/null; then exit 1; else test "$?" -eq 2; fi
 cat > "${vm_dir}/testguest/testguest.conf" << EOF
 loader=uefi
 cpu=2
@@ -88,6 +94,53 @@ must cmd::parse snapshot retain -f testguest 1
 if zfs list "${pool}/guests/testguest@auto-20200101" >/dev/null 2>&1; then exit 1; fi
 zfs get -H -o value creation "${pool}/guests/testguest@base" >/dev/null
 zfs get -H -o value creation "${pool}/guests/testguest@auto-20200102" >/dev/null
+
+# Exercise linked deployment with real ZFS snapshots and qemu-img. The
+# disposable source image represents a downloaded, verified cloud image.
+if command -v qemu-img >/dev/null 2>&1; then
+    (
+        VM_TEST_ROOT=""
+        mkdir -p "${vm_dir}/.templates"
+        cat > "${vm_dir}/.templates/cloudtest.conf" << EOF
+loader=uefi
+cpu=1
+memory=128M
+disk0_type=virtio-blk
+disk0_name=disk0.img
+disk0_size=16M
+network0_type=virtio-net
+network0_switch=public
+EOF
+        printf 'source-image\n' > "${fixture}/cloud.raw"
+        truncate -s 4M "${fixture}/cloud.raw"
+        printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEtest test\n' > "${fixture}/key.pub"
+        OS_TEMPLATE=cloudtest
+        OS_CPU=1
+        OS_MEMORY=128M
+        OS_DISK=16M
+        OS_SUM_KIND=sha256
+        OS_SHA=$(sha256 -q "${fixture}/cloud.raw")
+        OS_DEPLOY_LINK=1
+        VM_STORAGE_PRESET=latency
+        must os::deploy_image cloudone "${fixture}/cloud.raw" "${fixture}/key.pub"
+        must os::deploy_image cloudtwo "${fixture}/cloud.raw" "${fixture}/key.pub"
+        origin=$(zfs get -H -o value origin "${pool}/guests/cloudone")
+        test "${origin}" = "$(zfs get -H -o value origin "${pool}/guests/cloudtwo")"
+        test "${origin}" != '-'
+        test "$(zfs get -H -p -o value recordsize "${pool}/guests/cloudone")" = 16384
+        test "$(sed -n 's/^instance-id: //p' "${vm_dir}/cloudone/.cloud-init/meta-data")" != "$(sed -n 's/^instance-id: //p' "${vm_dir}/cloudtwo/.cloud-init/meta-data")"
+        printf 'changed\n' | dd of="${vm_dir}/cloudone/disk0.img" conv=notrunc status=none
+        test "$(head -c 12 "${vm_dir}/cloudtwo/disk0.img")" = source-image
+        perf::bases -T | grep -q "${origin}"
+        VM_TEST_ROOT="${fixture}"
+        must zfs::snapshot cloudone@first
+        must cmd::parse backup send cloudone@first localhost "${pool}/replicas/cloudone"
+        test "$(zfs get -H -o value origin "${pool}/replicas/cloudone")" = '-'
+        must zfs::snapshot cloudone@second
+        must cmd::parse backup send -i first cloudone@second localhost "${pool}/replicas/cloudone"
+        test "$(zfs get -H -p -o value guid "${pool}/replicas/cloudone@second")" = "$(zfs get -H -p -o value guid "${pool}/guests/cloudone@second")"
+    )
+fi
 
 # Native jail discovery and presence checks, with an empty persistent jail.
 mkdir "${fixture}/jailroot"

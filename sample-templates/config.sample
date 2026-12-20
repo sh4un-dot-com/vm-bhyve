@@ -81,6 +81,13 @@ memory="512M"
 #
 wired_memory="no"
 
+# Managed performance settings. vm perf apply <profile> calculates these
+# using the host's CPU topology and available memory.
+# cpu_affinity="2,4,6,8"  # one host logical processor per guest vCPU
+# cpu_pool="10,11"      # shared whole-process CPU set for background guests
+# cpu_numa_domain="0"   # optional preferred host memory domain
+# perf_reserve_memory="4G"
+
 # hostbridge
 # Allows you to specify the type of hostbridge to use for the
 # guest hardware. This can usually be left as default. The
@@ -251,6 +258,9 @@ network0_type="virtio-net"
 # reasonable to use other switch names that make sense in your environment
 #
 network0_switch="public"
+
+# Explicit virtio-net MTU (1280-9000). Match the host bridge and path MTU.
+# network0_mtu="1500"
 
 # network0_device
 # If you do not want vm-bhyve to create a new interface, but use an existing

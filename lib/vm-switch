@@ -241,7 +241,7 @@ switch::vlan(){
     [ -z "${_switch}" -o -z "${_vlan}" ] && help::show "switch" 1
 
     switch::id "_id" "${_switch}"
-    switch::type "_type" "${_switch}"
+    switch::type "_type" "${_switch}" || : "${_type:=standard}"
     [ -z "${_id}" ] && util::err "unable to locate specified virtual switch"
 
     echo "${_vlan}" | egrep -qs '^[0-9]{1,4}$'
@@ -465,7 +465,7 @@ switch::set_viid(){
 # @modifies _func _devices
 #
 switch::provision(){
-    local _switch _mac _type
+    local _switch _mac _type _vm_mtu _sid _actual _before _rc=0
 
     config::get "_switch" "network${_num}_switch" || true
     config::get "_mac" "network${_num}_mac" || true
@@ -476,15 +476,55 @@ switch::provision(){
 
     switch::type "_type" "${_switch}"
 
+    config::get "_vm_mtu" "network${_num}_mtu" "" || true
+    if [ -n "${_vm_mtu}" ]; then
+        if [ "${_emulation}" != virtio-net ] || ! printf '%s\n' "${_vm_mtu}" | grep -Eq '^[1-9][0-9]{3}$' || [ "${_vm_mtu}" -lt 1280 ] || [ "${_vm_mtu}" -gt 9000 ]; then
+            util::log guest "${_name}" "invalid network${_num}_mtu: virtio-net requires 1280-9000"
+            return 1
+        fi
+        case "${_type}" in
+            vale|netgraph)
+                # The backend's fabric must be configured separately.
+                [ "${_vm_mtu}" -eq 1500 ] || { util::log guest "${_name}" "jumbo MTU requires a verified tap/bridge path"; return 1; } ;;
+            *)
+                if [ -n "${_switch}" ]; then
+                    switch::id "_sid" "${_switch}"
+                    _actual=$(switch::interface_mtu "${_sid}")
+                    [ "${_actual}" = "${_vm_mtu}" ] || { util::log guest "${_name}" "guest MTU ${_vm_mtu} differs from switch ${_switch} MTU ${_actual:-unknown}"; return 1; }
+                fi ;;
+        esac
+    fi
+    _before="${_devices}"
+
     case "${_type}" in
-        vale)       switch::vale::provision ;;
-        netgraph)   switch::netgraph::provision ;;
-        vlanfilter) switch::vlanfilter::provision ;;
-        manual)     switch::manual::provision ;;
+        vale)       switch::vale::provision || _rc=1 ;;
+        netgraph)   switch::netgraph::provision || _rc=1 ;;
+        vlanfilter) switch::vlanfilter::provision || _rc=1 ;;
+        manual)     switch::manual::provision || _rc=1 ;;
         standard)   ;&
-        vxlan)      switch::standard::provision ;;
+        vxlan)      switch::standard::provision || _rc=1 ;;
         *)          util::warn "unable to configure interface ${_num}" ;;
     esac
+    if [ -n "${_vm_mtu}" ]; then
+        [ "${_rc}" -eq 0 ] && [ "${_devices}" != "${_before}" ] || return 1
+        _devices="${_devices},mtu=${_vm_mtu}"
+    fi
+    return 0
+}
+
+switch::interface_mtu(){
+    [ -n "$1" ] || return 1
+    ifconfig "$1" 2>/dev/null | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="mtu") {print $(i+1);exit}}'
+}
+
+switch::set_guest_mtu(){
+    [ -n "${_vm_mtu}" ] || return 0
+    if [ -n "${_custom_tap}" ]; then
+        [ "$(switch::interface_mtu "${_tap}")" = "${_vm_mtu}" ] || return 1
+    else
+        ifconfig "${_tap}" mtu "${_vm_mtu}" >/dev/null 2>&1 || return 1
+    fi
+    return 0
 }
 
 # check switch name

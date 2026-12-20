@@ -16,7 +16,7 @@ vm::run(){
     local _guest_support _uefi _firmware _uuid _debug _hostbridge _fwcfg _loader
     local _opts _devices _slot _bus=0 _maxslots=31 _install_slot _func=0 _taplist _exit _passdev
     local _com _comports _comstring _logpath="/dev/null" _run=1
-    local _bhyve_options _action _tpm_ready _tpm_started
+    local _bhyve_options _action _tpm_ready _tpm_started _pin_options _tuning _rctl_pid _rctl_start _cpu_pool _cpu_domain
 
     cmd::parse_args "$@"
     shift $?
@@ -123,6 +123,23 @@ vm::run(){
     # add any custom bhyve options
     [ -n "${_bhyve_options}" ] && _opts="${_opts} ${_bhyve_options}"
 
+    if config::get "_tuning" cpu_affinity || config::get "_tuning" cpu_pool || config::get "_tuning" cpu_numa_domain || config::get "_tuning" perf_reserve_memory; then
+        if config::get "_tuning" cpu_affinity && [ -n "${_tuning}" ] && [ -n "${VM_NO_UG}" ]; then
+            config::get "_tuning" cpu
+            if [ "${_cpu}" != "${_tuning}" ]; then
+                util::log guest "${_name}" "fatal; affinity no longer matches the vCPU count supported by this host"
+                exit 15
+            fi
+        fi
+        if ! _pin_options=$(device::locked perf::claim_locked "${_name}" 2>&1); then
+            util::log "guest" "${_name}" "fatal; performance admission failed: ${_pin_options}"
+            exit 15
+        fi
+        [ -z "${_pin_options}" ] || _opts="${_opts} ${_pin_options}"
+    fi
+    config::get "_cpu_pool" cpu_pool "" || true
+    config::get "_cpu_domain" cpu_numa_domain "" || true
+
     # if we have passthru, check vt-d or amdvi support now and exit
     config::get "_passdev" "passthru0"
 
@@ -169,7 +186,7 @@ vm::run(){
     vm::bhyve_device_comports
     vm::bhyve_device_basic
     vm::bhyve_device_disks
-    vm::bhyve_device_networking
+    vm::bhyve_device_networking || exit 15
     vm::bhyve_device_rand
     vm::bhyve_device_passthru
     vm::bhyve_device_fbuf
@@ -295,21 +312,33 @@ vm::run(){
         vm::set_state Starting
 
         # call rctl now as next line will block until bhyve exits
-        rctl::set &
+        _rctl_pid=""
+        _rctl_start=""
+        if rctl::configured; then
+            rctl::set &
+            _rctl_pid=$!
+            _rctl_start=$(util::process_start "${_rctl_pid}") || true
+        fi
 
         # actually run bhyve!
         # we're already in the background so we just wait for it to exit.
         # Devices must come before options due to how bhyve creates devices
         # internally from the arguments.  -s must come before -o for any one
         # device.
-        bhyve ${_devices} \
-              $@ \
-              ${_iso_dev} \
-              ${_comstring} \
-              ${_name} 2> "${_logpath}"
+        set -- bhyve ${_devices} "$@" ${_iso_dev} ${_comstring} "${_name}"
+        if [ -n "${_cpu_pool}${_cpu_domain}" ]; then
+            [ -z "${_cpu_pool}" ] || set -- -l "${_cpu_pool}" "$@"
+            [ -z "${_cpu_domain}" ] || set -- -n "prefer:${_cpu_domain}" "$@"
+            set -- cpuset "$@"
+        fi
+        "$@" 2> "${_logpath}"
 
         # get bhyve exit code
         _exit=$?
+        if [ -n "${_rctl_pid}" ]; then
+            if util::process_matches "${_rctl_pid}" "${_rctl_start}"; then kill "${_rctl_pid}" 2>/dev/null || true; fi
+            wait "${_rctl_pid}" 2>/dev/null || true
+        fi
         util::log "guest" "${_name}" "bhyve exited with status ${_exit}"
 
         # remove any console sockets
@@ -753,6 +782,7 @@ vm::unlock_locked(){
     local _dir="${VM_DS_PATH}/${_name}" _vnc_sock _rc=0
     [ "$(device::file_get "${_dir}/run.lock" pid)" = "$$" ] || return 1
     device::release_guest_locked "${_name}" || _rc=1
+    rm -f "$(device::rundir)/affinity/${_name}" || _rc=1
 
     _vnc_sock=$(sed -n 's/^vnc=//p' "${_dir}/console" 2>/dev/null)
     [ -S "${_vnc_sock}" ] && unlink "${_vnc_sock}" >/dev/null 2>&1
@@ -1000,7 +1030,7 @@ vm::bhyve_device_networking(){
 	    _maxslots=32
         fi
 
-        switch::provision
+        switch::provision || return 1
         _num=$((_num + 1))
     done
 
@@ -1013,6 +1043,7 @@ vm::bhyve_device_networking(){
         _bus=$((_bus + 1))
 	_maxslots=32
     fi
+    return 0
 }
 
 # check if user wants a virtio-rand device
@@ -1342,7 +1373,9 @@ vm::running_check(){
     local _name="$3"
     local _entry _stopping="" _found=""
 
-    if datastore::get_guest "${_name}"; then
+    # List callers already resolved the datastore. Other callers retain
+    # the original lookup behavior.
+    if [ "$4" = resolved ] || datastore::get_guest "${_name}"; then
         _found=1
         [ ! -f "${VM_DS_PATH}/${_name}/stop.request" ] || _stopping="Stopping"
     fi
@@ -1365,7 +1398,7 @@ vm::running_check(){
     done
 
     if [ -n "${_found}" ] && vm::lock_active "${VM_DS_PATH}/${_name}/run.lock"; then
-        if [ "$(head -n 1 "${VM_DS_PATH}/${_name}/run.lock")" = "$(hostname)" ]; then
+        if [ "$(head -n 1 "${VM_DS_PATH}/${_name}/run.lock")" = "${5:-$(hostname)}" ]; then
             _entry=$(cat "${VM_DS_PATH}/${_name}/run.state" 2>/dev/null)
             setvar "${_var}" "${_stopping:-${_entry:-Starting}}"
             return 0
@@ -1438,18 +1471,24 @@ vm::has_saved_state(){
 # bhyve is allocated 58:9c:fc:0x:xx:xx, so we try and
 # randomise the last 20 bits (5 hex digits).
 #
-vm::generate_static_mac(){
+vm::new_mac(){
     # device identifier part of MAC address
     local _dev_id=""
 
     # generate device identifier part
     # 00:00:00 must not be used (see sys/net/ieee_oui.h)
     while [ -z "${_dev_id}" -o "${_dev_id}" = "00:00:00" ]; do
-          _dev_id=$(openssl rand -hex 3 | sed 's/../&:/g; s/^./0/; s/:$//')
+          _dev_id=$(openssl rand -hex 3) || return 1
+          _dev_id=$(printf '%s\n' "${_dev_id}" | sed 's/../&:/g; s/^./0/; s/:$//')
     done
 
+    printf '58:9c:fc:%s\n' "${_dev_id}"
+}
+
+vm::generate_static_mac(){
+
     # add base bhyve OUI
-    _mac="58:9c:fc:${_dev_id}"
+    _mac=$(vm::new_mac) || return 1
 
     util::log "guest" "${_name}" "generated static mac ${_mac}"
     config::set "${_name}" "network${_num}_mac" "${_mac}"

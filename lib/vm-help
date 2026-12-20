@@ -68,6 +68,42 @@ Ansible dynamic inventory JSON from configured and discovered addresses.
 The installed vm-bhyve-inventory script implements the same interface.
 "
 
+_hs_perf="
+Usage:
+    vm perf audit [-T | -J]
+    vm perf plan [-T | -J] <profile>
+    vm perf apply <profile>
+    vm perf sample [-T | -J] [guest]
+    vm perf monitor [-J] [-i seconds] [-n count] [guest]
+    vm perf benchmark [-J] [-n samples] [-s label] <guest>
+    vm perf compare [-T | -J] <guest> [baseline [latest]]
+    vm perf network [-J] [-b [-r]] <guest>
+    vm perf nics [-T | -J] <guest>
+    vm perf nic <guest> <index|add> <virtio-net|e1000> <switch> [mtu]
+    vm perf jail-limits [-J] <jail>
+    vm perf jail-limit <jail> <cpu|readbps|writebps|readiops|writeiops> <limit|off>
+    vm perf storage [-T | -J]
+    vm perf disk [-J] <datastore>
+    vm perf bases [-T | -J]
+    vm perf tier <datastore> <fast|bulk|auto>
+
+Plan topology-aware CPU affinity and memory headroom using a workspace
+profile. Apply saves the planned settings for the next full guest start.
+Sample and benchmark observe the current workload; network -b runs an
+explicit iperf3 test (guest must have an iperf3 server). Compare saved
+benchmark labels. Storage tiers guide automatic cloud guest placement.
+"
+
+_hs_watch="
+Usage:
+    vm watch [-i seconds] [-n count] [-v] [-j] [-q]
+
+Emit a JSON state snapshot on a change, with periodic reconciliation.
+Each complete object occupies one line. -n 1 returns one batched snapshot.
+-v includes runtime statistics and -j includes jails. Clients can pass
+-q to terminate the watcher when their input pipe closes.
+"
+
 _hs_jail="
 Usage:
     vm jail list [-T | -J]
@@ -79,13 +115,15 @@ Manage native and Bastille jails using their own lifecycle commands.
 
 _hs_backup="
 Usage:
-    vm backup create [-i <base-snapshot>] <guest> <user@host> <dataset>
-    vm backup send [-i <base-snapshot>] <guest@snapshot> <user@host> <dataset>
+    vm backup create [-c] [-l rate] [-i <base-snapshot>] <guest> <user@host> <dataset>
+    vm backup send [-c] [-l rate] [-i <base-snapshot>] <guest@snapshot> <user@host> <dataset>
 
 Create a stopped guest snapshot or send an existing snapshot over SSH.
 The destination must be a child dataset. For incremental sends, the
 local and remote base snapshots must share a GUID. The backup snapshot
 is retained for subsequent sends. SSH must be configured for batch mode.
+Use -c for compressed sends, and -l (for example 40M) to limit the send
+rate with mbuffer. A profile may set perf_backup_rate as its default.
 "
 
 #------------------------------------------------------------------------------
@@ -230,6 +268,8 @@ Usage:
 
 Options:
     -d <datastore>  Datastore
+    -F              Select a datastore by tier and available capacity
+    -P <preset>     ZFS latency or throughput settings for new storage
     -t <template>   Template
     -s <size>       Disk size (e.g., 20G, 1T)
     -c <number>     Number of guest virtual CPUs
@@ -488,22 +528,25 @@ _hs_os="
 Usage:
     vm os
     vm os list [-T | -J]
-    vm os versions [-T | -J]
+    vm os versions [-T | -J] [-R]
     vm os latest
     vm os show <name>
     vm os fetch <name>
     vm os install [-k <public-key>] <name> [guest]
-    vm os deploy [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore>]
-                 [-n <netconfig>] [-N] -k <public-key> <name> <guest>
+    vm os deploy [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore> | -F]
+                 [-P latency|throughput] [-L] [-n <netconfig>] [-N]
+                 -k <public-key> <name> <guest>
     vm os menu
 
 list      names, templates, and disk sizes; no network
-versions  current version from each upstream
+versions  parallel upstream version lookups; -R bypasses the five-minute cache
 latest    alias of versions
 show      version, checksum, and download address
 fetch     download the image into the ISO store
 install   create the guest when it does not exist, then boot the installer
 deploy    deploy a verified Linux or FreeBSD cloud image; -N leaves it stopped
+          -L uses a verified ZFS linked base, -F selects a datastore,
+          and -P chooses a ZFS preset for new storage.
 menu      the same choices in bsddialog or dialog
 
 FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, and Ubuntu

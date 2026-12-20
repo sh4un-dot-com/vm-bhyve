@@ -33,7 +33,7 @@ jobs:
         uses: vmactions/freebsd-vm@v1
         with:
           prepare: |
-            pkg install -y bash tmux
+            pkg install -y bash tmux qemu-tools
             # workaround: mandoc convers only base system
             cp /usr/local/share/man/man1/tmux.1.gz /usr/share/man/man1/
             makewhatis /usr/share/man
@@ -47,6 +47,7 @@ jobs:
             make install DESTDIR="$stage" PREFIX=/opt/vm-bhyve
             grep -F '/opt/vm-bhyve/lib/vm-bhyve' "$stage/opt/vm-bhyve/sbin/vm"
             test -x "$stage/opt/vm-bhyve/lib/vm-bhyve/vm-lockfd"
+            test -x "$stage/opt/vm-bhyve/lib/vm-bhyve/vm-waitchange"
             test -x "$stage/opt/vm-bhyve/sbin/vm-bhyve-inventory"
             test -x "$stage/opt/vm-bhyve/libexec/vm-bhyve-plasma-helper"
             test "$(readlink "$stage/opt/vm-bhyve/man/man8/vm-bhyve.8.gz")" = vm.8.gz
