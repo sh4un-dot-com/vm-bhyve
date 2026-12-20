@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -70,6 +71,7 @@ from vm_bhyve_plasma import (
     command_argv,
     guest_actions,
     guest_addresses,
+    forwarded_endpoint,
     interactive_argv,
     parse_table,
     row_visible,
@@ -133,7 +135,7 @@ GUEST_COLUMNS = [
     "SUSPEND",
 ]
 PROFILE_COLUMNS = ["PROFILE", "DESCRIPTION"]
-CATALOG_COLUMNS = ["NAME", "TEMPLATE", "DISK", "CPU", "MEMORY", "KIND", "ARCH", "DESCRIPTION"]
+CATALOG_COLUMNS = ["NAME", "TEMPLATE", "DISK", "CPU", "MEMORY", "KIND", "ARCH", "CONSOLE", "DESCRIPTION"]
 DEVICE_COLUMNS = ["DEVICE", "BSF", "PPT", "GROUP", "OWNER", "DESCRIPTION"]
 GROUP_COLUMNS = ["GROUP", "MEMBERS"]
 SNAPSHOT_COLUMNS = ["SNAPSHOT", "CREATED", "USED", "REFERENCED", "CLONES", "HOLDS", "KEEP"]
@@ -324,6 +326,15 @@ class MainWindow(QMainWindow):
         self._controls = {}
         self._guest_rows = []
         self._profile_rows = []
+        self._limits = {}
+        self._catalog_rows = []
+        self._datastore_rows = []
+        self._switch_rows = []
+        self._provision_selection = ""
+        self._pending_consoles = {}
+        self._console_timer = QTimer(self)
+        self._console_timer.setInterval(1000)
+        self._console_timer.timeout.connect(self._await_consoles)
         self._stream_settings = QSettings("vm-bhyve", "Plasma")
         self._moonlight_help = {}
         self._ssh_controls = None
@@ -933,34 +944,63 @@ class MainWindow(QMainWindow):
                 nic.addItem(f"NIC {row['INDEX']} ({row['MODEL']})", row["INDEX"])
             model = QComboBox()
             model.addItems(["virtio-net", "e1000"])
-            switch = QLineEdit("public")
+            backend = QComboBox()
+            backend.addItem("Virtual switch", "tap")
+            backend.addItem("SLIRP — NAT and DHCP", "slirp")
+            if self._limits.get("SLIRP") == "No":
+                backend.model().item(1).setEnabled(False)
+                backend.setToolTip(self._limits.get("SLIRP_DETAILS", "SLIRP unavailable"))
+            switch = QComboBox()
+            switch.setEditable(True)
+            switch.addItems(list(dict.fromkeys(["public", *[row["NAME"] for row in self._switch_rows]])))
+            forwards = QLineEdit()
+            forwards.setPlaceholderText("tcp:127.0.0.1:2222-:22")
+            forwards.setEnabled(False)
             mtu = QLineEdit()
             mtu.setPlaceholderText("Default, or match the switch MTU")
-            for label, widget in (("Adapter", nic), ("Model", model), ("Switch", switch), ("Guest MTU", mtu)):
+            for label, widget in (("Adapter", nic), ("Model", model), ("Backend", backend), ("Switch", switch),
+                                  ("Port forwarding", forwards), ("Guest MTU", mtu)):
                 form.addRow(label, widget)
             layout.addLayout(form)
             note = QLabel("For Windows, add a secondary virtio NIC first and install/test the driver in the guest before changing the existing adapter. A VALE switch is an isolated fabric unless its ports are connected separately.")
             note.setWordWrap(True)
             layout.addWidget(note)
+            def select_backend(_index):
+                nat = backend.currentData() == "slirp"
+                switch.setDisabled(nat)
+                forwards.setEnabled(nat)
+                mtu.setPlaceholderText("Default, or 1280–9000" if nat else "Default, or match the switch MTU")
+            backend.currentIndexChanged.connect(select_backend)
 
             def populate():
                 row = next((row for row in rows if row["INDEX"] == nic.currentData()), None)
                 if row:
                     model.setCurrentText(row["MODEL"])
-                    switch.setText(row["SWITCH"] if row["SWITCH"] != "-" else "public")
+                    backend.setCurrentIndex(1 if row.get("BACKEND") == "slirp" else 0)
+                    switch.setCurrentText(row["SWITCH"] if row["SWITCH"] != "-" else "public")
+                    forwards.setText(row.get("HOSTFWD", "-") if row.get("HOSTFWD", "-") != "-" else "")
                     mtu.setText(row["MTU"] if row["MTU"] != "default" else "")
                 else:
                     model.setCurrentText("virtio-net")
+                    backend.setCurrentIndex(0)
+                    switch.setCurrentText("public")
+                    forwards.clear()
                     mtu.clear()
             nic.currentIndexChanged.connect(lambda _index: populate())
             self._dialog_buttons(dialog, layout)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
-            switch_name = switch.text().strip()
-            if not valid_identifier(switch_name):
-                self._status.setText("Enter an existing switch name")
-                return
-            args = ["nic", name, str(nic.currentData()), model.currentText(), switch_name]
+            if backend.currentData() == "slirp":
+                args = ["nic", "-b", "slirp"]
+                if forwards.text().strip():
+                    args += ["-H", forwards.text().strip()]
+                args += [name, str(nic.currentData()), model.currentText()]
+            else:
+                switch_name = switch.currentText().strip()
+                if not valid_identifier(switch_name):
+                    self._status.setText("Enter an existing switch name")
+                    return
+                args = ["nic", name, str(nic.currentData()), model.currentText(), switch_name]
             if mtu.text().strip():
                 args.append(mtu.text().strip())
             self._performance_command(args, lambda _out: self._performance_command(["nics", "-J", name]), mutation=True)
@@ -1298,12 +1338,15 @@ class MainWindow(QMainWindow):
         name = selected_text(self.guests, "NAME")
         selected = valid_name(name)
         state = selected_text(self.guests, "STATE") if selected else ""
+        row = next((row for row in self._guest_rows if row.get("NAME") == name), {})
+        forwards = {protocol for protocol in ("ssh", "rdp", "vnc") if forwarded_endpoint(row, protocol)}
         flags = guest_actions(
             state, selected,
             zfs=selected_text(self.guests, "ZFS") != "No",
             suspend=selected_text(self.guests, "SUSPEND") != "No",
             vnc=vnc_target(selected_text(self.guests, "VNC")),
             ip=guest_addresses(selected_text(self.guests, "IP")),
+            forwards=forwards,
         )
         pending = self._mutation_pending()
         if pending:
@@ -1319,7 +1362,7 @@ class MainWindow(QMainWindow):
             if button is not None:
                 button.setEnabled(enabled)
         self.more.setEnabled(selected)
-        self.connect_menu.setEnabled(flags["ssh"])
+        self.connect_menu.setEnabled(any(flags[key] for key in ("ssh", "rdp", "guest_vnc", "stream", "pair")))
         for control in self._mutation_controls:
             control.setEnabled(not pending)
         target = selected_text(self.snapshots, "SNAPSHOT")
@@ -1386,7 +1429,10 @@ class MainWindow(QMainWindow):
         name = self._need_guest()
         if not name or not self._controls["display"]["action"].isEnabled():
             return
-        target = vnc_target(selected_text(self.guests, "VNC"))
+        self._open_display(name, selected_text(self.guests, "VNC"))
+
+    def _open_display(self, name, endpoint):
+        target = vnc_target(endpoint)
         if not target:
             self._status.setText("No graphical console available")
             return
@@ -1529,7 +1575,13 @@ class MainWindow(QMainWindow):
         action = {"vnc": "guest_vnc", "stream": "stream", "pair": "pair"}.get(protocol, protocol)
         if not name or not self._controls[action]["action"].isEnabled():
             return
+        row = next((row for row in self._guest_rows if row.get("NAME") == name), {})
+        endpoint = forwarded_endpoint(row, protocol)
+        port = None
         addresses = guest_addresses(selected_text(self.guests, "IP"))
+        if endpoint:
+            address, port = endpoint
+            addresses = [address]
         if not addresses:
             self._status.setText("No guest address discovered yet")
             return
@@ -1542,6 +1594,8 @@ class MainWindow(QMainWindow):
             if protocol == "ssh":
                 user = selected_text(self.guests, "SSH_USER")
                 args = ["ssh"]
+                if port is not None:
+                    args += ["-p", str(port)]
                 if user and user != "-":
                     if not valid_identifier(user):
                         self._status.setText("Invalid SSH user in guest configuration")
@@ -1561,7 +1615,7 @@ class MainWindow(QMainWindow):
                 if not shutil.which("krdc"):
                     self._status.setText("Install KRDC for remote desktop connections")
                     return
-                subprocess.Popen(["krdc", remote_url(protocol, address, 5900 if protocol == "vnc" else None)])
+                subprocess.Popen(["krdc", remote_url(protocol, address, port or (5900 if protocol == "vnc" else None))])
             else:
                 moonlight = shutil.which("moonlight") or shutil.which("moonlight-qt")
                 if not moonlight:
@@ -1660,11 +1714,14 @@ class MainWindow(QMainWindow):
         self._run(command_argv(args), self._got_guests, key="guests", quiet=quiet)
 
     def refresh_profiles(self, quiet=False):
-        self._run(command_argv(["profile", "status"]), self._got_profile_status, key="profile-status", quiet=quiet)
+        self._run(command_argv(["profile", "status", "-J"]), self._got_profile_status, key="profile-status", quiet=quiet)
         if not quiet:
             self._run(command_argv(["profile", "list", "-J"]), self._got_profiles, key="profiles")
 
     def refresh_catalog(self):
+        self._run(command_argv(["limits", "-J"]), self._got_limits, key="host-limits")
+        self._run(command_argv(["datastore", "list", "-J"]), self._got_datastores, key="datastores")
+        self._run(command_argv(["switch", "list", "-J"]), self._got_switches, key="switches")
         self._run(command_argv(["os", "list", "-J"]), self._got_catalog, key="catalog")
 
     def refresh_devices(self):
@@ -2119,19 +2176,21 @@ class MainWindow(QMainWindow):
         guest.addItems(guests)
         profile = QLineEdit("gaming-" + guest.currentText())
         gpu = QComboBox()
-        controller = QComboBox()
-        for box in (gpu, controller):
-            box.setMinimumContentsLength(24)
-            box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        controller.addItem("No USB controller", "")
+        controllers = QListWidget()
+        controllers.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+        controllers.setMaximumHeight(120)
+        gpu.setMinimumContentsLength(24)
+        gpu.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for row in gpus:
             gpu.addItem(f"{row['BSF']} — {row.get('DESCRIPTION', '')} ({row.get('MEMBERS', '')})", row["BSF"])
         for row in usb:
-            controller.addItem(f"{row['BSF']} — {row.get('DESCRIPTION', '')} ({row.get('MEMBERS', '')})", row["BSF"])
+            item = QListWidgetItem(f"{row['BSF']} — {row.get('DESCRIPTION', '')} ({row.get('MEMBERS', '')})")
+            item.setData(Qt.ItemDataRole.UserRole, row["BSF"])
+            controllers.addItem(item)
         form.addRow("Guest", guest)
         form.addRow("New profile", profile)
         form.addRow("GPU", gpu)
-        form.addRow("USB controller", controller)
+        form.addRow("USB controllers (optional)", controllers)
         layout.addLayout(form)
         details = QPlainTextEdit()
         details.setReadOnly(True)
@@ -2146,8 +2205,7 @@ class MainWindow(QMainWindow):
             self._status.setText("Invalid profile name")
             return
         values = [name, guest.currentText(), gpu.currentData()]
-        if controller.currentData():
-            values.append(controller.currentData())
+        values.extend(item.data(Qt.ItemDataRole.UserRole) for item in controllers.selectedItems())
 
         def preview(text):
             self._show_detail("GPU profile preview", text)
@@ -2229,73 +2287,130 @@ class MainWindow(QMainWindow):
         name = self._need_os()
         if not name:
             return
+        entry = next((row for row in self._catalog_rows if row.get("NAME") == name), None)
+        if entry is None:
+            return
+        if entry.get("KIND") == "disk":
+            self.deploy_os()
+            return
         guest = self.guest_name.text().strip() or name
         if not valid_name(guest):
             self._status.setText("Guest names must begin and end with a letter or digit (2–231 characters)")
             return
-        kind = selected_text(self.catalog, "KIND")
-        if kind == "disk":
-            self.deploy_os()
-            return
-        args = ["os", "install"]
-        prompt = f"Create {guest} from {name} and boot the installer?"
-        existing = any(self.guests.item(row, 0).text() == guest for row in range(self.guests.rowCount()))
-        if existing:
+        if any(row.get("NAME") == guest for row in self._guest_rows):
             prompt = f"Boot {guest} from the {name} installer? Its existing virtual disks will be present."
-        if not self._confirm("Install", prompt, danger=existing):
+            if self._confirm("Install", prompt, danger=True):
+                self._run(command_argv(["os", "install", name, guest]),
+                          lambda _out: self._provisioned(guest, entry.get("CONSOLE") == "VNC"), mutation=True)
             return
-        self._run(command_argv([*args, name, guest]), self._then_refresh_guests, mutation=True)
+        self._provision_dialog(entry, guest, cloud=False)
 
     def deploy_os(self):
         name = self._need_os()
         if not name:
             return
-        cloud = next((row for row in getattr(self, "_catalog_rows", []) if row.get("KIND") == "disk"
+        cloud = next((row for row in self._catalog_rows if row.get("KIND") == "disk"
                       and row.get("NAME") in (name, name + "-cloud", name + "-arm64", name + "-cloud-arm64")), None)
         if cloud is None:
             self._status.setText("Select a catalog cloud image for deployment")
             return
+        self._provision_dialog(cloud, self.guest_name.text().strip() or name, cloud=True)
+
+    def _provision_dialog(self, entry, guest_name, cloud):
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"Deploy {cloud['NAME']}")
+        dialog.setWindowTitle(f"{'Deploy' if cloud else 'Install'} {entry['NAME']}")
+        dialog.setMinimumWidth(520)
         layout = QVBoxLayout(dialog)
         form = QFormLayout()
-        guest = QLineEdit(self.guest_name.text().strip() or name)
+        guest = QLineEdit(guest_name)
         cpu = QSpinBox()
-        cpu.setRange(1, 256)
-        cpu.setValue(int(cloud.get("CPU", "2")) if cloud.get("CPU", "2").isdigit() else 2)
-        memory = QLineEdit(cloud.get("MEMORY", "4G"))
-        disk = QLineEdit(cloud.get("DISK", "32G"))
-        datastore = QLineEdit("default")
+        limit = self._limits.get("MAX_VCPUS", "")
+        max_cpu = int(limit) if limit.isdecimal() and 1 <= int(limit) <= 65535 else 65535
+        cpu.setRange(1, max_cpu)
+        default_cpu = entry.get("CPU", "2")
+        defaults = (int(default_cpu) if default_cpu.isdecimal() else 2,
+                    entry.get("MEMORY", "4G"), entry.get("DISK", "32G"))
+        cpu.setValue(defaults[0])
+        memory = QLineEdit(defaults[1])
+        disk = QLineEdit(defaults[2])
+        hardware = QComboBox()
+        hardware.addItem("Catalog defaults", defaults)
+        for label, resources in (("Workstation — 8 vCPU, 16G, 128G", (8, "16G", "128G")),
+                                 ("High capacity — 16 vCPU, 32G, 256G", (16, "32G", "256G")),
+                                 ("Large compute — 32 vCPU, 64G, 512G", (32, "64G", "512G"))):
+            hardware.addItem(label, resources)
+            hardware.model().item(hardware.count() - 1).setEnabled(resources[0] <= max_cpu)
+        def apply_hardware(_index):
+            count, ram, size = hardware.currentData()
+            cpu.setValue(count)
+            memory.setText(ram)
+            disk.setText(size)
+        hardware.currentIndexChanged.connect(apply_hardware)
+        capacity = self._limits.get("MEMORY_BYTES", "")
+        host_details = []
+        if limit.isdecimal():
+            host_details.append(f"{limit} vCPUs per VM")
+        if capacity.isdecimal():
+            host_details.append(f"{int(capacity) / (1024 ** 3):.1f} GiB host RAM")
+        if host_details:
+            layout.addWidget(QLabel("Host capacity · " + " · ".join(host_details)))
+        datastore = QComboBox()
+        datastore.setEditable(True)
+        datastore.addItems(list(dict.fromkeys(["default", *[row["NAME"] for row in self._datastore_rows
+                                                            if row.get("TYPE") in ("directory", "zfs") and row.get("PATH")]])))
         fast_storage = QCheckBox("Choose datastore by tier and available space")
         fast_storage.toggled.connect(lambda enabled: datastore.setDisabled(enabled))
-        linked = QCheckBox("Reuse verified ZFS cloud base (linked clone)")
         storage_preset = QComboBox()
         storage_preset.addItems(["Template default", "latency", "throughput"])
-        key = QLineEdit()
-        default_key = Path.home() / ".ssh/id_ed25519.pub"
-        if default_key.is_file():
-            key.setText(str(default_key))
-        key.setPlaceholderText("Select an OpenSSH public key")
-        key_row = QHBoxLayout()
-        key_row.addWidget(key, 1)
-        def choose_key():
-            path, _ = QFileDialog.getOpenFileName(dialog, "Public SSH key", str(Path.home() / ".ssh"), "Public keys (*.pub);;All files (*)")
-            if path:
-                key.setText(path)
-        key_row.addWidget(self._button("Browse", choose_key))
+        backend = QComboBox()
+        backend.addItem("Template network (switch)", "")
+        backend.addItem("SLIRP — NAT and DHCP", "slirp")
+        if self._limits.get("SLIRP") == "No":
+            backend.model().item(1).setEnabled(False)
+            backend.setToolTip(self._limits.get("SLIRP_DETAILS", "SLIRP is unavailable on this host"))
+        forwards = QLineEdit("tcp:127.0.0.1:2222-:22" if cloud else "")
+        forwards.setPlaceholderText("tcp:127.0.0.1:2222-:22;tcp:127.0.0.1:33890-:3389")
+        forwards.setEnabled(False)
         network = QLineEdit()
         network.setPlaceholderText("DHCP (or ip=192.0.2.10/24;gateway4=192.0.2.1)")
-        start = QCheckBox("Start guest after deployment")
-        start.setChecked(True)
-        for label, widget in (("Guest", guest), ("vCPUs", cpu), ("Memory", memory), ("Disk", disk), ("Datastore", datastore)):
+        def select_backend(_index):
+            nat = backend.currentData() == "slirp"
+            forwards.setEnabled(nat)
+            network.setPlaceholderText("DHCP (or ip=10.0.2.15/24;gateway4=10.0.2.2)" if nat else
+                                       "DHCP (or ip=192.0.2.10/24;gateway4=192.0.2.1)")
+        backend.currentIndexChanged.connect(select_backend)
+        for label, widget in (("Guest", guest), ("Hardware", hardware), ("vCPUs", cpu), ("Memory", memory),
+                              ("Disk", disk), ("Datastore", datastore), ("Network backend", backend),
+                              ("Port forwarding", forwards)):
             form.addRow(label, widget)
-        form.addRow("SSH public key", key_row)
-        form.addRow("Network configuration", network)
+        if cloud:
+            key = QLineEdit()
+            default_key = Path.home() / ".ssh/id_ed25519.pub"
+            if default_key.is_file():
+                key.setText(str(default_key))
+            key.setPlaceholderText("Select an OpenSSH public key")
+            key_row = QHBoxLayout()
+            key_row.addWidget(key, 1)
+            def choose_key():
+                path, _ = QFileDialog.getOpenFileName(dialog, "Public SSH key", str(Path.home() / ".ssh"), "Public keys (*.pub);;All files (*)")
+                if path:
+                    key.setText(path)
+            key_row.addWidget(self._button("Browse", choose_key))
+            form.addRow("SSH public key", key_row)
+            form.addRow("Network configuration", network)
         form.addRow("ZFS storage preset", storage_preset)
         layout.addLayout(form)
         layout.addWidget(fast_storage)
-        layout.addWidget(linked)
-        layout.addWidget(start)
+        if cloud:
+            linked = QCheckBox("Reuse verified ZFS cloud base (linked clone)")
+            start = QCheckBox("Start guest after deployment")
+            start.setChecked(True)
+            layout.addWidget(linked)
+            layout.addWidget(start)
+        else:
+            open_console = QCheckBox("Open graphical console when the installer is ready")
+            open_console.setChecked(entry.get("CONSOLE") == "VNC")
+            layout.addWidget(open_console)
         self._dialog_buttons(dialog, layout)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -2303,22 +2418,56 @@ class MainWindow(QMainWindow):
         if not valid_name(guest_name) or any(row.get("NAME") == guest_name for row in self._guest_rows):
             self._status.setText("Choose a valid, unused guest name")
             return
-        path = Path(key.text().strip()).expanduser()
-        if not path.is_file():
-            self._status.setText("Choose a readable public SSH key")
-            return
-        args = ["os", "deploy", "-c", str(cpu.value()), "-m", memory.text().strip(), "-s", disk.text().strip(),
-                "-k", str(path.absolute())]
-        args += ["-F"] if fast_storage.isChecked() else ["-d", datastore.text().strip() or "default"]
-        if linked.isChecked():
-            args.append("-L")
+        args = ["os", "deploy" if cloud else "install", "-c", str(cpu.value()),
+                "-m", memory.text().strip(), "-s", disk.text().strip()]
+        args += ["-F"] if fast_storage.isChecked() else ["-d", datastore.currentText().strip() or "default"]
         if storage_preset.currentIndex():
             args += ["-P", storage_preset.currentText()]
-        if network.text().strip():
-            args += ["-n", network.text().strip()]
-        if not start.isChecked():
-            args.append("-N")
-        self._run(command_argv([*args, cloud["NAME"], guest_name]), self._then_refresh_guests, mutation=True)
+        if backend.currentData() == "slirp":
+            args += ["-b", "slirp"]
+            if forwards.text().strip():
+                args += ["-H", forwards.text().strip()]
+        if cloud:
+            path = Path(key.text().strip()).expanduser()
+            if not path.is_file():
+                self._status.setText("Choose a readable public SSH key")
+                return
+            args += ["-k", str(path.absolute())]
+            if linked.isChecked():
+                args.append("-L")
+            if network.text().strip():
+                args += ["-n", network.text().strip()]
+            if not start.isChecked():
+                args.append("-N")
+        show_console = not cloud and open_console.isChecked()
+        self._run(command_argv([*args, entry["NAME"], guest_name]),
+                  lambda _out: self._provisioned(guest_name, show_console), mutation=True)
+
+    def _provisioned(self, name, open_console=False):
+        self._provision_selection = name
+        self.search.clear()
+        self.nav.setCurrentRow(0)
+        if open_console:
+            self._pending_consoles[name] = time.monotonic() + 90
+            self._console_timer.start()
+        self.refresh_guests(quiet=True)
+
+    def _await_consoles(self, refresh=True):
+        now = time.monotonic()
+        for name, deadline in list(self._pending_consoles.items()):
+            row = next((row for row in self._guest_rows if row.get("NAME") == name), {})
+            endpoint = row.get("VNC", "")
+            if state_kind(row.get("STATE", "")) == "running" and vnc_target(endpoint):
+                self._pending_consoles.pop(name)
+                self._open_display(name, endpoint)
+            elif now >= deadline:
+                self._pending_consoles.pop(name)
+                self._notify("Graphical console unavailable", name, warning=True)
+                self._status.setText(f"No graphical console became available for {name}")
+        if not self._pending_consoles:
+            self._console_timer.stop()
+        elif refresh:
+            self.refresh_guests(quiet=True)
 
     def _dialog_buttons(self, dialog, layout):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -2541,14 +2690,23 @@ class MainWindow(QMainWindow):
             rows,
             columns_for(rows, GUEST_COLUMNS),
             "NAME",
-            selected_text(self.guests, "NAME"),
+            self._provision_selection or selected_text(self.guests, "NAME"),
         )
+        if self._provision_selection:
+            for index in range(self.guests.rowCount()):
+                if self.guests.item(index, 0).text() == self._provision_selection:
+                    self.guests.selectRow(index)
+                    self._provision_selection = ""
+                    break
         for column in range(self.guests.columnCount()):
             label = self.guests.horizontalHeaderItem(column).text()
-            self.guests.setColumnHidden(column, label in ("SSH_USER", "MOONLIGHT_APP"))
+            endpoint_column = label in ("SSH_HOST", "SSH_PORT", "RDP_HOST", "RDP_PORT", "VNC_HOST", "VNC_PORT")
+            self.guests.setColumnHidden(column, label in ("SSH_USER", "MOONLIGHT_APP") or
+                                        (endpoint_column and not any(row.get(label, "-") not in ("-", "") for row in rows)))
         running = sum(1 for row in rows if state_kind(row.get("STATE", "")) == "running")
         self._summary.setText(f"{running} running · {len(rows)} guests")
         self._sync_guest_actions()
+        self._await_consoles(refresh=False)
 
     def _notify(self, title, body, warning=False):
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -2565,12 +2723,21 @@ class MainWindow(QMainWindow):
             if state == "running":
                 self._notify(f"{resource} started", name)
             elif state == "stopped":
-                self._notify(f"{resource} stopped", name)
+                if before in ("starting", "bootloader", "rebooting"):
+                    self._notify(f"{resource} stopped during startup", name, warning=True)
+                else:
+                    self._notify(f"{resource} stopped", name)
             elif state in ("stale", "orphaned"):
                 self._notify(f"{resource} needs attention", name, warning=True)
 
     def _got_profile_status(self, out):
         text = out.strip() or "no profile is active"
+        if text.startswith("["):
+            rows = parse_table(text)
+            row = rows[0] if rows else {}
+            name = row.get("PROFILE", "-")
+            state = row.get("STATE", "Inactive")
+            text = "no profile is active" if name == "-" else f"{name} ({state.lower()})"
         line = text.splitlines()[-1]
         self.profile_label.setText(line)
         self.tray.setToolTip("vm-bhyve — " + line)
@@ -2611,6 +2778,16 @@ class MainWindow(QMainWindow):
         rows = parse_table(out)
         self._catalog_rows = rows
         self._fill(self.catalog, rows, columns_for(rows, CATALOG_COLUMNS), "NAME", selected_text(self.catalog, "NAME"))
+
+    def _got_limits(self, out):
+        rows = parse_table(out)
+        self._limits = rows[0] if rows else {}
+
+    def _got_datastores(self, out):
+        self._datastore_rows = parse_table(out)
+
+    def _got_switches(self, out):
+        self._switch_rows = parse_table(out)
 
     def _got_devices(self, out):
         rows = parse_table(out)

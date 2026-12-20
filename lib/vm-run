@@ -17,6 +17,7 @@ vm::run(){
     local _opts _devices _slot _bus=0 _maxslots=31 _install_slot _func=0 _taplist _exit _passdev
     local _com _comports _comstring _logpath="/dev/null" _run=1
     local _bhyve_options _action _tpm_ready _tpm_started _pin_options _tuning _rctl_pid _rctl_start _cpu_pool _cpu_domain
+    local _seed_tmp=""
 
     cmd::parse_args "$@"
     shift $?
@@ -35,8 +36,17 @@ vm::run(){
     trap 'exit 143' TERM
     config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
 
+    local _validation
+    if ! _validation=$(vm::validate_resources 2>&1) || ! _validation=$(vm::validate_networks start 2>&1); then
+        util::log guest "${_name}" "fatal; ${_validation}"
+        exit 15
+    fi
+
     if [ -d "${VM_DS_PATH}/${_name}/.cloud-init" ] && [ ! -f "${VM_DS_PATH}/${_name}/seed.iso" ]; then
-      makefs -t cd9660 -o R,L=cidata "${VM_DS_PATH}/${_name}/seed.iso" "${VM_DS_PATH}/${_name}/.cloud-init" || util::err "Can't write seed.iso for cloud-init"
+      _seed_tmp=$(mktemp "${VM_DS_PATH}/${_name}/.seed.iso.XXXXXX") || util::err "Can't allocate cloud-init seed file"
+      makefs -t cd9660 -o R,L=cidata "${_seed_tmp}" "${VM_DS_PATH}/${_name}/.cloud-init" &&
+          mv -f "${_seed_tmp}" "${VM_DS_PATH}/${_name}/seed.iso" || util::err "Can't write seed.iso for cloud-init"
+      _seed_tmp=""
       util::log "guest" "${_name}" "created ${VM_DS_PATH}/${_name}/seed.iso for cloud-init"
     fi
 
@@ -52,6 +62,11 @@ vm::run(){
     config::get "_bhyve_options" "bhyve_options"
     config::get "_slot" "start_slot" "4"
     config::get "_install_slot" "install_slot" "3"
+    if { [ "${_slot}" != 0 ] && ! util::positive_integer "${_slot}" 31; } ||
+        { [ "${_install_slot}" != 0 ] && ! util::positive_integer "${_install_slot}" 31; }; then
+        util::log guest "${_name}" "fatal; start_slot and install_slot must be PCI slots 0-31"
+        exit 15
+    fi
 
     # generate a uuid if we don't have one already
     if [ -z "${_uuid}" ]; then
@@ -194,6 +209,20 @@ vm::run(){
     vm::bhyve_device_sound
     vm::bhyve_device_console
 
+    local _layout_bus _install_layout=""
+    if [ -n "${_iso}" ] || { [ "${_loader}" = uefi ] && config::yesno nulliso_fix; }; then
+        _install_layout="-s ${_install_slot}:0,ahci"
+    fi
+    if ! _layout_bus=$(vm::pci_layout "${_devices} ${_install_layout}" 2>&1); then
+        util::log guest "${_name}" "fatal; ${_layout_bus}"
+        exit 15
+    fi
+    # Multi-bus guests on amd64 need MPtable generation disabled. Add
+    # this option once, including for a manually assigned PCI bus.
+    if [ "${_layout_bus}" -gt 0 ] && [ "${VM_HOST_ARCH}" != arm64 ]; then
+        _opts="${_opts} -Y"
+    fi
+
     util::log "guest" "${_name}" "booting"
     cd /
 
@@ -271,10 +300,6 @@ vm::run(){
                 break
             fi
         fi
-
-	if [ ${_bus} -ge 1 ]; then
-		_opts="${_opts} -Y"
-	fi
 
         #
         # from this line onward, no more changes in _opts
@@ -374,6 +399,7 @@ vm::run(){
 vm::finish(){
     local _status="$1"
     trap - EXIT HUP INT TERM
+    [ -z "${_seed_tmp}" ] || rm -f "${_seed_tmp}"
     if ! vm::cleanup && [ "${_status}" -eq 0 ]; then
         _status=1
     fi
@@ -415,26 +441,17 @@ vm::cleanup(){
 # arm64 the U-Boot image from u-boot-bhyve-arm64. See bhyve(8).
 #
 vm::check_loader(){
-    case "${VM_HOST_ARCH}" in
-        arm64)
-            case "${_loader}" in
-                uboot) ;;
-                *)
-                    util::log "guest" "${_name}" \
-                      "fatal; loader '${_loader}' is not supported on ${VM_HOST_ARCH}, use loader=\"uboot\""
-                    exit 15
-                    ;;
-            esac
-            ;;
-        *)
-            case "${_loader}" in
-                uboot)
-                    util::log "guest" "${_name}" \
-                      "fatal; the uboot loader requires an arm64 host, this is ${VM_HOST_ARCH}"
-                    exit 15
-                    ;;
-            esac
-            ;;
+    local _error
+    if ! _error=$(vm::loader_supported "${_loader}" 2>&1); then
+        util::log guest "${_name}" "fatal; ${_error}"
+        exit 15
+    fi
+}
+
+vm::loader_supported(){
+    case "${VM_HOST_ARCH:-$(uname -m)}:$1" in
+        arm64:uboot|aarch64:uboot|amd64:uefi|amd64:uefi-*|x86_64:uefi|x86_64:uefi-*|amd64:bhyveload|amd64:grub|x86_64:bhyveload|x86_64:grub) return 0 ;;
+        *) echo "loader ${1:-missing} is unsupported on ${VM_HOST_ARCH:-$(uname -m)}" >&2; return 1 ;;
     esac
 }
 
@@ -447,7 +464,8 @@ vm::check_loader(){
 # @modifies _opts _firmware
 #
 vm::uboot(){
-    local _bootrom="/usr/local/share/u-boot/u-boot-bhyve-arm64/u-boot.bin"
+    local _bootrom
+    _bootrom=$(vm::firmware_path uboot) || exit 15
 
     if [ ! -e "${_bootrom}" ]; then
         util::log "guest" "${_name}" "fatal; unable to locate boot ROM ${_bootrom}"
@@ -577,21 +595,7 @@ vm::tpm_stop(){
 #
 vm::uefi(){
     local _bootrom
-
-    case "${_loader}" in
-        uefi-devel)
-            _bootrom="/usr/local/share/uefi-firmware/BHYVE_UEFI_CODE-devel.fd"
-            ;;
-        uefi-csm)
-            _bootrom="/usr/local/share/uefi-firmware/BHYVE_UEFI_CSM.fd"
-            ;;
-        uefi-custom)
-            _bootrom="${VM_DS_PATH}/.config/BHYVE_UEFI.fd"
-           ;;
-        *)
-           _bootrom="/usr/local/share/uefi-firmware/BHYVE_UEFI.fd"
-           ;;
-    esac
+    _bootrom=$(vm::firmware_path "${_loader}") || exit 15
 
     if [ ! -e "${_bootrom}" ]; then
         util::log "guest" "${_name}" "fatal; unable to locate firmware ${_bootrom}"
@@ -606,7 +610,7 @@ vm::uefi(){
             :
         elif [ -e "/usr/local/share/uefi-firmware/BHYVE_UEFI_VARS.fd" ]; then
             # create a copy and use
-            cp "/usr/local/share/uefi-firmware/BHYVE_UEFI_VARS.fd" "${VM_DS_PATH}/${_name}/uefi-vars.fd"
+            cp "/usr/local/share/uefi-firmware/BHYVE_UEFI_VARS.fd" "${VM_DS_PATH}/${_name}/uefi-vars.fd" || exit 15
         else
             util::log "guest" "${_name}" "fatal; unable to locate UEFI vars database or template"
             exit 15
@@ -618,6 +622,89 @@ vm::uefi(){
     _opts="${_opts} -l bootrom,${_bootrom}"
     _uefi="yes"
     _firmware="yes"
+}
+
+# The combined ROM is used for a default read-only UEFI boot. With a
+# persistent variables store, prefer the split EDK2 code image when it
+# is installed; retain compatibility with legacy firmware packages.
+vm::firmware_path(){
+    local _kind="$1" _vars="$2" _dir=/usr/local/share/uefi-firmware
+    case "${_kind}" in
+        uboot) printf '%s\n' /usr/local/share/u-boot/u-boot-bhyve-arm64/u-boot.bin ;;
+        uefi-devel) printf '%s\n' "${_dir}/BHYVE_UEFI_CODE-devel.fd" ;;
+        uefi-csm) printf '%s\n' "${_dir}/BHYVE_UEFI_CSM.fd" ;;
+        uefi-custom) printf '%s\n' "${VM_DS_PATH}/.config/BHYVE_UEFI.fd" ;;
+        uefi|uefi-*)
+            if [ -z "${_vars}" ]; then config::get "_vars" uefi_vars no || true; fi
+            if util::yesno "${_vars}" && [ -r "${_dir}/BHYVE_UEFI_CODE.fd" ]; then
+                printf '%s\n' "${_dir}/BHYVE_UEFI_CODE.fd"
+            else
+                printf '%s\n' "${_dir}/BHYVE_UEFI.fd"
+            fi ;;
+        *) return 1 ;;
+    esac
+}
+
+# Read-only startup preflight shared with host diagnostics and profiles.
+# A later worker still checks firmware availability and starts swtpm.
+vm::validate_boot_config(){
+    local _guest="$1" _kind _rom _mode _vars
+    config::get "_kind" loader "" || true
+    vm::loader_supported "${_kind}" || return 1
+    case "${_kind}" in
+        uboot|uefi|uefi-*)
+            _rom=$(vm::firmware_path "${_kind}") || return 1
+            if [ ! -r "${_rom}" ]; then echo "missing firmware ${_rom}" >&2; return 1; fi ;;
+        bhyveload)
+            command -v bhyveload >/dev/null 2>&1 || { echo "bhyveload is unavailable" >&2; return 1; } ;;
+        grub)
+            command -v grub-bhyve >/dev/null 2>&1 || { echo "grub-bhyve is unavailable (install grub2-bhyve)" >&2; return 1; } ;;
+    esac
+    if [ "${_kind}" != bhyveload ] && { [ -n "${VM_NO_UG}" ] || [ "$(sysctl -n hw.vmm.vmx.cap.unrestricted_guest 2>/dev/null)" = 0 ]; }; then
+        echo "CPU lacks unrestricted guest support for loader ${_kind}" >&2; return 1
+    fi
+    if { [ "${_kind}" = uefi ] || [ "${_kind#uefi-}" != "${_kind}" ]; } && config::yesno uefi_vars; then
+        _vars="${VM_DS_PATH}/${_guest}/uefi-vars.fd"
+        if [ -e "${_vars}" ]; then
+            [ -r "${_vars}" ] && [ -w "${_vars}" ] || { echo "UEFI variables store is inaccessible: ${_vars}" >&2; return 1; }
+        elif [ ! -r /usr/local/share/uefi-firmware/BHYVE_UEFI_VARS.fd ]; then
+            echo "UEFI variables firmware template is missing" >&2; return 1
+        fi
+    fi
+    config::get "_mode" tpm no || true
+    case "${_mode}" in
+        no|none|"") ;;
+        swtpm)
+            case "${_kind}" in uefi|uefi-*) ;; *) echo "tpm=swtpm requires UEFI firmware" >&2; return 1 ;; esac
+            config::yesno uefi_vars || { echo "tpm=swtpm requires uefi_vars=yes" >&2; return 1; }
+            command -v swtpm >/dev/null 2>&1 || { echo "swtpm is unavailable (pkg install swtpm)" >&2; return 1; } ;;
+        *) echo "unsupported TPM configuration: ${_mode}" >&2; return 1 ;;
+    esac
+    return 0
+}
+
+vm::validate_disks(){
+    local _guest="$1" _index=0 _disk _dev _model _path _kind
+    config::get "_kind" loader "" || true
+    while config::get "_disk" "disk${_index}_name" && [ -n "${_disk}" ]; do
+        config::get "_model" "disk${_index}_type" "" || true
+        config::get "_dev" "disk${_index}_dev" file || true
+        if [ -z "${_model}" ]; then echo "disk${_index}_type is missing" >&2; return 1; fi
+        case "${_dev}" in
+            iscsi)
+                _path=$(vm::get_disk_path _resolved "${_guest}" "${_disk}" "${_dev}" && printf '%s\n' "${_resolved}") || return 1 ;;
+            9p) _path="${_disk#*=}" ;;
+            *) vm::get_disk_path _path "${_guest}" "${_disk}" "${_dev}" || return 1 ;;
+        esac
+        if [ ! -e "${_path}" ] && ! { [ "${_dev}" = file ] && [ "${_disk}" = seed.iso ] && [ -d "${VM_DS_PATH}/${_guest}/.cloud-init" ]; }; then
+            echo "disk${_index} backing storage is unavailable: ${_path}" >&2; return 1
+        fi
+        _index=$((_index + 1))
+    done
+    case "${_kind}" in
+        bhyveload|grub) [ "${_index}" -gt 0 ] || { echo "${_kind} requires a boot disk" >&2; return 1; } ;;
+    esac
+    return 0
 }
 
 # decide how to handle bhyve exit code
@@ -987,7 +1074,16 @@ vm::bhyve_device_disks(){
 
     # have ahci devices left?
     if [ -n "${_ahci}" ]; then
-        _devices="${_devices} -s ${_slot}:${_func},ahci${_ahci}"
+        if [ "${_func}" -ge 8 ]; then
+            _func=0
+            _slot=$((_slot + 1))
+        fi
+        if [ "${_slot}" -ge "${_maxslots}" ]; then
+            _slot=0
+            _bus=$((_bus + 1))
+            _maxslots=32
+        fi
+        _devices="${_devices} -s ${_bus}:${_slot}:${_func},ahci${_ahci}"
         [ -n "${_firmware}" ] && _slot=$((_slot + 1))
     fi
 
@@ -1013,10 +1109,10 @@ vm::bhyve_device_disks(){
 # @modifies _devices _slot _bus _taplist _func
 #
 vm::bhyve_device_networking(){
-    local _emulation _num=0
+    local _emulation _backend _num=0
 
     while true; do
-        config::get "_emulation" "network${_num}_type"
+        config::get "_emulation" "network${_num}_type" || true
         [ -z "${_emulation}" ] && break
 
         # move slot if we've hit function 8
@@ -1030,7 +1126,12 @@ vm::bhyve_device_networking(){
 	    _maxslots=32
         fi
 
-        switch::provision || return 1
+        config::get "_backend" "network${_num}_backend" "tap" || true
+        case "${_backend}" in
+            slirp) slirp::provision || return 1 ;;
+            ""|tap) switch::provision || return 1 ;;
+            *) return 1 ;;
+        esac
         _num=$((_num + 1))
     done
 
@@ -1243,7 +1344,7 @@ vm::bhyve_device_console(){
 # @modifies _devices _slot _bus _opts _wiredmem
 #
 vm::bhyve_device_passthru(){
-    local _dev _options _orig_slot _func=0
+    local _dev _options _orig_slot _func=0 _guest_slot
     local _last_orig_slot
     local _num=0
 
@@ -1253,9 +1354,12 @@ vm::bhyve_device_passthru(){
         [ -z "${_dev}" ] && break
 
         # see if there's an = sign
-        # we allow A/B/C=D:E to force D:E as the guest SLOT:FUNC
+        # The existing SLOT:FUNC syntax uses the current bus. A full
+        # BUS:SLOT:FUNC also allows explicit placement on another bus.
         if echo "${_dev}" | grep -qs "="; then
-            _devices="${_devices} -s ${_bus}:${_dev##*=},passthru,${_dev%%=*}${_options:+,${_options}}"
+            _guest_slot="${_dev##*=}"
+            case "${_guest_slot}" in *:*:*) ;; *) _guest_slot="${_bus}:${_guest_slot}" ;; esac
+            _devices="${_devices} -s ${_guest_slot},passthru,${_dev%%=*}${_options:+,${_options}}"
         else
             _orig_slot=${_dev%/*}
 
@@ -1292,6 +1396,26 @@ vm::bhyve_device_passthru(){
         _bus=$((_bus + 1))
 	_maxslots=32
     fi
+}
+
+# Check generated PCI addresses after device allocation, including reserved
+# hostbridge/LPC/installer slots. Return the highest actual bus number.
+vm::pci_layout(){
+    printf '%s\n' "$1" | awk '
+        function valid(s,max) {return s~/^[0-9]+$/ && s+0<=max}
+        {
+            for(i=1;i<=NF;i++) if($i=="-s") {
+                spec=$(++i); addr=spec; sub(/,.*/,"",addr); n=split(addr,a,":")
+                bus=(n==3?a[1]:0); slot=(n==3?a[2]:a[1]); fun=(n==3?a[3]:n==2?a[2]:0)
+                if(n<1 || n>3 || !valid(bus,255) || !valid(slot,31) || !valid(fun,7)) {
+                    print "invalid guest PCI address " addr > "/dev/stderr"; bad=1; continue
+                }
+                key=(bus+0) ":" (slot+0) ":" (fun+0)
+                if(seen[key]++) {print "multiple devices assigned to guest PCI address " key > "/dev/stderr"; bad=1}
+                if(bus+0>highest) highest=bus+0
+            }
+        }
+        END {if(bad) exit 1; print highest+0}'
 }
 
 # get the path to a disk image depending on type.
@@ -1548,18 +1672,20 @@ vm::find_available_net_port(){
 #
 vm::generalise(){
     local _name="$1"
-    local _entry _num=0
+    local _entry _backend _num=0
 
     config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
-    config::remove "${_name}" "uuid"
+    if config::get "_entry" uuid; then config::remove "${_name}" uuid || return 1; fi
 
-    while true; do
-        config::get "_entry" "network${_num}_mac"
-        [ -z "${_entry}" ] && break
-
-        config::remove "${_name}" "network${_num}_mac"
+    while config::get "_entry" "network${_num}_type" && [ -n "${_entry}" ]; do
+        if config::get "_entry" "network${_num}_mac"; then config::remove "${_name}" "network${_num}_mac" || return 1; fi
+        config::get "_backend" "network${_num}_backend" tap || true
+        if [ "${_backend}" = slirp ] && config::get "_entry" "network${_num}_slirp_hostfwd"; then
+            config::remove "${_name}" "network${_num}_slirp_hostfwd" || return 1
+        fi
         _num=$((_num + 1))
     done
+    return 0
 }
 
 # get number of cpus from the configuration file, and also
@@ -1573,17 +1699,90 @@ vm::__cpu(){
     local _c_cpu _c_socket _c_core _c_thread
     local _config
 
-    config::get "_c_cpu" "cpu"
-    [ -n "${_c_cpu}" ] || util::err "fatal; unable to determine cpu count"
+    config::get "_c_cpu" "cpu" || true
+    _c_cpu="${2:-${_c_cpu}}"
+    [ -n "${_c_cpu}" ] || return 1
     _config="${_c_cpu}"
 
-    config::get "_c_socket" "cpu_sockets"
-    config::get "_c_core" "cpu_cores"
-    config::get "_c_thread" "cpu_threads"
+    config::get "_c_socket" "cpu_sockets" || true
+    config::get "_c_core" "cpu_cores" || true
+    config::get "_c_thread" "cpu_threads" || true
+
+    # A single virtual socket avoids presenting one physical socket per
+    # vCPU to guests such as Windows. Derive the core count when a template
+    # declares auto, so catalog and vm create CPU overrides remain valid.
+    if [ "${_c_core}" = auto ]; then
+        _c_socket="${_c_socket:-1}"
+        _c_thread="${_c_thread:-1}"
+        util::positive_integer "${_c_cpu}" 65535 && util::positive_integer "${_c_socket}" 65535 &&
+            util::positive_integer "${_c_thread}" 65535 || return 1
+        local _divisor=$((_c_socket * _c_thread))
+        [ $((_c_cpu % _divisor)) -eq 0 ] || return 1
+        _c_core=$((_c_cpu / _divisor))
+        [ "${_c_core}" -gt 0 ] || return 1
+    fi
 
     [ -n "${_c_socket}" ] && _config="${_config},sockets=${_c_socket}"
     [ -n "${_c_core}" ] && _config="${_config},cores=${_c_core}"
     [ -n "${_c_thread}" ] && _config="${_config},threads=${_c_thread}"
 
     setvar "${_var}" "${_config}"
+}
+
+# Check resource options before guest creation or before a profile stops
+# any other guests. The worker repeats these checks under its guest lock.
+vm::validate_resources(){
+    local _spec _count _requested_memory _bytes _phys _passthru
+    if ! vm::__cpu _spec "$1" || ! _count=$(util::cpu_count "${_spec}"); then
+        echo "invalid CPU count or topology (sockets * cores * threads must equal vCPUs)" >&2
+        return 1
+    fi
+    util::validate_cpu_count "${_count}" || return 1
+    config::get "_requested_memory" memory "" || true
+    _requested_memory="${2:-${_requested_memory}}"
+    case "${_requested_memory}" in *[pP]) _bytes="" ;; *) _bytes=$(util::size_bytes "${_requested_memory}" 1048576) || _bytes="" ;; esac
+    if [ -z "${_bytes}" ] || [ "${_bytes}" -eq 0 ]; then
+        echo "memory must be a positive bhyve memory size (K, M, G, T or bare MiB)" >&2
+        return 1
+    fi
+    config::get "_passthru" passthru0 "" || true
+    if config::yesno wired_memory || [ -n "${_passthru}" ]; then
+        _phys=$(sysctl -n hw.physmem 2>/dev/null) || _phys=""
+        if [ -n "${_phys}" ] && [ "${_bytes}" -gt "${_phys}" ]; then
+            echo "wired guest memory ${_requested_memory} exceeds physical host RAM" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+vm::validate_networks(){
+    local _num=0 _model _backend _rules _all_rules="" _detail _checked=""
+    while config::get "_model" "network${_num}_type" && [ -n "${_model}" ]; do
+        config::get "_backend" "network${_num}_backend" tap || true
+        case "${_backend}" in
+            ""|tap) ;;
+            slirp)
+                if [ -z "${_checked}" ]; then
+                    if ! slirp::supported _detail; then echo "${_detail}" >&2; return 1; fi
+                    _checked=1
+                fi
+                slirp::validate "${_num}" || return 1
+                config::get "_rules" "network${_num}_slirp_hostfwd" "" || true
+                _all_rules="${_all_rules} ${_rules}"
+                ;;
+            *) echo "unknown networking backend '${_backend}' on network${_num}" >&2; return 1 ;;
+        esac
+        _num=$((_num + 1))
+    done
+    # Detect SLIRP settings on skipped NIC indices and missing models.
+    if ! printf '%s\n' "${VM_CONFIG}" | awk -v count="${_num}" '/^network[0-9]+_backend=slirp$/ {id=$0; sub(/^network/,"",id); sub(/_.*/,"",id); if(id+0>=count) bad=1} END {exit bad}'; then
+        echo "SLIRP network interfaces require a model and contiguous NIC indices" >&2
+        return 1
+    fi
+    if [ -n "${_checked}" ]; then
+        slirp::normalize_rules "${_all_rules}" >/dev/null || return 1
+        if [ "$1" = start ]; then slirp::check_ports || return 1; fi
+    fi
+    return 0
 }

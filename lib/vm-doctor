@@ -19,38 +19,45 @@ doctor::module(){
 }
 
 doctor::guest(){
-    local _guest="$1" _config="$2" _disk _device _switch _switches _loader _cpu _memory _num=0 _bad=""
+    local _guest="$1" _config="$2" _switch _switches _loader _cpu _memory _num=0 _bad=""
+    local _validation _model _mtu _backend _sid _actual _bytes _phys _device
     config::load "${_config}"
     config::get "_loader" loader "" || true
     config::get "_cpu" cpu "" || true
     config::get "_memory" memory "" || true
-    [ -n "${_loader}" ] && [ -n "${_cpu}" ] && [ -n "${_memory}" ] || _bad="missing loader, cpu or memory; "
-    case "${VM_HOST_ARCH}:${_loader}" in
-        arm64:uboot|aarch64:uboot|amd64:uefi*|amd64:bhyveload|amd64:grub|x86_64:uefi*|x86_64:bhyveload|x86_64:grub) ;;
-        *) _bad="${_bad}check loader ${_loader:-missing} for this architecture; " ;;
-    esac
-    while config::get "_disk" "disk${_num}_name"; do
-        config::get "_device" "disk${_num}_dev" file || true
-        case "${_device}" in
-            file)
-                if [ ! -e "${VM_DS_PATH}/${_guest}/${_disk}" ] &&
-                    ! { [ "${_disk}" = seed.iso ] && [ -d "${VM_DS_PATH}/${_guest}/.cloud-init" ]; }; then
-                    _bad="${_bad}missing disk ${_disk}; "
-                fi ;;
-            zvol|sparse-zvol) [ -e "/dev/zvol/${VM_DS_ZFS_DATASET}/${_guest}/${_disk}" ] || _bad="${_bad}missing zvol ${_disk}; " ;;
-        esac
+    if ! _validation=$(vm::validate_resources 2>&1); then _bad="${_bad}${_validation}; "; fi
+    if ! _validation=$(vm::validate_boot_config "${_guest}" 2>&1); then _bad="${_bad}${_validation}; "; fi
+    if ! _validation=$(vm::validate_disks "${_guest}" 2>&1); then _bad="${_bad}${_validation}; "; fi
+    if ! _validation=$(vm::validate_networks 2>&1); then _bad="${_bad}${_validation}; "; fi
+    _bytes=$(util::size_bytes "${_memory}" 1048576) || _bytes=""
+    _phys=$(sysctl -n hw.physmem 2>/dev/null) || _phys=""
+    if [ -n "${_bytes}" ] && [ -n "${_phys}" ] && [ "${_bytes}" -gt "${_phys}" ]; then
+        _bad="${_bad}configured memory exceeds host RAM; "
+    fi
+    config::core::get "_switches" switch_list "" || true
+    while config::get "_model" "network${_num}_type" && [ -n "${_model}" ]; do
+        config::get "_backend" "network${_num}_backend" tap || true
+        if [ "${_backend}" != slirp ]; then
+            config::get "_switch" "network${_num}_switch" "" || true
+            config::get "_device" "network${_num}_device" "" || true
+            if [ -n "${_device}" ] && ! ifconfig "${_device}" >/dev/null 2>&1; then _bad="${_bad}missing network device ${_device}; "; fi
+            if [ -n "${_switch}" ] && ! util::contains_word "${_switches}" "${_switch}"; then
+                _bad="${_bad}unknown switch ${_switch}; "
+            fi
+            config::get "_mtu" "network${_num}_mtu" "" || true
+            if [ -n "${_mtu}" ]; then
+                if [ "${_model}" != virtio-net ] || ! util::positive_integer "${_mtu}" 9000 || [ "${_mtu}" -lt 1280 ]; then
+                    _bad="${_bad}invalid network${_num}_mtu; "
+                elif [ -n "${_switch}" ] && switch::id _sid "${_switch}"; then
+                    _actual=$(switch::interface_mtu "${_sid}") || _actual=""
+                    if [ -n "${_actual}" ] && [ "${_actual}" != "${_mtu}" ]; then _bad="${_bad}NIC MTU ${_mtu} differs from ${_switch} (${_actual}); "; fi
+                fi
+            fi
+        fi
         _num=$((_num + 1))
     done
-    _num=0
-    while config::get "_switch" "network${_num}_switch"; do
-        config::core::get "_switches" switch_list "" || true
-        util::contains_word "${_switches}" "${_switch}" || _bad="${_bad}unknown switch ${_switch}; "
-        _num=$((_num + 1))
-    done
-    config::get "_device" tpm no || true
-    if [ "${_device}" = swtpm ] && ! command -v swtpm >/dev/null 2>&1; then _bad="${_bad}swtpm missing; "; fi
-    if config::yesno uefi_vars && [ ! -r "${VM_DS_PATH}/${_guest}/uefi-vars.fd" ] && [ ! -r /usr/local/share/uefi-firmware/BHYVE_UEFI_VARS.fd ]; then
-        _bad="${_bad}UEFI variables firmware missing; "
+    if [ -n "$(device::guest_bsfs)" ] && ! _validation=$(device::preflight "${_guest}" 2>&1); then
+        _bad="${_bad}${_validation}; "
     fi
     if [ -n "${_bad}" ]; then doctor::row "Guest ${_guest}" WARN "${_bad%'; '}"; else doctor::row "Guest ${_guest}" OK "${_loader}, ${_cpu} vCPU, ${_memory}"; fi
 }
@@ -58,19 +65,33 @@ doctor::guest(){
 # Work before the normal CLI initialization, including on a host where vmm
 # cannot be loaded or vm_dir is misconfigured. Every check is read-only.
 doctor::run(){
-    local _tsv _path="${vm_dir}" _tool _firmware _dataset _switches _memory _spec _guest _config
+    local _tsv _path="${vm_dir}" _tool _firmware _dataset _memory _spec _guest _config _limit _logical _detail _vmx _svm
     [ "$1" = "-J" ] && { util::json_output doctor::run -T; return $?; }
     [ "$1" = "-T" ] && _tsv=1
     [ "$#" -le 1 ] && { [ "$#" -eq 0 ] || [ -n "${_tsv}" ]; } || help::show doctor 1
     doctor::row CHECK STATUS DETAILS
     case "${VM_HOST_ARCH}" in
-        amd64|x86_64) _firmware=/usr/local/share/uefi-firmware/BHYVE_UEFI.fd ;;
-        arm64|aarch64) _firmware=/usr/local/share/u-boot/u-boot-bhyve-arm64/u-boot.bin ;;
+        amd64|x86_64) _firmware=$(vm::firmware_path uefi no) ;;
+        arm64|aarch64) _firmware=$(vm::firmware_path uboot) ;;
         *) doctor::row Architecture ERROR "unsupported: ${VM_HOST_ARCH}" ;;
     esac
     doctor::row Host INFO "$(uname -srm)"
     _memory=$(sysctl -n hw.physmem 2>/dev/null) || _memory="unknown"
     doctor::row Memory INFO "${_memory} bytes"
+    _logical=$(sysctl -n hw.ncpu 2>/dev/null) || _logical="unknown"
+    _limit=$(util::vcpu_limit) || _limit="unknown (available when vmm is loaded)"
+    doctor::row CPU INFO "${_logical} logical CPUs, bhyve per-guest limit ${_limit}"
+    _vmx=$(sysctl -n hw.vmm.vmx.initialized 2>/dev/null) || _vmx=""
+    _svm=$(sysctl -n hw.vmm.svm.initialized 2>/dev/null) || _svm=""
+    if [ "${_vmx}" = 1 ]; then
+        doctor::row Virtualization OK "Intel VT-x initialized"
+        case "$(sysctl -n hw.vmm.vmx.cap.unrestricted_guest 2>/dev/null)" in
+            1) doctor::row "Unrestricted guest" OK available ;;
+            0) doctor::row "Unrestricted guest" WARN "single-vCPU FreeBSD boot only"; VM_NO_UG=1 ;;
+        esac
+    elif [ "${_svm}" = 1 ]; then doctor::row Virtualization OK "AMD SVM initialized"
+    elif [ "${_vmx}" = 0 ] || [ "${_svm}" = 0 ]; then doctor::row Virtualization ERROR "VMM virtualization is not initialized; check CPU and firmware settings"
+    fi
     if [ "$(id -u)" -eq 0 ]; then doctor::row Privileges OK root; else doctor::row Privileges WARN "run as root for full hardware diagnostics"; fi
     if util::yesno "${vm_enable}"; then doctor::row vm_enable OK enabled; else doctor::row vm_enable ERROR "set vm_enable=YES in rc.conf"; fi
     for _tool in bhyve bhyvectl pciconf makefs jail jls; do
@@ -90,6 +111,8 @@ doctor::run(){
     else
         doctor::row IOMMU WARN "PCI passthrough support could not be confirmed"
     fi
+    if slirp::supported _detail; then doctor::row SLIRP OK "user-mode NAT and port forwarding available"
+    else doctor::row SLIRP INFO "${_detail}"; fi
     case "${_path}" in
         zfs:*)
             _dataset="${_path#*:}"
@@ -105,13 +128,12 @@ doctor::run(){
     if [ -n "${_path}" ] && [ -d "${_path}" ]; then
         doctor::row Datastore OK "${_path} ($(df -k "${_path}" 2>/dev/null | awk 'NR==2 {print $4 " KiB free"}'))"
         if [ -r "${_path}/.templates/default.conf" ]; then doctor::row Templates OK "default template installed"; else doctor::row Templates WARN "run vm init to seed default template"; fi
-        _switches=$(sed -n 's/^switch_list="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "${_path}/.config/system.conf" 2>/dev/null) || _switches=""
-        if [ -n "${_switches}" ]; then doctor::row Switches OK "${_switches}"; else doctor::row Switches WARN "no configured virtual switches found"; fi
         ( vm_dir="${_path}"; config::core::load_readonly; datastore::load
+          doctor::switches
           if [ -n "${_dataset}" ]; then VM_ZFS=1; VM_ZFS_DATASET="${_dataset}"; fi
           for _tool in ${VM_DATASTORE_LIST}; do
               if datastore::get "${_tool}" && [ -d "${VM_DS_PATH}" ]; then
-                  doctor::row "Storage ${_tool}" OK "${VM_DS_PATH}"
+                  doctor::storage "${_tool}" "${VM_DS_PATH}"
                   for _config in "${VM_DS_PATH}"/*/*.conf; do
                       [ -f "${_config}" ] || continue
                       _guest="${_config%/*}"; _guest="${_guest##*/}"
@@ -141,5 +163,46 @@ doctor::run(){
     else
         doctor::row Networking WARN "tap.up_on_open is not enabled; run vm init"
     fi
+    return 0
+}
+
+doctor::storage(){
+    local _name="$1" _path="$2" _space _free _used _status=OK
+    _space=$(df -Pk "${_path}" 2>/dev/null | awk 'NR==2 {print $4,$5}') || _space=""
+    _free="${_space%% *}"; _used="${_space#* }"; _used="${_used%%%}"
+    if [ -z "${_space}" ]; then
+        doctor::row "Storage ${_name}" WARN "unable to query free space at ${_path}"
+        return 0
+    fi
+    if [ "${_free}" -le 0 ]; then _status=ERROR
+    elif [ "${_used}" -ge 95 ]; then _status=WARN; fi
+    doctor::row "Storage ${_name}" "${_status}" "${_path}, ${_free} KiB free (${_used}% used)"
+}
+
+doctor::switches(){
+    local _list _switch _type _id _ports _port _missing
+    config::core::get "_list" switch_list "" || true
+    if [ -z "${_list}" ]; then doctor::row Switches WARN "no virtual switches configured; SLIRP guests do not require a switch"; return 0; fi
+    doctor::row Switches INFO "${_list}"
+    for _switch in ${_list}; do
+        config::core::get "_type" "type_${_switch}" standard || true
+        case "${_type}" in
+            vale|netgraph) doctor::row "Switch ${_switch}" INFO "${_type}, configured on demand"; continue ;;
+            standard|manual|vlanfilter|vxlan) ;;
+            *) doctor::row "Switch ${_switch}" WARN "unknown switch type ${_type}"; continue ;;
+        esac
+        _id=""
+        if ! switch::id _id "${_switch}" || [ -z "${_id}" ] || ! ifconfig "${_id}" >/dev/null 2>&1; then
+            doctor::row "Switch ${_switch}" WARN "${_type} host interface unavailable; check vm init and interface configuration"
+            continue
+        fi
+        config::core::get "_ports" "ports_${_switch}" "" || true
+        _missing=""
+        for _port in ${_ports}; do
+            if ! ifconfig "${_port}" >/dev/null 2>&1; then _missing="${_missing}${_missing:+ }${_port}"; fi
+        done
+        if [ -n "${_missing}" ]; then doctor::row "Switch ${_switch}" WARN "${_id}: missing interfaces ${_missing}"
+        else doctor::row "Switch ${_switch}" OK "${_type} ${_id}"; fi
+    done
     return 0
 }

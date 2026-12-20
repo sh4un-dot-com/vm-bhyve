@@ -231,7 +231,7 @@ zfs::snapshot_rows(){
         END {
             for(i=1;i<=n;i++) {
                 name=order[i]
-                printf "%s@%s\t%s\t%.0f\t%.0f\t%s\t%.0f\t%s\n",guest,name,creation[name],used[name],referenced[name],clones[name]==""?"-":clones[name],holds[name],keep
+                printf "%s@%s\t%s\t%.0f\t%.0f\t%s\t%.0f\t%s\n",guest,name,creation[name],used[name],referenced[name],(clones[name]==""?"-":clones[name]),holds[name],keep
             }
         }
     '
@@ -397,7 +397,7 @@ zfs::clone() (
     local _old="$1"
     local _name="$2"
     local _fs _newfs _snap _fs_list _entry _root _target _path _created="" _auto="" _committed=""
-    local _num=0 _uuid _dev _mac
+    local _num=0 _uuid _dev _mac _backend _forwarding _cleared=""
 
     # check args and make sure new guest doesn't already exist
     [ "$#" -eq 2 ] && util::check_name "${_name}" || help::show "clone" 1
@@ -467,8 +467,13 @@ zfs::clone() (
     config::set "${_name}" uuid "${_uuid}" || return 1
     if config::get "_entry" guest_ip; then config::remove "${_name}" guest_ip || return 1; fi
     _num=0
-    while config::get "_entry" "network${_num}_type"; do
+    while config::get "_entry" "network${_num}_type" && [ -n "${_entry}" ]; do
         vm::generate_static_mac || return 1
+        config::get "_backend" "network${_num}_backend" tap || true
+        if [ "${_backend}" = slirp ] && config::get "_forwarding" "network${_num}_slirp_hostfwd" && [ -n "${_forwarding}" ]; then
+            config::remove "${_name}" "network${_num}_slirp_hostfwd" || return 1
+            _cleared=1
+        fi
         _num=$((_num + 1))
     done
     # A NoCloud image clone gets a fresh instance ID and seed. Static
@@ -479,6 +484,7 @@ zfs::clone() (
     fi
     _committed=1
     echo "Created linked clone ${_name} from ${_old}@${_snap}"
+    if [ -n "${_cleared}" ]; then echo "Configure unique SLIRP forwarding ports for the clone with vm perf nic -b slirp -H <rules> ${_name} <index> <model>"; fi
 )
 
 # 'vm image create'
@@ -625,7 +631,7 @@ zfs::image_provision(){
     _uuid=$(uuidgen)
 
     # remove unique settings from new image
-    vm::generalise "${_name}"
+    vm::generalise "${_name}" || util::err "unable to generalise provisioned guest"
 
     # vm may be started when 'vm image create' is executed
     rm -f "${VM_DS_PATH}/${_name}/run.lock" >/dev/null 2>&1

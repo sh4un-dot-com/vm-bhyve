@@ -71,13 +71,13 @@ switch::vxlan::show(){
     local _format="$2"
     local _id _vlan _port _addr _priv
 
-    switch::standard::id "_id" "${_name}"
-    config::core::get "_vlan" "vlan_${_name}"
-    config::core::get "_port" "ports_${_name}"
-    config::core::get "_addr" "addr_${_name}"
-    config::core::get "_priv" "private_${_name}" "no"
+    switch::standard::id "_id" "${_name}" || true
+    config::core::get "_vlan" "vlan_${_name}" || true
+    config::core::get "_port" "ports_${_name}" || true
+    config::core::get "_addr" "addr_${_name}" || true
+    config::core::get "_priv" "private_${_name}" "no" || true
 
-    printf "${_format}" "${_name}" "vxlan" "${_id:--}" "${_addr:--}" "${_priv}" "n/a" "${_vlan}" "${_port}"
+    util::table_row "${_tsv}" "${_format}" "${_name}" "vxlan" "${_id:--}" "${_addr:--}" "${_priv}" "n/a" "${_vlan}" "${_port}"
 }
 
 # create a vxlan switch

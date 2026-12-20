@@ -430,28 +430,46 @@ perf::bases(){
 # staged-add path lets Windows keep its existing e1000 until virtio drivers
 # have been installed and tested in the guest.
 perf::nics(){
-    local _tsv _guest _num=0 _type _switch _mtu _mac _sid _actual
+    local _tsv _guest _num=0 _type _switch _mtu _mac _sid _actual _backend _rules _open
     if [ "$1" = -J ]; then shift; util::json_output perf::nics -T "$@"; return $?; fi
     if [ "$1" = -T ]; then shift; _tsv=1; fi
     [ "$#" -eq 1 ] && util::check_name "$1" && datastore::get_guest "$1" || help::show perf 1
     _guest="$1"
     config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
-    util::table_row "${_tsv}" '%-7s %-14s %-16s %-12s %-12s %s\n' INDEX MODEL SWITCH MTU SWITCH_MTU MAC
+    util::table_row "${_tsv}" '%-7s %-14s %-16s %-12s %-12s %-18s %-10s %-8s %s\n' INDEX MODEL SWITCH MTU SWITCH_MTU MAC BACKEND OUTBOUND HOSTFWD
     while config::get "_type" "network${_num}_type" && [ -n "${_type}" ]; do
         config::get "_switch" "network${_num}_switch" "" || true
         config::get "_mtu" "network${_num}_mtu" "" || true
         config::get "_mac" "network${_num}_mac" "" || true
+        config::get "_backend" "network${_num}_backend" tap || true
         _actual=""; _sid=""
-        if switch::id "_sid" "${_switch}"; then _actual=$(switch::interface_mtu "${_sid}"); fi
-        util::table_row "${_tsv}" '%-7s %-14s %-16s %-12s %-12s %s\n' "${_num}" "${_type}" "${_switch:--}" "${_mtu:-default}" "${_actual:--}" "${_mac:--}"
+        _rules=""; _open=""
+        if [ "${_backend}" = slirp ]; then
+            [ -n "${_mtu}" ] || config::get "_mtu" "network${_num}_slirp_mtu" "" || true
+            config::get "_rules" "network${_num}_slirp_hostfwd" "" || true
+            config::get "_open" "network${_num}_slirp_open" yes || true
+        elif switch::id "_sid" "${_switch}"; then _actual=$(switch::interface_mtu "${_sid}"); fi
+        util::table_row "${_tsv}" '%-7s %-14s %-16s %-12s %-12s %-18s %-10s %-8s %s\n' "${_num}" "${_type}" "${_switch:--}" "${_mtu:-default}" "${_actual:--}" "${_mac:--}" "${_backend:-tap}" "${_open:--}" "${_rules:--}"
         _num=$((_num+1))
     done
     return 0
 }
 
 perf::nic_set() (
-    local _guest="$1" _num="$2" _model="$3" _switch="$4" _mtu="${5:-}" _type _list _sid _actual _path _temp _settings _mac=""
-    [ "$#" -ge 4 ] && [ "$#" -le 5 ] && util::check_name "${_guest}" && datastore::get_guest "${_guest}" || help::show perf 1
+    local _guest _num _model _switch _mtu _type _list _sid _path _settings _mac=""
+    local _backend=tap _rules="" _old_backend _old_open _opt OPTIND=1
+    while getopts b:H: _opt; do
+        case "${_opt}" in b) _backend="${OPTARG}" ;; H) _rules="${OPTARG}" ;; *) help::show perf 1 ;; esac
+    done
+    shift $((OPTIND - 1))
+    _guest="$1"; _num="$2"; _model="$3"
+    case "${_backend}" in
+        tap) [ "$#" -ge 4 ] && [ "$#" -le 5 ] && [ -z "${_rules}" ] || help::show perf 1
+            _switch="$4"; _mtu="$5" ;;
+        slirp) [ "$#" -ge 3 ] && [ "$#" -le 4 ] || help::show perf 1; _mtu="$4" ;;
+        *) help::show perf 1 ;;
+    esac
+    util::check_name "${_guest}" && datastore::get_guest "${_guest}" || help::show perf 1
     case "${_model}" in virtio-net|e1000) ;; *) help::show perf 1 ;; esac
     vm::confirm_stopped "${_guest}" && ! vm::has_saved_state "${_guest}" || util::err "power off the guest completely before changing virtual hardware"
     _path="${VM_DS_PATH}/${_guest}/${_guest}.conf"
@@ -461,29 +479,45 @@ perf::nic_set() (
         while config::get "_type" "network${_num}_type" && [ -n "${_type}" ]; do _num=$((_num+1)); done
         _mac=$(vm::new_mac) || return 1
     else
-        case "${_num}" in ""|*[!0-9]*) help::show perf 1 ;; esac
+        [ "${_num}" = 0 ] || util::positive_integer "${_num}" 65535 || help::show perf 1
         config::get "_type" "network${_num}_type" && [ -n "${_type}" ] || util::err "unknown NIC index"
         if [ "${_switch}" = - ]; then config::get "_switch" "network${_num}_switch" "" || true; fi
     fi
-    config::core::get "_list" switch_list "" || true
-    switch::check_name "${_switch}" && util::contains_word "${_list}" "${_switch}" || util::err "select an existing virtual switch"
     if [ -n "${_mtu}" ]; then
         [ "${_model}" = virtio-net ] && perf::duration "${_mtu}" 1280 9000 || util::err "MTU requires virtio-net and 1280-9000 bytes"
-        switch::type "_type" "${_switch}" || true
-        case "${_type}" in
-            vale|netgraph) [ "${_mtu}" = 1500 ] || util::err "jumbo MTU requires a verified bridge path" ;;
-            *) switch::id "_sid" "${_switch}" && [ "$(switch::interface_mtu "${_sid}")" = "${_mtu}" ] || util::err "MTU must match the host switch" ;;
-        esac
     fi
-    _settings=$(mktemp) || return 1
-    _temp=$(mktemp "${_path}.XXXXXX") || { rm -f "${_settings}"; return 1; }
-    trap 'rm -f "${_settings}" "${_temp}"' EXIT
-    trap 'exit 1' HUP INT TERM
-    {
-        printf '%s\n' "network${_num}_type=${_model}" "network${_num}_switch=${_switch}" "network${_num}_mtu=${_mtu}"
-        [ -z "${_mac}" ] || printf '%s\n' "network${_num}_mac=${_mac}"
-    } > "${_settings}" || return 1
-    cp -p "${_path}" "${_temp}" && config::render_settings "${_path}" "${_settings}" > "${_temp}" && mv -f "${_temp}" "${_path}" || return 1
+    if [ "${_backend}" = slirp ]; then
+        _settings=$(slirp::settings "${_num}" "${_model}" "${_rules}") || return 1
+        config::get "_old_backend" "network${_num}_backend" tap || true
+        if [ "${_old_backend}" = slirp ]; then
+            config::get "_old_open" "network${_num}_slirp_open" yes || true
+            _settings="${_settings}
+network${_num}_slirp_open=\"${_old_open}\""
+        fi
+        if [ -z "${_mac}" ]; then
+            config::get "_mac" "network${_num}_mac" "" || true
+            [ -n "${_mac}" ] || _mac=$(vm::new_mac) || return 1
+        fi
+    else
+        config::core::get "_list" switch_list "" || true
+        switch::check_name "${_switch}" && util::contains_word "${_list}" "${_switch}" || util::err "select an existing virtual switch"
+        if [ -n "${_mtu}" ]; then
+            switch::type "_type" "${_switch}" || true
+            case "${_type}" in
+                vale|netgraph) [ "${_mtu}" = 1500 ] || util::err "jumbo MTU requires a verified bridge path" ;;
+                *) switch::id "_sid" "${_switch}" && [ "$(switch::interface_mtu "${_sid}")" = "${_mtu}" ] || util::err "MTU must match the host switch" ;;
+            esac
+        fi
+        _settings=$(printf 'network%s_type="%s"\nnetwork%s_switch="%s"\nnetwork%s_backend="tap"\nnetwork%s_slirp_open=""\nnetwork%s_slirp_hostfwd=""\nnetwork%s_slirp_mtu=""\n' \
+            "${_num}" "${_model}" "${_num}" "${_switch}" "${_num}" "${_num}" "${_num}" "${_num}")
+    fi
+    _settings="${_settings}
+network${_num}_mtu=\"${_mtu}\""
+    [ -z "${_mac}" ] || _settings="${_settings}
+network${_num}_mac=\"${_mac}\""
+    VM_CONFIG=$(printf '%s\n' "${_settings}" | config::render_settings "${_path}" - | config::read -) || return 1
+    vm::validate_networks || return 1
+    config::apply_settings "${_path}" "${_settings}" || return 1
     echo "Configured network${_num} (${_model}) for ${_guest}"
 )
 

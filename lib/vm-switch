@@ -19,7 +19,7 @@
 switch::init(){
     local _switchlist _switch _type
 
-    config::core::get "_switchlist" "switch_list"
+    config::core::get "_switchlist" "switch_list" "" || true
 
     if [ -n "${_switchlist}" ]; then
         for _switch in ${_switchlist}; do
@@ -41,18 +41,20 @@ switch::init(){
 # list switches configured
 #
 switch::list(){
-    local _switchlist _switch _type
+    local _switchlist _switch _type _tsv
     local _id _format="%s^%s^%s^%s^%s^%s^%s^%s\n"
+    if [ "$1" = -J ] && [ "$#" -eq 1 ]; then util::json_output switch::list -T; return $?; fi
+    if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then help::show switch 1; fi
 
-    config::core::get "_switchlist" "switch_list"
+    config::core::get "_switchlist" "switch_list" "" || true
 
     {
-        printf "${_format}" "NAME" "TYPE" "IFACE" "ADDRESS" "PRIVATE" "MTU" "VLAN" "PORTS"
+        util::table_row "${_tsv}" "${_format}" NAME TYPE IFACE ADDRESS PRIVATE MTU VLAN PORTS
 
         if [ -n "${_switchlist}" ]; then
             for _switch in ${_switchlist}; do
                 # get the switch type
-                config::core::get "_type" "type_${_switch}"
+                config::core::get "_type" "type_${_switch}" standard || true
 
                 case "${_type}" in
                     manual)     switch::manual::show "${_switch}" "${_format}" ;;
@@ -64,7 +66,7 @@ switch::list(){
                 esac
             done
         fi
-    } | column -ts^
+    } | if [ -n "${_tsv}" ]; then cat; else column -ts^; fi
 }
 
 # create a new virtual switch
@@ -474,7 +476,7 @@ switch::provision(){
     # and the guest file is left alone. vm create still writes a
     # stable address through vm::generate_static_mac.
 
-    switch::type "_type" "${_switch}"
+    if [ -z "${_switch}" ]; then _type=standard; else switch::type "_type" "${_switch}" || true; fi
 
     config::get "_vm_mtu" "network${_num}_mtu" "" || true
     if [ -n "${_vm_mtu}" ]; then
@@ -503,13 +505,13 @@ switch::provision(){
         manual)     switch::manual::provision || _rc=1 ;;
         standard)   ;&
         vxlan)      switch::standard::provision || _rc=1 ;;
-        *)          util::warn "unable to configure interface ${_num}" ;;
+        *)          util::warn "unable to configure interface ${_num}"; _rc=1 ;;
     esac
     if [ -n "${_vm_mtu}" ]; then
         [ "${_rc}" -eq 0 ] && [ "${_devices}" != "${_before}" ] || return 1
         _devices="${_devices},mtu=${_vm_mtu}"
     fi
-    return 0
+    return "${_rc}"
 }
 
 switch::interface_mtu(){

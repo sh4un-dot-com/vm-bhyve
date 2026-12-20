@@ -15,6 +15,9 @@
 .Nm
 .Cm doctor
 .Op Fl TJ
+.Nm
+.Cm limits
+.Op Fl TJ
 .Pp
 .Nm
 .Cm perf audit
@@ -62,6 +65,12 @@
 .Ar guest index|add model switch
 .Op Ar mtu
 .Nm
+.Cm perf nic
+.Fl b Cm slirp
+.Op Fl H Ar rules
+.Ar guest index|add model
+.Op Ar mtu
+.Nm
 .Cm perf jail-limits
 .Op Fl J
 .Ar jail
@@ -99,6 +108,7 @@
 .Pp
 .Nm
 .Cm switch list
+.Op Fl TJ
 .Nm
 .Cm switch info
 .Op Ar name
@@ -138,6 +148,7 @@
 .Pp
 .Nm
 .Cm datastore list
+.Op Fl TJ
 .Nm
 .Cm datastore add
 .Ar name spec
@@ -157,6 +168,8 @@
 .Op Fl s Ar size
 .Op Fl c Ar vCPUs
 .Op Fl m Ar memory
+.Op Fl b Cm slirp
+.Op Fl H Ar rules
 .Op Fl i Ar vm-image
 .Op Fl C k Ar pubkey-file
 .Op Fl n Ar netconfig
@@ -212,6 +225,8 @@
 .Op Fl d Ar device
 .Op Fl t Ar type
 .Op Fl s Ar size|switch
+.Op Fl b Cm slirp
+.Op Fl H Ar rules
 .Ar name
 .Nm
 .Cm reset
@@ -253,7 +268,7 @@
 .Cm device wizard
 .Cm plan | create
 .Ar profile guest GPU-BSF
-.Op Ar USB-BSF
+.Op Ar USB-BSF ...
 .Nm
 .Cm profile list
 .Op Fl TJ
@@ -293,6 +308,14 @@
 .Ar name
 .Nm
 .Cm os Cm install
+.Op Fl c Ar vCPUs
+.Op Fl m Ar memory
+.Op Fl s Ar disk-size
+.Op Fl d Ar datastore
+.Op Fl F
+.Op Fl P Ar preset
+.Op Fl b Cm slirp
+.Op Fl H Ar rules
 .Op Fl k Ar public-key
 .Ar name
 .Op Ar guest
@@ -304,6 +327,8 @@
 .Op Fl d Ar datastore
 .Op Fl FL
 .Op Fl P Ar preset
+.Op Fl b Cm slirp
+.Op Fl H Ar rules
 .Op Fl n Ar netconfig
 .Op Fl N
 .Fl k Ar public-key
@@ -422,8 +447,10 @@ including networking and console access.
 .Pp
 On a KDE Plasma desktop,
 .Nm vm-bhyve-plasma
-is the window for guests, workspace profiles, PCI devices, and the install catalog.
-It starts, stops, and snapshots guests, and it applies a profile from the window or the tray.
+is the window for guests, workspace profiles, PCI devices, and the install
+catalog.
+It starts, stops, and snapshots guests, and it applies a profile from the
+window or the tray.
 .Pa make install
 adds it to the system menu and the system tray.
 The menu file is
@@ -432,7 +459,8 @@ and the tray autostart file is
 .Pa PREFIX/etc/xdg/autostart/vm-bhyve-tray.desktop .
 Both are limited to KDE.
 The program uses Polkit and the KDE authentication agent to authorize
-a restricted privileged helper. Use
+a restricted privileged helper.
+Use
 .Ic make install-core
 for a headless installation.
 .Pp
@@ -698,7 +726,7 @@ pairs with a space.
 .Pp
 These settings are stored in
 .Pa $vm_dir/.config/system.conf
-.It Cm switch list
+.It Cm switch list Op Fl TJ
 List virtual switches.
 This reads all configured virtual switches from the
 .Pa $vm_dir/.config/switch
@@ -706,6 +734,8 @@ file and displays them.
 If the virtual switches are loaded, it also tries to display the
 .Xr bridge 4
 interface that has been assigned to each one.
+Structured output uses one record per switch and a comma-separated address
+field for dual-stack switches.
 .It Cm switch info Op Ar name Op Ar ...
 This subcommand shows detailed information about the specified virtual
 switch(es).  If no switch names are provided, information is output for all
@@ -863,7 +893,7 @@ The associated
 interface will be removed, as well as any
 .Xr vlan 4
 interfaces if they are not in use by other virtual switches.
-.It Cm datastore list
+.It Cm datastore list Op Fl TJ
 List the configured datastores.
 Normally
 .Sy vm-bhyve
@@ -905,6 +935,8 @@ network share) where you may want to store iso images.
 .Op Fl s Ar size
 .Op Fl c Ar vCPUs
 .Op Fl m Ar memory
+.Op Fl b Cm slirp
+.Op Fl H Ar rules
 .br
 .Op Fl i Ar vm-image
 .Op Fl C
@@ -939,11 +971,12 @@ Apply new ZFS storage properties for the selected
 .Sy latency
 or
 .Sy throughput
-workload. These affect newly created datasets and volumes.
+workload.
+These affect newly created datasets and volumes.
 .It Fl t Ar template
 Specifies the template to use from within the
 .Pa $vm_dir/.templates
-directory.
+directory or the installed example templates.
 The
 .Sy .conf
 suffix should not be included.
@@ -953,9 +986,34 @@ Unless specified, the guest image will be a sparse file 20GB in size.
 .It Fl c Ar vCPUs
 Override the number of vCPUs allocated to the guest as specified in the
 template.
+The active VMM limit is reported by
+.Cm limits
+and depends on the
+.Va hw.vmm.maxcpu
+loader tunable.
+A template with
+.Sy cpu_cores=auto
+derives its core count from the requested CPUs, sockets and threads.
 .It Fl m Ar memory
 Override the amount of memory allocated to the guest as specified in the
 template.
+.It Fl b Cm slirp
+Select user-mode NAT for the template's primary NIC.
+Requires the
+.Fx 15.1
+or newer bhyve SLIRP helper and the
+.Pa net/libslirp
+port.
+The backend provides DHCP and DNS on 10.0.2.0/24.
+.It Fl H Ar rules
+Add explicit SLIRP forwarding rules when using
+.Fl b Cm slirp .
+Each rule uses the form
+.Ar proto:hostaddr:hostport-guestaddr:guestport
+with TCP or UDP and IPv4 addresses.
+Separate rules with semicolons or spaces and quote the argument.
+A loopback host address such as 127.0.0.1 limits forwarding to the host.
+An empty host address binds all IPv4 interfaces.
 .It Fl i Ar vm-image
 Specify a VM image using the filename stored in the
 .Pa $vm_dir/.img
@@ -1016,18 +1074,27 @@ Report firmware, kernel modules, IOMMU, storage, networking, optional
 dependencies, and guest configuration checks.
 The report can run before normal VM initialization.
 Each row indicates OK, INFO, WARN or ERROR.
+.It Cm limits Op Fl TJ
+Report host architecture, logical CPUs, physical RAM, SLIRP availability,
+and the maximum number of vCPUs per VM when available from the VMM.
+The limit is unknown if a modern VMM has not been loaded yet.
+The command can run before normal VM initialization.
 .It Cm perf audit Op Fl TJ
 Report the allowed CPU topology, host NUMA domains, memory and optional
-performance tools. This command can run before normal VM initialization.
+performance tools.
+This command can run before normal VM initialization.
 .It Cm perf plan Op Fl TJ Ar profile
 Preview hardware-specific CPU allocation, memory admission and resource limits
-for the guests named in a workspace profile. Physical core sibling groups are
+for the guests named in a workspace profile.
+Physical core sibling groups are
 allocated together, and the plan prefers a single NUMA domain when possible.
 .It Cm perf apply Ar profile
 Save the previewed performance settings to the selected guest configurations.
 Each new worker validates its affinity and memory headroom under the host
-lifecycle lock before allocating bhyve resources. Settings take effect on
-fresh guest starts. The profile can customize
+lifecycle lock before allocating bhyve resources.
+Settings take effect on
+fresh guest starts.
+The profile can customize
 .Sy perf_reserve_cores ,
 .Sy perf_reserve_memory ,
 .Sy perf_background ,
@@ -1042,7 +1109,8 @@ lower scheduling priority and configured RCTL caps.
 Observe a one-second interval of host CPU counters, memory, guest process
 metrics, host tap activity and supported ZFS and GPU statistics.
 .It Cm perf monitor Op Fl J Op Fl i Ar seconds Op Fl n Ar count Op Ar guest
-Repeat passive monitoring. With
+Repeat passive monitoring.
+With
 .Fl J
 one complete JSON table is emitted on each line.
 .It Cm perf benchmark Op Fl J Op Fl n Ar samples Op Fl s Ar label Ar guest
@@ -1064,36 +1132,44 @@ runs a five-second iperf3 client test against a server in the guest.
 .Fl r
 selects the reverse direction for that throughput test.
 .It Cm perf nics Op Fl TJ Ar guest
-List configured NICs, models, switches and guest/host MTUs.
+List configured NICs, models, switches, backends, guest/host MTUs, and
+SLIRP forwarding rules.
 .It Cm perf nic Ar guest index|add model switch Op Ar mtu
+.It Cm perf nic Fl b Cm slirp Op Fl H Ar rules Ar guest index|add model Op Ar mtu
 Configure an existing NIC or add a secondary virtio-net or e1000 adapter.
 Power off the guest and discard suspended state before changing hardware.
 An explicit virtio-net MTU must match a supported backend path.
+Use the SLIRP form to configure NAT and explicit port forwards.
 .It Cm perf jail-limits Op Fl J Ar jail
 List RCTL rules for a running service jail.
 .It Cm perf jail-limit Ar jail resource limit|off
-Replace a live jail resource cap. The resource can be
+Replace a live jail resource cap.
+The resource can be
 .Sy cpu , readbps , writebps , readiops ,
 or
 .Sy writeiops .
 Use
 .Sy off
-to remove the selected cap. CPU limits are percentages of one logical CPU.
+to remove the selected cap.
+CPU limits are percentages of one logical CPU.
 .It Cm perf storage Op Fl TJ
-List datastore capacity and storage tiers. Recognizable NVMe device paths
+List datastore capacity and storage tiers.
+Recognizable NVMe device paths
 are classified automatically.
 .It Cm perf tier Ar datastore fast|bulk|auto
 Set a preferred datastore tier for automatic placement with
 .Fl F .
 .It Cm perf disk Op Fl J Ar datastore
 Run a bounded fio write/read benchmark against a temporary 128 MiB scratch
-file on the selected datastore. Direct I/O is requested and the scratch file
+file on the selected datastore.
+Direct I/O is requested and the scratch file
 is removed after the test.
 .It Cm perf bases Op Fl TJ
 List verified ZFS cloud-image base snapshots and their dependent clones.
 .It Cm watch Op Fl vjq Op Fl i Ar seconds Op Fl n Ar count
 Emit complete JSON objects on state changes, with filesystem notifications
-and periodic reconciliation. Use
+and periodic reconciliation.
+Use
 .Fl n Ar 1
 for one batched guest and profile snapshot.
 .Fl v
@@ -1288,6 +1364,8 @@ The guest must be stopped or suspended to use this function.
 .Op Fl d Ar device
 .Op Fl t Ar type
 .Op Fl s Ar size|switch
+.Op Fl b Cm slirp
+.Op Fl H Ar rules
 .Ar name
 .Xc
 Add a new network or disk device to the named virtual machine.
@@ -1312,6 +1390,10 @@ If not specified, this defaults to
 For disk devices, this is used to specify the size of the disk image to create.
 For network devices, use this option to specify the virtual switch to connect
 the network interface to.
+.It Fl b Cm slirp
+Add a SLIRP network adapter to a powered-off guest.
+.It Fl H Ar rules
+Specify TCP or UDP forwarding rules for the SLIRP adapter.
 .El
 .Pp
 For both types of device, the emulation type will be chosen automatically based
@@ -1420,11 +1502,11 @@ without starting it
 .Pq Cm check .
 .Pp
 A group id prefixed with
-.Sy br:
+.Sy br :
 contains devices behind a bridge without ACS peer-to-peer redirects enabled.
-.Sy acs:
+.Sy acs :
 identifies a slot behind a bridge with the redirects enabled.
-.Sy slot:
+.Sy slot :
 is a device for which no downstream bridge was found, which is normal on
 the root bus and is only a hint.
 These groups are inferred from PCI topology and ACS controls.
@@ -1439,18 +1521,19 @@ list as well.
 .Cm start
 also refuses the device when another running guest already owns it, when
 it is not bound to the
-.Xr ppt 4
+.Sy ppt
 driver, or when it is the host console GPU.
 Two guests that list the same device cannot run together.
 .It Cm device wizard Op Fl TJ
-.It Cm device wizard Cm plan Ar profile guest GPU-BSF Op Ar USB-BSF
-.It Cm device wizard Cm create Ar profile guest GPU-BSF Op Ar USB-BSF
+.It Cm device wizard Cm plan Ar profile guest GPU-BSF Op Ar USB-BSF ...
+.It Cm device wizard Cm create Ar profile guest GPU-BSF Op Ar USB-BSF ...
 Discover GPU functions and USB controllers and their PCI topology groups.
 Preview ownership conflicts and the generated profile with
 .Cm plan .
 .Cm create
 adds the required passthrough devices to a stopped guest configuration and
-creates a new profile. Groups containing storage, host bridges, network
+creates a new profile.
+Groups containing storage, host bridges, network
 controllers or the host console GPU are refused by the wizard.
 Review and apply the resulting profile separately.
 .It Cm profile list Op Fl TJ
@@ -1478,7 +1561,7 @@ stops the guests named in
 moves each device in
 .Sy handoff
 onto
-.Xr ppt 4 ,
+.Sy ppt ,
 starts the guests named in
 .Sy start ,
 and runs
@@ -1486,7 +1569,8 @@ and runs
 afterwards.
 .Cm status
 prints the profile last applied on this boot and reports when live state
-has drifted. Transitions are serialized, and failures attempt to restore
+has drifted.
+Transitions are serialized, and failures attempt to restore
 the previous guest and device state.
 The profile settings
 .Sy start_timeout
@@ -1505,7 +1589,7 @@ Devices reserved with
 in
 .Pa loader.conf
 are left on
-.Xr ppt 4 .
+.Sy ppt .
 A device that was moved off a host driver is given back when the guest
 that holds it stops, unless that guest sets
 .Sy passthru_rebind Ns = Ns Sy no .
@@ -1532,8 +1616,8 @@ mediated GPU are not provided by this tool.
 .It Cm os Cm latest
 .It Cm os Cm show Ar name
 .It Cm os Cm fetch Ar name
-.It Cm os Cm install Op Fl k Ar public-key Ar name Op Ar guest
-.It Cm os Cm deploy Op Fl c Ar vCPUs Op Fl m Ar memory Op Fl s Ar disk-size Op Fl d Ar datastore Op Fl FL Op Fl P Ar preset Op Fl n Ar netconfig Op Fl N Fl k Ar public-key Ar name guest
+.It Cm os Cm install Op Fl c Ar vCPUs Op Fl m Ar memory Op Fl s Ar disk-size Op Fl d Ar datastore Op Fl F Op Fl P Ar preset Op Fl b Cm slirp Op Fl H Ar rules Op Fl k Ar public-key Ar name Op Ar guest
+.It Cm os Cm deploy Op Fl c Ar vCPUs Op Fl m Ar memory Op Fl s Ar disk-size Op Fl d Ar datastore Op Fl FL Op Fl P Ar preset Op Fl b Cm slirp Op Fl H Ar rules Op Fl n Ar netconfig Op Fl N Fl k Ar public-key Ar name guest
 .It Cm os Cm menu
 List guest operating systems, ask each upstream for the current image,
 and download it into the ISO store.
@@ -1542,7 +1626,8 @@ does not use the network.
 .Cm versions
 and
 .Cm latest
-print versions with bounded parallel upstream requests and a five-minute display cache.
+print versions with bounded parallel upstream requests and a five-minute
+display cache.
 .Fl R
 forces fresh version lookups.
 .Cm fetch
@@ -1553,12 +1638,17 @@ An explicit
 is required for custom images without a checksum source.
 .Cm install
 creates the guest when it does not exist and then boots the installer.
+The resource, datastore, storage preset and backend options apply to new
+installer guests as well as cloud deployments.
 The catalog filters entries by host architecture.
 .Cm deploy
-selects a compatible Debian, Ubuntu, FreeBSD, or custom cloud disk, verifies
+selects a compatible Debian, Ubuntu,
+.Fx ,
+or custom cloud disk, verifies
 and imports the image, and injects the public key using a NoCloud seed.
 The CPU, memory, disk size, datastore and network configuration can be
-specified when deploying. Use
+specified when deploying.
+Use
 .Fl N
 to leave the new guest stopped.
 .Fl F
@@ -1567,8 +1657,14 @@ selects a datastore by tier and capacity,
 sets the storage preset, and
 .Fl L
 reuses a checksum-verified ZFS base snapshot for compatible file-backed
-cloud disks. Linked guests receive separate UUIDs, MAC addresses and
+cloud disks.
+Linked guests receive separate UUIDs, MAC addresses and
 cloud-init seeds.
+.Fl b Cm slirp
+provides NAT, DHCP and DNS without a switch, and
+.Fl H
+defines optional port forwards.
+Use distinct host ports for independently running guests.
 .Cm menu
 uses
 .Nm bsddialog
@@ -1583,14 +1679,17 @@ for escaped tab-separated output with headers and
 .Fl J
 for JSON records.
 .Pp
-The catalog is installed with the libraries. A file
+The catalog is installed with the libraries.
+A file
 .Pa $vm_dir/.config/os/ Ns Ar name Ns Pa .conf
-replaces individual settings. A new file there adds an operating system.
+replaces individual settings.
+A new file there adds an operating system.
 Set
 .Sy resolver Ns = Ns Sy static
 and
 .Sy iso_url
-for an image that is only a direct address. The built-in catalog is read
+for an image that is only a direct address.
+The built-in catalog is read
 on each run, so an update of this tool can change an upstream address.
 The override file keeps the keys you set.
 .Pp
@@ -1622,21 +1721,31 @@ The sample templates
 and
 .Pa legacy-arch
 boot with Grub.
-The catalog entries for Debian, Ubuntu, Arch, NetBSD, and MidnightBSD boot with UEFI.
-The NetBSD template uses an nvme disk because the install CD does not see virtio disks.
+The catalog entries for Debian, Ubuntu, Arch,
+.Nx ,
+and MidnightBSD boot with UEFI.
+The
+.Nx
+template uses an nvme disk because the install CD does not see virtio disks.
 .Pp
 Steam and the guest package manager update Proton and the guest's Vulkan
 drivers after installation.
-.Xr pkg 8
-updates Vulkan on the FreeBSD host.
+.Cm pkg
+updates Vulkan on the
+.Fx
+host.
 This catalog fetches installer and cloud disk images.
-A newer ISO leaves FreeBSD PCI passthrough gaps in place, including
+A newer ISO leaves
+.Fx
+PCI passthrough gaps in place, including
 No Snoop, the hypervisor CPUID check, the Blackwell GSP reboot hang, and
 FLR timing.
 .Pp
 Windows 11 is listed with the version named on Microsoft's download page.
-The image is saved by hand. This tool does not request the short-lived
-download link. The windows11 template sets
+The image is saved by hand.
+This tool does not request the short-lived
+download link.
+The windows11 template sets
 .Sy tpm Ns = Ns Sy swtpm
 and
 .Sy uefi_vars Ns = Ns Sy yes .
@@ -1645,7 +1754,8 @@ Install
 before starting that guest.
 Secure Boot keys are the ones shipped in the bhyve UEFI firmware.
 This tool does not enroll Microsoft keys.
-Tails in a guest is visible to the host. The amnesic path is a USB stick.
+Tails in a guest is visible to the host.
+The amnesic path is a USB stick.
 .It Cm clone Ar name[@snapshot] Ar new-name
 Create a linked ZFS clone of the virtual machine
 .Pa name ,
@@ -1688,7 +1798,8 @@ option.
 List recursive guest restore points, including creation time (Unix seconds),
 space usage and referenced bytes, dependent clones, and holds.
 .It Cm snapshot delete Ar guest@snapshot
-Delete the named recursive snapshot, subject to ZFS holds and clone dependencies.
+Delete the named recursive snapshot, subject to ZFS holds and clone
+dependencies.
 .It Cm snapshot policy Ar guest keep
 Save an automatic snapshot retention count between 1 and 1000.
 .It Cm snapshot auto Ar guest
@@ -1699,7 +1810,8 @@ prefix and apply its retention policy (seven snapshots by default).
 Preview deletion of the oldest automatic snapshots beyond the requested count.
 Use
 .Fl f
-to perform the deletion. Manual, profile and backup snapshot names are outside
+to perform the deletion.
+Manual, profile and backup snapshot names are outside
 the automatic retention namespace.
 .It Xo
 .Cm rollback
@@ -1730,24 +1842,31 @@ Create a recursive snapshot of a stopped guest and replicate it over SSH, or
 send an existing snapshot.
 Use
 .Fl i
-with the name of a base snapshot present at both ends for incremental replication.
+with the name of a base snapshot present at both ends for incremental
+replication.
 The destination is an explicit child ZFS dataset on the receiving host.
 SSH requires batch-mode authentication and permission to receive datasets and
-read snapshot GUIDs. The destination receives the stream without mounting it.
+read snapshot GUIDs.
+The destination receives the stream without mounting it.
 Both send and receive completion and the resulting remote GUID are checked.
 Local backup snapshots are retained for subsequent incremental sends.
 .Fl c
 requests compressed send records and
 .Fl l
-limits transfer rate with mbuffer. The active workspace profile may set
+limits transfer rate with mbuffer.
+The active workspace profile may set
 .Sy perf_backup_rate
-as a default. Recursive snapshot holds and per-guest and destination locks
+as a default.
+Recursive snapshot holds and per-guest and destination locks
 protect a transfer while releasing the global profile lock during network I/O.
 .It Cm jail list Op Fl TJ
 .It Cm jail Cm start | stop | restart | info | console Ar name
-List configured and running native FreeBSD and Bastille jails and manage their
-lifecycle. Native jails use the system jail service and Bastille jails use
-Bastille's lifecycle commands. A console starts an interactive shell in a
+List configured and running native
+.Fx
+and Bastille jails and manage their lifecycle.
+Native jails use the system jail service and Bastille jails use
+Bastille's lifecycle commands.
+A console starts an interactive shell in a
 running jail using
 .Xr jexec 8 .
 .It Xo
@@ -1951,7 +2070,8 @@ console access, you can set this option to
 .Sy tmux .
 .It ip_leases
 Space-separated paths to dnsmasq-format DHCP lease files for guest address
-discovery. Defaults to
+discovery.
+Defaults to
 .Pa /var/db/dnsmasq.leases .
 .El
 .\" ============ CONFIGURATION FORMAT ===========
@@ -1967,13 +2087,15 @@ An overview of the available configuration options is listed below.
 .Bl -tag -width 17n
 .It guest_ip
 Optional configured guest IP addresses, separated by commas or spaces.
-CIDR prefixes are accepted. The addresses take precedence over passive
+CIDR prefixes are accepted.
+The addresses take precedence over passive
 ARP, NDP, and DHCP lease discovery for remote connections and inventory.
 .It ssh_user
 Default SSH user used by the Plasma manager and Ansible inventory.
 .It moonlight_app
 Application name configured in the guest's Sunshine server for the Plasma
-Moonlight client. Defaults to Desktop.
+Moonlight client.
+Defaults to Desktop.
 .It snapshot_keep
 Number of automatic guest snapshots retained by
 .Cm vm snapshot auto .
@@ -2059,8 +2181,10 @@ and
 .Sy G
 suffixes.
 .It cpu_affinity
-Comma-separated host logical CPU IDs in guest vCPU order. The count must
-match the configured CPU count. Managed mappings reserve physical sibling
+Comma-separated host logical CPU IDs in guest vCPU order.
+The count must
+match the configured CPU count.
+Managed mappings reserve physical sibling
 groups against other managed guests.
 .It cpu_pool
 Comma-separated host CPUs used as a whole-process affinity pool.
@@ -2148,7 +2272,8 @@ values, replacing
 .Sy X
 with the next available integer.
 .It network0_mtu
-Explicit virtio-net MTU in bytes, from 1280 to 9000. Tap and bridge
+Explicit virtio-net MTU in bytes, from 1280 to 9000.
+Tap and bridge
 provisioning validates an explicit MTU against the configured switch.
 Use a 1500-byte MTU for VALE or netgraph configurations managed by this tool.
 .It network0_switch
@@ -2419,7 +2544,7 @@ that reset on a guess.
 Set to
 .Sy no
 to leave a dynamically handed-off device on
-.Xr ppt 4
+.Sy ppt
 when the guest stops.
 The default returns it to the host driver recorded at handoff time.
 .It passthru_console
@@ -2590,6 +2715,7 @@ Limit guest disk write iops to the specified number of operations per second.
 .\" ============ SEE ALSO =============
 .Sh SEE ALSO
 .Xr cu 1 ,
+.Xr doas 1 ,
 .Xr fetch 1 ,
 .Xr tmux 1 ,
 .Xr truncate 1 ,
@@ -2597,9 +2723,9 @@ Limit guest disk write iops to the specified number of operations per second.
 .Xr nmdm 4 ,
 .Xr tap 4 ,
 .Xr vlan 4 ,
+.Xr vmm 4 ,
 .Xr bhyve 8 ,
 .Xr bhyveload 8 ,
-.Xr doas 1 ,
 .Xr rctl 8 ,
 .Xr zfs 8
 .\" ============ BUGS =============

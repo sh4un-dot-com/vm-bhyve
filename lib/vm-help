@@ -60,6 +60,14 @@ Report host readiness, kernel modules, firmware, IOMMU, networking,
 storage, optional tools, and guest configuration. Runs before vm init.
 "
 
+_hs_limits="
+Usage:
+    vm limits [-T | -J]
+
+Report logical CPUs, hw.vmm.maxcpu, physical RAM and SLIRP availability.
+The per-guest ceiling is shown when the VMM exposes it. Runs before vm init.
+"
+
 _hs_inventory="
 Usage:
     vm inventory [--list | --host <guest>]
@@ -80,6 +88,7 @@ Usage:
     vm perf network [-J] [-b [-r]] <guest>
     vm perf nics [-T | -J] <guest>
     vm perf nic <guest> <index|add> <virtio-net|e1000> <switch> [mtu]
+    vm perf nic -b slirp [-H <rules>] <guest> <index|add> <virtio-net|e1000> [mtu]
     vm perf jail-limits [-J] <jail>
     vm perf jail-limit <jail> <cpu|readbps|writebps|readiops|writeiops> <limit|off>
     vm perf storage [-T | -J]
@@ -130,6 +139,7 @@ rate with mbuffer. A profile may set perf_backup_rate as its default.
 
 _hs_switch="
 Usage:
+    vm switch list [-T | -J]
     vm switch info [name] [...]
     vm switch create [options] <name>
     vm switch vlan <name> <vlan-id>
@@ -159,7 +169,7 @@ Options (address):
 
 _hs_datastore="
 Usage:
-    vm datastore list
+    vm datastore list [-T | -J]
     vm datastore add <name> <spec>
     vm datastore remove <name>
     vm datastore iso <name> <path>
@@ -199,8 +209,8 @@ Usage:
     vm device groups [-T | -J]
     vm device check <guest>
     vm device wizard [-T | -J]
-    vm device wizard plan <profile> <guest> <GPU-BSF> [USB-BSF]
-    vm device wizard create <profile> <guest> <GPU-BSF> [USB-BSF]
+    vm device wizard plan <profile> <guest> <GPU-BSF> [USB-BSF ...]
+    vm device wizard create <profile> <guest> <GPU-BSF> [USB-BSF ...]
 
 list    PCI devices, the IOMMU group this tool derived, the owning guest
 groups  one line per group; storage and console members are marked
@@ -274,6 +284,8 @@ Options:
     -s <size>       Disk size (e.g., 20G, 1T)
     -c <number>     Number of guest virtual CPUs
     -m <size>       Size of guest physical memory (e.g., 256M, 16G, 1T)
+    -b slirp        Override the primary NIC with SLIRP NAT (FreeBSD 15.1+)
+    -H <rules>      TCP/UDP port forwarding rules for SLIRP
     -i <image>      VM disk image (raw or qcow2)
     -C              Enable cloud-init
     -u <file>       cloud-init user-data file (Requires -C)
@@ -285,6 +297,7 @@ Examples:
     vm create -t linux -s 40G -c 4 -m 16G linux2
     vm create -t linux -c 4 -i example.qcow2 -C -k .ssh/authorized_keys linux3
     vm create -m 4G freebsd1
+    vm create -t linux-workstation -c 16 -m 32G -s 256G devbox
     vm create ... -C \\
        -n \"ip=10.0.0.2/24,2001:db8::1234/64;nameservers=8.8.8.8\" netexample1
 "
@@ -317,16 +330,20 @@ Options:
 
 _hs_add="
 Usage:
-    vm add -d <disk|network> -s <size|switch> [-t <zvol|sparse-zvol|file>]
+    vm add -d <disk|network> -s <size|switch> [-t <zvol|sparse-zvol|file>] <guest>
+    vm add -d network -b slirp [-H <rules>] <guest>
 
 Options:
     -d <device-type>    Device type: disk|network
     -s <size|switch>    Size of disk or virtual switch to connect to
     -t <disk-type>      Disk type: zvol|sparse-zvol|file (default: file)
+    -b slirp            Add a SLIRP NAT NIC without a switch
+    -H <rules>          SLIRP TCP/UDP port forwards
 
 Examples:
-    vm add -d disk -s 30G -t file
-    vm add -d network -s public
+    vm add -d disk -s 30G -t file guest
+    vm add -d network -s public guest
+    vm add -d network -b slirp -H 'tcp:127.0.0.1:2222-:22' guest
 "
 
 #------------------------------------------------------------------------------
@@ -532,9 +549,12 @@ Usage:
     vm os latest
     vm os show <name>
     vm os fetch <name>
-    vm os install [-k <public-key>] <name> [guest]
+    vm os install [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore> | -F]
+                  [-P latency|throughput] [-b slirp [-H <rules>]]
+                  [-k <public-key>] <name> [guest]
     vm os deploy [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore> | -F]
                  [-P latency|throughput] [-L] [-n <netconfig>] [-N]
+                 [-b slirp [-H <rules>]]
                  -k <public-key> <name> <guest>
     vm os menu
 
@@ -543,10 +563,12 @@ versions  parallel upstream version lookups; -R bypasses the five-minute cache
 latest    alias of versions
 show      version, checksum, and download address
 fetch     download the image into the ISO store
-install   create the guest when it does not exist, then boot the installer
+install   create and size a new guest, then boot the installer
 deploy    deploy a verified Linux or FreeBSD cloud image; -N leaves it stopped
           -L uses a verified ZFS linked base, -F selects a datastore,
           and -P chooses a ZFS preset for new storage.
+          -b slirp uses NAT with DHCP and DNS; -H adds explicit port forwards.
+          Run vm limits to discover the host's vCPU ceiling and SLIRP support.
 menu      the same choices in bsddialog or dialog
 
 FreeBSD, OpenBSD, NetBSD, DragonFly, MidnightBSD, Debian, and Ubuntu

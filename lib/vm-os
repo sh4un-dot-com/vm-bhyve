@@ -1300,6 +1300,8 @@ os::create_guest(){
             >> "${VM_TEST_ROOT}/actions.log"
         [ -z "${OS_DEPLOY_NETWORK}" ] || printf 'network %s\n' "${OS_DEPLOY_NETWORK}" >> "${VM_TEST_ROOT}/actions.log"
         [ -z "${OS_DEPLOY_DATASTORE}" ] || printf 'datastore %s\n' "${OS_DEPLOY_DATASTORE}" >> "${VM_TEST_ROOT}/actions.log"
+        [ -z "${OS_DEPLOY_BACKEND}" ] || printf 'backend %s\n' "${OS_DEPLOY_BACKEND}" >> "${VM_TEST_ROOT}/actions.log"
+        [ -z "${OS_DEPLOY_HOSTFWD}" ] || printf 'hostfwd %s\n' "${OS_DEPLOY_HOSTFWD}" >> "${VM_TEST_ROOT}/actions.log"
         mkdir -p "${VM_TEST_ROOT}/guests"
         touch "${VM_TEST_ROOT}/guests/${_guest}"
         return 0
@@ -1311,11 +1313,14 @@ os::create_guest(){
         _examples=$(profile::examples_dir) || return 1
         cp -n "${_examples}/${OS_TEMPLATE}.conf" "${_template_path}" || return 1
     fi
-    # core::create exits the process. A subshell keeps that exit local.
+    # Use a fresh option parser for the shell backend.
     (
         OPTIND=1
         set -- -t "${OS_TEMPLATE}" -s "${OS_DISK}" -c "${OS_CPU}" -m "${OS_MEMORY}"
         [ -z "${OS_DEPLOY_DATASTORE}" ] || set -- "$@" -d "${OS_DEPLOY_DATASTORE}"
+        if [ -z "${_image}" ] && [ -n "${OS_DEPLOY_FAST}" ]; then set -- "$@" -F; fi
+        [ -z "${OS_DEPLOY_BACKEND}" ] || set -- "$@" -b "${OS_DEPLOY_BACKEND}"
+        [ -z "${OS_DEPLOY_HOSTFWD}" ] || set -- "$@" -H "${OS_DEPLOY_HOSTFWD}"
         [ -n "${_image}" ] && set -- "$@" -i "${_image}" -C -k "${_key}"
         [ -z "${OS_DEPLOY_NETWORK}" ] || set -- "$@" -n "${OS_DEPLOY_NETWORK}"
         core::create "$@" "${_guest}"
@@ -1338,17 +1343,26 @@ os::boot_install(){
 }
 
 os::list(){
-    local _id _tsv
+    local _id _tsv _examples _template _console
     [ "$1" = "-T" ] && _tsv=1
     if [ -n "${_tsv}" ]; then
-        util::tsv_row NAME TEMPLATE DISK CPU MEMORY KIND ARCH DESCRIPTION
+        _examples=$(profile::examples_dir 2>/dev/null) || _examples=""
+        util::tsv_row NAME TEMPLATE DISK CPU MEMORY KIND ARCH DESCRIPTION CONSOLE
     else
         printf '%-18s %-18s %-8s %s\n' "NAME" "TEMPLATE" "DISK" "DESCRIPTION"
     fi
     for _id in $(os::ids); do
         os::load "${_id}" && os::host_compatible || continue
         if [ -n "${_tsv}" ]; then
-            util::tsv_row "${_id}" "${OS_TEMPLATE}" "${OS_DISK}" "${OS_CPU}" "${OS_MEMORY}" "${OS_KIND}" "${OS_ARCH}" "${OS_SUMMARY:--}"
+            _console=Unknown
+            if os::valid_file "${OS_TEMPLATE}"; then
+                _template="${vm_dir}/.templates/${OS_TEMPLATE}.conf"
+                if [ ! -f "${_template}" ] && [ -n "${_examples}" ]; then _template="${_examples}/${OS_TEMPLATE}.conf"; fi
+                if [ -f "${_template}" ]; then
+                    _console=$(config::read "${_template}" | awk -F= '$1=="loader" {loader=$2} $1=="graphics" {graphics=tolower($2)} END {print (loader~/^uefi/ && graphics~/^(yes|true|on|1)$/?"VNC":"Serial")}')
+                fi
+            fi
+            util::tsv_row "${_id}" "${OS_TEMPLATE}" "${OS_DISK}" "${OS_CPU}" "${OS_MEMORY}" "${OS_KIND}" "${OS_ARCH}" "${OS_SUMMARY:--}" "${_console}"
         else
             printf '%-18s %-18s %-8s %s\n' "${_id}" "${OS_TEMPLATE}" "${OS_DISK}" "${OS_SUMMARY:--}"
         fi
@@ -1470,11 +1484,12 @@ os::provision(){
     local _mode="$1"
     shift
     local _id _guest _iso _key _opt
-    local _cpu _memory _disk _net _datastore _size
+    local _cpu _memory _disk _net _datastore _size _bytes _detail _existing=""
     local OS_DEPLOY_NETWORK="" OS_DEPLOY_DATASTORE="" OS_DEPLOY_NOSTART="" OS_DEPLOY_LINK="" OS_DEPLOY_FAST=""
+    local OS_DEPLOY_BACKEND="" OS_DEPLOY_HOSTFWD="" OS_CREATE_CUSTOMIZED=""
     local VM_STORAGE_PRESET=""
     local OPTIND=1
-    while getopts c:m:s:d:k:n:NLFP: _opt; do
+    while getopts c:m:s:d:k:n:NLFP:b:H: _opt; do
         case "${_opt}" in
             c) _cpu="${OPTARG}" ;;
             m) _memory="${OPTARG}" ;;
@@ -1486,6 +1501,8 @@ os::provision(){
             L) OS_DEPLOY_LINK=1 ;;
             F) OS_DEPLOY_FAST=1 ;;
             P) VM_STORAGE_PRESET="${OPTARG}" ;;
+            b) OS_DEPLOY_BACKEND="${OPTARG}" ;;
+            H) OS_DEPLOY_HOSTFWD="${OPTARG}" ;;
             *) help::show "os" 1 ;;
         esac
     done
@@ -1499,11 +1516,41 @@ os::provision(){
         os::load_deploy "${_id}" || util::err "no compatible cloud image for ${_id}"
     else
         os::load "${_id}" || util::err "no operating system named ${_id}"
-        [ -z "${_cpu}${_memory}${_disk}${_datastore}${_net}${OS_DEPLOY_NOSTART}${OS_DEPLOY_LINK}${OS_DEPLOY_FAST}${VM_STORAGE_PRESET}" ] || util::err "use vm os deploy to customize cloud guests"
     fi
     : "${_guest:=${_id}}"
 
     util::check_name "${_guest}" || util::err "invalid virtual machine name - ${_guest}"
+    os::host_compatible || util::err "${OS_ID} uses ${OS_ARCH} media; this host is ${VM_HOST_ARCH}"
+    if [ -n "${_cpu}${_memory}${_disk}${_datastore}${OS_DEPLOY_FAST}${VM_STORAGE_PRESET}${OS_DEPLOY_BACKEND}${OS_DEPLOY_HOSTFWD}" ]; then
+        OS_CREATE_CUSTOMIZED=1
+    fi
+    if [ "${OS_KIND}" = iso ] && os::guest_exists "${_guest}"; then
+        [ -z "${OS_CREATE_CUSTOMIZED}" ] || util::err "resource and network options apply to new guests; choose an unused name"
+        _existing=1
+    fi
+    OS_CPU="${_cpu:-${OS_CPU}}"
+    OS_MEMORY="${_memory:-${OS_MEMORY}}"
+    OS_DISK="${_disk:-${OS_DISK}}"
+    if [ -z "${_existing}" ]; then
+        util::validate_cpu_count "${OS_CPU}" || return 1
+        for _size in "${OS_MEMORY}" "${OS_DISK}"; do
+            printf '%s\n' "${_size}" | grep -Eq '^[1-9][0-9]*[mMgGtT]$' || util::err "memory and disk size require a positive M, G or T suffix"
+            _bytes=$(util::size_bytes "${_size}") && [ "${_bytes}" -gt 0 ] || util::err "unsupported resource size ${_size}"
+        done
+    fi
+    case "${VM_STORAGE_PRESET}" in ""|latency|throughput) ;; *) util::err "storage preset must be latency or throughput" ;; esac
+    if [ -n "${OS_DEPLOY_FAST}" ] && [ -n "${_datastore}" ]; then
+        util::err "choose a datastore with -d or automatic placement with -F"
+    fi
+    OS_DEPLOY_DATASTORE="${_datastore}"
+    if [ -n "${_datastore}" ] && [ -z "${VM_TEST_ROOT}" ]; then datastore::get "${_datastore}" || util::err "unknown datastore ${_datastore}"; fi
+    case "${OS_DEPLOY_BACKEND}" in
+        "") [ -z "${OS_DEPLOY_HOSTFWD}" ] || util::err "-H requires -b slirp" ;;
+        slirp)
+            slirp::supported _detail || util::err "${_detail}"
+            OS_DEPLOY_HOSTFWD=$(slirp::normalize_rules "${OS_DEPLOY_HOSTFWD}") || return 1 ;;
+        *) util::err "unknown network backend ${OS_DEPLOY_BACKEND}" ;;
+    esac
     if [ "${OS_KIND}" = "disk" ]; then
         if os::guest_exists "${_guest}"; then util::err "guest ${_guest} already exists"; fi
         [ -n "${_key}" ] && [ -f "${_key}" ] && [ -s "${_key}" ] && [ -r "${_key}" ] ||
@@ -1515,28 +1562,21 @@ os::provision(){
             {bad=1}
             END {exit !(keys && !bad)}
         ' "${_key}" || util::err "key file must contain OpenSSH public keys"
-        OS_CPU="${_cpu:-${OS_CPU}}"
-        OS_MEMORY="${_memory:-${OS_MEMORY}}"
-        OS_DISK="${_disk:-${OS_DISK}}"
-        printf '%s\n' "${OS_CPU}" | grep -Eq '^[1-9][0-9]{0,2}$' && [ "${OS_CPU}" -le 256 ] || util::err "CPU count must be between 1 and 256"
-        for _size in "${OS_MEMORY}" "${OS_DISK}"; do
-            printf '%s\n' "${_size}" | grep -Eq '^[1-9][0-9]*[mMgGtT]$' || util::err "memory and disk size require a positive M, G or T suffix"
-        done
         OS_DEPLOY_NETWORK="${_net}"
-        case "${VM_STORAGE_PRESET}" in ""|latency|throughput) ;; *) util::err "storage preset must be latency or throughput" ;; esac
-        if [ -n "${OS_DEPLOY_FAST}" ]; then
-            [ -z "${_datastore}" ] || util::err "choose a datastore with -d or automatic placement with -F"
-            _datastore=$(perf::storage_select "${OS_DISK}") || util::err "no datastore with sufficient available space"
-            echo "Selected datastore ${_datastore}"
+        if [ -n "${_net}" ]; then
+            (
+                core::parse_netconfig "${_net}"
+                if [ "${OS_DEPLOY_BACKEND}" = slirp ]; then
+                    VM_CONFIG="network0_slirp_hostfwd=${OS_DEPLOY_HOSTFWD}"
+                    slirp::cloud_network || return 1
+                fi
+            ) || return 1
         fi
-        OS_DEPLOY_DATASTORE="${_datastore}"
-        if [ -n "${_datastore}" ] && [ -z "${VM_TEST_ROOT}" ]; then datastore::get "${_datastore}" || util::err "unknown datastore ${_datastore}"; fi
-        if [ -n "${_net}" ]; then ( core::parse_netconfig "${_net}" ) || return 1; fi
         if [ -z "${VM_TEST_ROOT}" ] && ! command -v qemu-img >/dev/null 2>&1; then
             util::err "qemu-img is required for a cloud image (pkg install qemu-tools)"
         fi
-    elif [ -n "${_key}" ]; then
-        util::err "-k is only used for cloud image deployments"
+    elif [ -n "${_key}${_net}${OS_DEPLOY_NOSTART}${OS_DEPLOY_LINK}" ]; then
+        util::err "-k, -n, -N and -L are used for cloud image deployments"
     fi
     os::resolve_loaded || return 1
     os::download || return 1
@@ -1576,6 +1616,7 @@ os::install_guest(){
         return $?
     fi
     if os::guest_exists "${_guest}"; then
+        [ -z "${OS_CREATE_CUSTOMIZED}" ] || util::err "resource and network options apply to new guests; choose an unused name"
         echo "Guest ${_guest} already exists"
     else
         os::create_guest "${_guest}" || return 1
@@ -1585,7 +1626,7 @@ os::install_guest(){
 
 os::deploy_image() (
     local _guest="$1" _image="$2" _key="$3" _temp=""
-    local _network_config_ipaddress _path _dataset _zfs _creating="" _committed="" _template_path _disk_dev _examples _zfs_options _prop _compatible=1
+    local _network_config_ipaddress _path _dataset _zfs _creating="" _committed="" _template_path _disk_dev _examples _zfs_options _prop _compatible=1 _backend
     local VM_CLOUD_BASE=""
     trap '
         if [ -n "${_creating}" ] && [ -z "${_committed}" ]; then
@@ -1660,7 +1701,11 @@ os::deploy_image() (
     [ -z "${OS_SSH_USER}" ] || config::set "${_guest}" ssh_user "${OS_SSH_USER}" || return 1
     if [ -n "${OS_DEPLOY_NETWORK}" ]; then
         core::parse_netconfig "${OS_DEPLOY_NETWORK}"
-        [ -z "${_network_config_ipaddress}" ] || config::set "${_guest}" guest_ip "${_network_config_ipaddress}" || return 1
+        config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
+        config::get "_backend" network0_backend tap || true
+        if [ "${_backend}" != slirp ] && [ -n "${_network_config_ipaddress}" ]; then
+            config::set "${_guest}" guest_ip "${_network_config_ipaddress}" || return 1
+        fi
     fi
     _committed=1
     return 0

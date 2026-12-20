@@ -1,0 +1,168 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 vm-bhyve contributors
+# SLIRP configuration follows amutu/vm-bhyve d14d02fd0cd3. The full NAT
+# backend and its separate helper are present in FreeBSD 15.1 and later.
+
+# The helper in 15.1+ supports open/outbound networking. Check the actual
+# installation so patched systems with that helper can use it as well.
+slirp::supported(){
+    local _result="$1" _message=""
+    if [ ! -x /usr/libexec/bhyve-slirp-helper ]; then
+        _message="SLIRP NAT needs /usr/libexec/bhyve-slirp-helper (FreeBSD 15.1 or later)"
+    elif [ ! -r /usr/local/lib/libslirp.so.0 ] && [ ! -r /usr/lib/libslirp.so.0 ] &&
+        ! ldconfig -r 2>/dev/null | grep -Eq 'libslirp\.so\.0([[:space:]]|$)'; then
+        _message="SLIRP needs libslirp.so.0 (pkg install libslirp)"
+    fi
+    [ -z "${_result}" ] || setvar "${_result}" "${_message}"
+    [ -z "${_message}" ]
+}
+
+# Normalize and validate the native five-part IPv4 TCP/UDP forwarding
+# syntax. Empty host address means all IPv4 interfaces. Empty guest
+# address lets libslirp use its DHCP address. Reject overlapping listeners
+# so all NICs of a VM can be configured together.
+slirp::normalize_rules(){
+    printf '%s\n' "$1" | LC_ALL=C awk '
+        function ipv4(s, a,n,i) {
+            if(s=="") return 1
+            n=split(s,a,"."); if(n!=4) return 0
+            for(i=1;i<=n;i++) if(a[i] !~ /^(0|[1-9][0-9]*)$/ || a[i]+0>255) return 0
+            return 1
+        }
+        function port(s) {return s ~ /^[0-9]+$/ && length(s)<=5 && s+0>=1 && s+0<=65535}
+        {gsub(/;/," "); for(i=1;i<=NF;i++) {
+            rule=$i
+            if(rule !~ /^(tcp|udp):[0-9.]*:[0-9]+-[0-9.]*:[0-9]+$/ || split(rule,a,/[:-]/)!=5 || !ipv4(a[2]) || !ipv4(a[4]) || !port(a[3]) || !port(a[5])) {bad=rule; exit 1}
+            address=(a[2]=="" || a[2]=="0.0.0.0"?"*":a[2]); key=a[1] SUBSEP (a[3]+0)
+            if(seen[key,address] || (address=="*" && used[key]) || seen[key,"*"]) {bad=rule; exit 1}
+            seen[key,address]=1; used[key]=1
+            result=result (result==""?"":";") a[1] ":" a[2] ":" (a[3]+0) "-" a[4] ":" (a[5]+0)
+        }}
+        END {
+            if(bad!="") {print "invalid or overlapping SLIRP forwarding rule: " bad > "/dev/stderr"; exit 1}
+            print result
+        }'
+}
+
+slirp::validate(){
+    local _index="$1" _model _key _value _mtu _legacy_mtu _rules
+    config::get "_model" "network${_index}_type" "" || true
+    case "${_model}" in virtio-net|e1000) ;; *) echo "network${_index}: SLIRP requires virtio-net or e1000" >&2; return 1 ;; esac
+    for _key in switch device name vlan_untagged vlan_tagged; do
+        config::get "_value" "network${_index}_${_key}" "" || true
+        if [ -n "${_value}" ]; then
+            echo "network${_index}_${_key} is incompatible with SLIRP" >&2
+            return 1
+        fi
+    done
+    if config::yesno "network${_index}_span"; then echo "SLIRP cannot be a bridge span port" >&2; return 1; fi
+    config::get "_value" "network${_index}_slirp_open" yes || true
+    case "${_value}" in [Yy][Ee][Ss]|[Nn][Oo]|[Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Oo][Nn]|[Oo][Ff][Ff]|0|1|"") ;; *) echo "network${_index}_slirp_open must be yes or no" >&2; return 1 ;; esac
+    config::get "_value" "network${_index}_mac" "" || true
+    if [ -n "${_value}" ] && ! printf '%s\n' "${_value}" | grep -Eq '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$'; then
+        echo "network${_index}_mac is invalid" >&2; return 1
+    fi
+    config::get "_mtu" "network${_index}_mtu" "" || true
+    config::get "_legacy_mtu" "network${_index}_slirp_mtu" "" || true
+    if [ -n "${_mtu}" ] && [ -n "${_legacy_mtu}" ] && [ "${_mtu}" != "${_legacy_mtu}" ]; then
+        echo "network${_index}: conflicting SLIRP MTU settings" >&2; return 1
+    fi
+    _mtu="${_mtu:-${_legacy_mtu}}"
+    if [ -n "${_mtu}" ] && { [ "${_model}" != virtio-net ] || ! util::positive_integer "${_mtu}" 9000 || [ "${_mtu}" -lt 1280 ]; }; then
+        echo "network${_index}: MTU requires virtio-net and 1280-9000 bytes" >&2; return 1
+    fi
+    config::get "_rules" "network${_index}_slirp_hostfwd" "" || true
+    slirp::normalize_rules "${_rules}" >/dev/null
+}
+
+# Emit a validated set of settings for a new NIC or an explicit catalog
+# override. Quoted values survive sysrc/rc parsing and preserve semicolons.
+slirp::settings(){
+    local _index="$1" _model="$2" _rules _setting
+    case "${_model}" in virtio-net|e1000) ;; *) return 1 ;; esac
+    _rules=$(slirp::normalize_rules "$3") || return 1
+    printf 'network%s_type="%s"\nnetwork%s_backend="slirp"\nnetwork%s_slirp_open="yes"\nnetwork%s_slirp_hostfwd="%s"\n' \
+        "${_index}" "${_model}" "${_index}" "${_index}" "${_index}" "${_rules}"
+    for _setting in switch device name span vlan_untagged vlan_tagged mtu slirp_mtu; do
+        printf 'network%s_%s=""\n' "${_index}" "${_setting}"
+    done
+}
+
+# Gather forwarding rules for configured SLIRP NICs. The caller decides
+# whether the guest is stopped, running, or an upcoming profile target.
+slirp::guest_rules(){
+    printf '%s\n' "${VM_CONFIG}" | awk '
+        /^network[0-9]+_backend=slirp$/ {key=$0; sub(/_backend=.*/,"",key); backend[key]=1}
+        /^network[0-9]+_slirp_hostfwd=/ {key=$0; sub(/_slirp_hostfwd=.*/,"",key); value=$0; sub(/^[^=]*=/,"",value); rules[key]=value; keys[++n]=key}
+        END {for(i=1;i<=n;i++) if(keys[i] in backend) print rules[keys[i]]}'
+}
+
+# A helper can fail to bind its sockets while bhyve keeps running. Detect
+# existing IPv4 listeners before launching, in addition to validating the
+# config. Binding itself remains the kernel's final concurrency check.
+slirp::check_ports(){
+    local _rules _listeners
+    _rules=$(slirp::guest_rules) || return 1
+    [ -n "${_rules}" ] || return 0
+    _rules=$(slirp::normalize_rules "${_rules}") || return 1
+    _listeners=$(sockstat -4l -P tcp,udp 2>/dev/null) || return 0
+    printf '%s\n%s\n' "${_rules}" "${_listeners}" | awk '
+        NR==1 {
+            n=split($0,r,";"); for(i=1;i<=n;i++) if(split(r[i],a,/[:-]/)==5) {
+                proto[i]=a[1]; host[i]=(a[2]==""||a[2]=="0.0.0.0"?"*":a[2]); port[i]=a[3]
+            }; next
+        }
+        $5 ~ /^(tcp|udp)4/ {
+            p=substr($5,1,3); h=$6; sub(/:[^:]*$/,"",h); v=$6; sub(/^.*:/,"",v)
+            for(i=1;i<=n;i++) if(p==proto[i] && v==port[i] && (host[i]=="*" || h=="*" || h=="0.0.0.0" || h==host[i])) {
+                print "SLIRP listener " r[i] " conflicts with " $2 " (" $6 ")" > "/dev/stderr"; bad=1
+            }
+        }
+        END {exit bad}'
+}
+
+slirp::build_opts(){
+    local _destination="$1" _index="$2" _address="$3" _open _rules _mtu _options="slirp"
+    config::get "_open" "network${_index}_slirp_open" yes || true
+    util::yesno "${_open:-yes}" && _options="${_options},open"
+    config::get "_rules" "network${_index}_slirp_hostfwd" "" || true
+    _rules=$(slirp::normalize_rules "${_rules}") || return 1
+    [ -z "${_rules}" ] || _options="${_options},hostfwd=${_rules}"
+    config::get "_mtu" "network${_index}_mtu" "" || true
+    [ -n "${_mtu}" ] || config::get "_mtu" "network${_index}_slirp_mtu" "" || true
+    _options="${_options},mac=${_address}${_mtu:+,mtu=${_mtu}}"
+    setvar "${_destination}" "${_options}"
+}
+
+slirp::provision(){
+    local _mac _opts
+    config::get "_mac" "network${_num}_mac" "" || true
+    if [ -z "${_mac}" ]; then vm::generate_static_mac || return 1; fi
+    slirp::build_opts _opts "${_num}" "${_mac}" || return 1
+    util::log guest "${_name}" "initialising SLIRP network device ${_num}"
+    _devices="${_devices} -s ${_bus}:${_slot}:${_func},${_emulation},${_opts}"
+    _func=$((_func + 1))
+}
+
+# For a static cloud-init address, use the native 10.0.2.0/24 network and
+# require forwarding rules to target that address (empty means 10.0.2.15).
+# DHCP is preferred and also works with the default forwarded address.
+slirp::cloud_network(){
+    local _address="${_network_config_ipaddress}" _rules
+    if [ -n "${_network_config_gateway6}" ]; then echo "SLIRP does not provide an IPv6 gateway" >&2; return 1; fi
+    if [ -n "${_network_config_gateway4}" ] && [ "${_network_config_gateway4}" != 10.0.2.2 ]; then
+        echo "SLIRP gateway4 must be 10.0.2.2" >&2; return 1
+    fi
+    [ -n "${_address}" ] || return 0
+    if ! printf '%s\n' "${_address}" | awk -F '[./]' 'NF==5 && $1==10 && $2==0 && $3==2 && $4>=4 && $4<=254 && $5==24 {ok=1} END {exit !ok}'; then
+        echo "SLIRP static cloud networking requires one 10.0.2.x/24 address (.4-.254)" >&2; return 1
+    fi
+    config::get "_rules" network0_slirp_hostfwd "" || true
+    _rules=$(slirp::normalize_rules "${_rules}") || return 1
+    if ! printf '%s\n' "${_rules}" | awk -v ip="${_address%/*}" -F ';' '{for(i=1;i<=NF;i++) if(split($i,a,/[:-]/)==5 && (a[4]==""||a[4]=="0.0.0.0"?"10.0.2.15":a[4])!=ip) bad=1} END {exit bad}'; then
+        echo "SLIRP forwarding rules must target the configured static guest address" >&2; return 1
+    fi
+    : "${_network_config_gateway4:=10.0.2.2}"
+    : "${_network_config_nameservers:=10.0.2.3}"
+}

@@ -8,6 +8,7 @@
 core::list(){
     local _running_only _tsv _json _addresses _zfs _suspend=""
     local VM_NEIGHBORS VM_GUEST_IP VM_GUEST_IP_SOURCE VM_GUEST_SSH_USER VM_GUEST_STREAM_APP
+    local VM_GUEST_SSH_HOST VM_GUEST_SSH_PORT VM_GUEST_RDP_HOST VM_GUEST_RDP_PORT VM_GUEST_VNC_HOST VM_GUEST_VNC_PORT
     local OPTIND=1 VM_OPT_VERBOSE=""
     local _name _loader _cpu _our_host
     local _memory _run _vm _auto _num _vnc _pid
@@ -35,7 +36,7 @@ core::list(){
 
     vm::running_load
     if [ -n "${VM_OPT_VERBOSE}" ]; then
-        _pids=$(printf '%s\n%s\n' "${VM_RUN_BHYVE}" "${VM_RUN_LOAD}" | awk '$1~/^[0-9]+$/ && !seen[$1]++ {printf "%s%s",n++?",":"",$1}')
+        _pids=$(printf '%s\n%s\n' "${VM_RUN_BHYVE}" "${VM_RUN_LOAD}" | awk '$1~/^[0-9]+$/ && !seen[$1]++ {printf "%s%s",(n++?",":""),$1}')
         if [ -n "${_pids}" ]; then
             _stats=$(LC_ALL=C ps -p "${_pids}" -o pid= -o pcpu= -o rss= -o etime= 2>/dev/null) || true
         fi
@@ -43,7 +44,7 @@ core::list(){
     if [ -n "${_tsv}" ] && util::check_bhyve_suspend >/dev/null 2>&1; then _suspend=Yes; fi
 
     [ -n "${VM_OPT_VERBOSE}" ] && _format="%s^%s^%s^%s^%s^%s^%s^%5s^%8s^%14s^%s^%s\n";
-    [ -z "${_addresses}" ] || _format="${_format%\\n}^%s^%s^%s^%s\n"
+    [ -z "${_addresses}" ] || _format="${_format%\\n}^%s^%s^%s^%s^%s^%s^%s^%s^%s^%s\n"
 
     # pass everything below here to column(1)
     {
@@ -51,7 +52,7 @@ core::list(){
         [ -z "${VM_OPT_VERBOSE}" ] || set -- "$@" %CPU RSZ UPTIME
         set -- "$@" STATE TAGS
         [ -z "${_tsv}" ] || set -- "$@" ZFS SUSPEND
-        [ -z "${_addresses}" ] || set -- "$@" IP IP_SOURCE SSH_USER MOONLIGHT_APP
+        [ -z "${_addresses}" ] || set -- "$@" IP IP_SOURCE SSH_USER MOONLIGHT_APP SSH_HOST SSH_PORT RDP_HOST RDP_PORT VNC_HOST VNC_PORT
         util::table_row "${_tsv}" "${_format}" "$@"
 
         for _ds in ${VM_DATASTORE_LIST}; do
@@ -150,7 +151,9 @@ EOF_STATS
                 fi
                 if [ -n "${_addresses}" ]; then
                     network::guest_addresses "${_run}"
-                    set -- "$@" "${VM_GUEST_IP}" "${VM_GUEST_IP_SOURCE}" "${VM_GUEST_SSH_USER:--}" "${VM_GUEST_STREAM_APP}"
+                    network::guest_endpoints "${_run}"
+                    set -- "$@" "${VM_GUEST_IP}" "${VM_GUEST_IP_SOURCE}" "${VM_GUEST_SSH_USER:--}" "${VM_GUEST_STREAM_APP}" \
+                        "${VM_GUEST_SSH_HOST}" "${VM_GUEST_SSH_PORT}" "${VM_GUEST_RDP_HOST}" "${VM_GUEST_RDP_PORT}" "${VM_GUEST_VNC_HOST}" "${VM_GUEST_VNC_PORT}"
                 fi
                 util::table_row "${_tsv}" "${_format}" "$@"
             done
@@ -165,17 +168,19 @@ EOF_STATS
 # @param optional string (-s) _size guest size (default = 20G)
 # @param string _name the name of the guest to create
 #
-core::create(){
-    local _name _opt _size _vmdir _disk _disk_dev _num=0
+core::create() (
+    local _name _opt _size _vmdir _disk _disk_dev _num=0 OPTIND=1
     local _zfs_opts _disk_size _template="default" _ds="default" _ds_path _img _cpu _memory _uuid
     local _enable_cloud_init _cloud_init_dir _ssh_public_keys _ssh_public_key _ssh_key_file _network_config _mac
     local _user_data_file
     local _fast _ds_explicit VM_STORAGE_PRESET="${VM_STORAGE_PRESET:-}"
+    local _backend _hostfwd _changes _model _primary_backend _template_file _examples _builtin_template _template_loader
+    local _guest_path _guest_dataset _created_path="" _created_dataset="" _committed=""
     local _network_config_interface _network_config_ipaddress _network_config_gateway4 \
           _network_config_gateway6 _network_config_nameservers _network_config_searchdomains \
           _network_config_hostname
 
-    while getopts d:t:s:i:c:m:Ck:n:u:FP: _opt ; do
+    while getopts d:t:s:i:c:m:Ck:n:u:FP:b:H: _opt ; do
         case $_opt in
             t) _template=${OPTARG} ;;
             s) _size=${OPTARG} ;;
@@ -189,6 +194,8 @@ core::create(){
             u) _user_data_file=${OPTARG} ;;
             F) _fast=1 ;;
             P) VM_STORAGE_PRESET=${OPTARG} ;;
+            b) _backend=${OPTARG} ;;
+            H) _hostfwd=${OPTARG} ;;
 
             *) help::show "create" 1 ;;
         esac
@@ -197,31 +204,48 @@ core::create(){
     shift $((OPTIND - 1))
     _name=$1
 
-    [ -z "${_name}" ] && help::show "create" 1
+    [ "$#" -eq 1 ] || help::show "create" 1
 
     # check guest name
     util::check_name "${_name}" || util::err "invalid virtual machine name - '${_name}'"
+    case "${_template}" in ""|*[!a-zA-Z0-9._-]*|.|..) util::err "invalid guest template name" ;; esac
+    case "${_backend}" in ""|slirp) ;; *) util::err "-b selects the slirp backend; omit it for the template network" ;; esac
+    [ -z "${_hostfwd}" ] || [ "${_backend}" = slirp ] || util::err "-H requires -b slirp"
+    _template_file="${vm_dir}/.templates/${_template}.conf"
+    if [ ! -f "${_template_file}" ]; then
+        _examples=$(profile::examples_dir) || util::err "unable to find template ${_template}"
+        _builtin_template="${_template}"
+        case "${VM_HOST_ARCH}:${_template}" in arm64:default|aarch64:default) _builtin_template=freebsd-arm64 ;; esac
+        _template_file="${_examples}/${_builtin_template}.conf"
+    fi
+    [ -f "${_template_file}" ] || util::err "unable to find template ${_template}"
     datastore::get_guest "${_name}" && util::err "virtual machine already exists in ${VM_DS_PATH}/${_name}"
     case "${VM_STORAGE_PRESET}" in ""|latency|throughput) ;; *) util::err "storage preset must be latency or throughput" ;; esac
     if [ -n "${_fast}" ]; then
         [ -z "${_ds_explicit}" ] || util::err "choose a datastore with -d or automatic placement with -F"
-        [ -f "${vm_dir}/.templates/${_template}.conf" ] || util::err "unknown guest template ${_template}"
-        _disk_size=$(perf::template_bytes "${vm_dir}/.templates/${_template}.conf" "${_size}") || util::err "unable to estimate template storage requirements"
+        _disk_size=$(perf::template_bytes "${_template_file}" "${_size}") || util::err "unable to estimate template storage requirements"
         _ds=$(perf::storage_select "${_disk_size}") || util::err "no datastore with sufficient available space"
         echo "Selected datastore ${_ds}"
     fi
     datastore::get "${_ds}" || util::err "unable to load datastore - '${_ds}'"
     [ ! -e "${VM_DS_PATH}/${_name}" ] && [ ! -L "${VM_DS_PATH}/${_name}" ] || util::err "guest directory already exists: ${VM_DS_PATH}/${_name}"
 
-    [ ! -f "${vm_dir}/.templates/${_template}.conf" ] && \
-        util::err "unable to find template ${vm_dir}/.templates/${_template}.conf"
-
     # we need to get disk0 name and device type from the template
-    config::load "${vm_dir}/.templates/${_template}.conf"
-    config::get "_disk" "disk0_name"
-    config::get "_disk_dev" "disk0_dev"
-    config::get "_disk_size" "disk0_size" "20G"
-    config::get "_zfs_opts" "zfs_dataset_opts"
+    config::load "${_template_file}"
+    if [ "${_backend}" = slirp ]; then
+        config::get "_model" network0_type virtio-net || true
+        _changes=$(slirp::settings 0 "${_model:-virtio-net}" "${_hostfwd}") || util::err "invalid SLIRP network options"
+        VM_CONFIG=$(printf '%s\n' "${_changes}" | config::render_settings "${_template_file}" - | config::read -) || return 1
+    fi
+    config::get "_template_loader" loader "" || true
+    vm::loader_supported "${_template_loader}" || return 1
+    vm::validate_resources "${_cpu}" "${_memory}" || return 1
+    vm::validate_networks || return 1
+    config::get "_primary_backend" network0_backend tap || true
+    config::get "_disk" "disk0_name" || true
+    config::get "_disk_dev" "disk0_dev" || true
+    config::get "_disk_size" "disk0_size" "20G" || true
+    config::get "_zfs_opts" "zfs_dataset_opts" || true
 
     # make sure template has a disk before we start creating anything
     [ -z "${_disk}" ] && util::err "template is missing disk0_name specification"
@@ -251,6 +275,9 @@ core::create(){
       [ -z "${_enable_cloud_init}" ] && util::err "cloud-init is required for network config. Use -C to enable it."
       core::parse_netconfig "${_network_config}"
     fi
+    if [ "${_primary_backend}" = slirp ] && [ -n "${_enable_cloud_init}" ]; then
+        slirp::cloud_network || return 1
+    fi
 
     if [ -n "${_img}" ]; then
         command -v qemu-img >/dev/null 2>&1 || util::err "qemu-img is required for disk images (pkg install qemu-tools)"
@@ -262,25 +289,42 @@ core::create(){
     if [ -n "${VM_STORAGE_PRESET}" ]; then
         _zfs_opts=$(perf::zfs_options "${VM_STORAGE_PRESET}" dataset "${_zfs_opts}") || return 1
     fi
-    if [ -n "${VM_CLOUD_BASE}" ]; then
-        zfs::__format_options "_zfs_opts" "${_zfs_opts}"
-        zfs clone ${_zfs_opts} -o readonly=off "${VM_CLOUD_BASE}" "${VM_DS_ZFS_DATASET}/${_name}" || util::err "failed to clone cloud base"
+    _guest_path="${VM_DS_PATH}/${_name}"
+    _guest_dataset="${VM_DS_ZFS_DATASET}/${_name}"
+    if [ "${VM_DS_ZFS}" = 1 ] && zfs list -H "${_guest_dataset}" >/dev/null 2>&1; then
+        util::err "guest dataset already exists: ${_guest_dataset}"
+    fi
+    trap 'if [ -z "${_committed}" ]; then
+        if [ -n "${_created_dataset}" ]; then
+            zfs destroy -r "${_guest_dataset}" || echo "Incomplete guest dataset: ${_guest_dataset}" >&2
+        elif [ -n "${_created_path}" ]; then
+            rm -rf "${_guest_path}" || echo "Incomplete guest directory: ${_guest_path}" >&2
+        fi
+    fi' EXIT
+    trap 'exit 1' HUP INT TERM
+    if [ "${VM_DS_ZFS}" = 1 ]; then
+        if [ -n "${VM_CLOUD_BASE}" ]; then
+            zfs::__format_options "_zfs_opts" "${_zfs_opts}"
+            zfs clone ${_zfs_opts} -o readonly=off "${VM_CLOUD_BASE}" "${_guest_dataset}" || util::err "failed to clone cloud base"
+        else
+            zfs::make_dataset "${_guest_dataset}" "${_zfs_opts}" || return 1
+        fi
+        _created_dataset=1
+        [ -d "${_guest_path}" ] || util::err "guest dataset has no mountpoint at ${_guest_path}"
     else
-        zfs::make_dataset "${VM_DS_ZFS_DATASET}/${_name}" "${_zfs_opts}"
+        mkdir "${_guest_path}" || util::err "unable to create virtual machine directory ${_guest_path}"
+        _created_path=1
     fi
 
-    [ ! -d "${VM_DS_PATH}/${_name}" ] && mkdir "${VM_DS_PATH}/${_name}" >/dev/null 2>&1
-    [ ! -d "${VM_DS_PATH}/${_name}" ] && util::err "unable to create virtual machine directory ${VM_DS_PATH}/${_name}"
-
-    cp "${vm_dir}/.templates/${_template}.conf" "${VM_DS_PATH}/${_name}/${_name}.conf"
-    [ $? -eq 0 ] || util::err "unable to copy template to virtual machine directory"
+    cp "${_template_file}" "${VM_DS_PATH}/${_name}/${_name}.conf" || util::err "unable to copy template to virtual machine directory"
+    [ -z "${_changes}" ] || config::apply_settings "${VM_DS_PATH}/${_name}/${_name}.conf" "${_changes}" || util::err "unable to configure SLIRP network"
 
     # generate a uuid
     _uuid=$(uuidgen) || util::err "unable to generate guest UUID"
     config::set "${_name}" "uuid" "${_uuid}" || util::err "unable to configure guest UUID"
 
     # get any zvol options
-    config::get "_zfs_opts" "zfs_zvol_opts"
+    config::get "_zfs_opts" "zfs_zvol_opts" || true
     if [ -n "${VM_STORAGE_PRESET}" ]; then
         _zfs_opts=$(perf::zfs_options "${VM_STORAGE_PRESET}" zvol "${_zfs_opts}") || return 1
     fi
@@ -318,7 +362,7 @@ core::create(){
                     [ $? -eq 0 ] || util::err "failed to create sparse file for disk image"
 
                     # make sure only owner can read the disk image
-                    chmod 600 "${VM_DS_PATH}/${_name}/${_disk}"
+                    chmod 600 "${VM_DS_PATH}/${_name}/${_disk}" || util::err "unable to secure guest disk"
                     [ $_num -eq 0 ] && [ ! -z "$_img" ] && core::write_img "${VM_DS_PATH}/${_name}/${_disk}" "${_img}" "file" "${_disk_size}"
                 fi
                 ;;
@@ -329,17 +373,18 @@ core::create(){
 
         # look for another disk
         _num=$((_num + 1))
-        config::get "_disk" "disk${_num}_name"
-        config::get "_disk_dev" "disk${_num}_dev"
-        config::get "_disk_size" "disk${_num}_size" "20G"
+        config::get "_disk" "disk${_num}_name" || true
+        config::get "_disk_dev" "disk${_num}_dev" || true
+        config::get "_disk_size" "disk${_num}_size" "20G" || true
     done
 
     if [ -n "${_enable_cloud_init}" ]; then
         core::create_cloud_init || util::err "failed to create cloud-init seed configuration"
     fi
 
-    exit 0
-}
+    _committed=1
+    return 0
+)
 
 core::create_cloud_init(){
     local _cloud_init_dir _hostname
@@ -351,7 +396,7 @@ core::create_cloud_init(){
 
     mkdir -p "${_cloud_init_dir}" || return 1
 
-    if [ -n "${_network_config}" ]; then
+    if [ -n "${_network_config}" ] || [ "${_primary_backend}" = slirp ]; then
         core::compile_network_config > "${_cloud_init_dir}/network-config" || return 1
 
         # Override default hostname when network config is passed to cloud-init
@@ -383,7 +428,7 @@ ssh_authorized_keys:
 EOF
             echo "${_ssh_public_keys}" | while read -r _ssh_public_key; do
                 # A key comment can contain YAML punctuation.
-                printf "  - '%s'\n" "$(printf '%s' "${_ssh_public_key}" | sed "s/'/''/g")" >> "${_cloud_init_dir}/user-data"
+                printf "  - '%s'\n" "$(printf '%s' "${_ssh_public_key}" | sed "s/'/''/g")" >> "${_cloud_init_dir}/user-data" || exit 1
             done || return 1
         fi
     fi
@@ -464,23 +509,14 @@ core::parse_netconfig(){
 # @private
 #
 core::compile_network_config(){
-    local _addr _ipv4_found _ipv6_found _default_interface=eth0
-    local _tmpfile=$(mktemp)
-
-    cat << EOF >> "${_tmpfile}"
-version: 2
-ethernets:
-  id0:
-EOF
-
+    local _addr _ipv4_found _ipv6_found _default_interface=eth0 _saved_ifs="$IFS"
     [ "${OS_SSH_USER}" != freebsd ] || _default_interface=vtnet0
-    echo "    set-name: ${_network_config_interface:-${_default_interface}}" >> ${_tmpfile}
-    echo "    match:" >> ${_tmpfile}
-    echo "      macaddress: '${_mac}'" >> ${_tmpfile}
+    printf '%s\n' 'version: 2' 'ethernets:' '  id0:' \
+        "    set-name: ${_network_config_interface:-${_default_interface}}" \
+        '    match:' "      macaddress: '${_mac}'" || return 1
 
     # IP addresses
     if [ ! -z "${_network_config_ipaddress}" ]; then
-        OLDIFS=$IFS
         IFS=,
         for _addr in ${_network_config_ipaddress}; do
             case "${_addr}" in
@@ -493,55 +529,51 @@ EOF
 
             esac
         done
-        IFS=$OLDIFS
-        echo "    addresses: [${_network_config_ipaddress}]" >> ${_tmpfile}
+        IFS="${_saved_ifs}"
+        printf '    addresses: [%s]\n' "${_network_config_ipaddress}" || return 1
     fi
 
     # use DHCP if no IPv4 address specified
     if [ -z "${_ipv4_found}" ]; then
-        echo "    dhcp4: true" >> ${_tmpfile}
+        printf '    dhcp4: true\n' || return 1
     fi
 
     # use DHCP and RA if no IPv6 specified
-    if [ -z "${_ipv6_found}" ]; then
-        echo "    dhcp6: true"  >> ${_tmpfile}
-        echo "    accept-ra: true"  >> ${_tmpfile}
+    if [ "${_primary_backend}" = slirp ]; then
+        printf '    dhcp6: false\n    accept-ra: false\n' || return 1
+    elif [ -z "${_ipv6_found}" ]; then
+        printf '    dhcp6: true\n    accept-ra: true\n' || return 1
     fi
 
     # nameservers & searchdomains
     if [ -n "${_network_config_searchdomains}" -o -n "${_network_config_nameservers}" ]; then
-        echo "    nameservers:" >> ${_tmpfile}
+        printf '    nameservers:\n' || return 1
 
         if [ -n "${_network_config_nameservers}" ]; then
-            echo "      addresses: [${_network_config_nameservers}]" >> ${_tmpfile}
+            printf '      addresses: [%s]\n' "${_network_config_nameservers}" || return 1
         fi
 
         if [ -n "${_network_config_searchdomains}" ]; then
-            echo "      search: [${_network_config_searchdomains}]" >> ${_tmpfile}
+            printf '      search: [%s]\n' "${_network_config_searchdomains}" || return 1
         fi
     fi
 
     # gateway
     if [ -n "${_network_config_gateway4}" -o -n "${_network_config_gateway6}" ]; then
         if [ "${OS_SSH_USER}" = freebsd ]; then
-            [ -z "${_network_config_gateway4}" ] || echo "    gateway4: ${_network_config_gateway4}" >> ${_tmpfile}
-            [ -z "${_network_config_gateway6}" ] || echo "    gateway6: ${_network_config_gateway6}" >> ${_tmpfile}
+            [ -z "${_network_config_gateway4}" ] || printf '    gateway4: %s\n' "${_network_config_gateway4}" || return 1
+            [ -z "${_network_config_gateway6}" ] || printf '    gateway6: %s\n' "${_network_config_gateway6}" || return 1
         else
-            echo "    routes:" >> ${_tmpfile}
+            printf '    routes:\n' || return 1
             if [ -n "${_network_config_gateway4}" ]; then
-                echo "      - to: 0.0.0.0/0" >> ${_tmpfile}
-                echo "        via: ${_network_config_gateway4}" >> ${_tmpfile}
+                printf '      - to: 0.0.0.0/0\n        via: %s\n' "${_network_config_gateway4}" || return 1
             fi
             if [ -n "${_network_config_gateway6}" ]; then
-                echo "      - to: ::/0" >> ${_tmpfile}
-                echo "        via: ${_network_config_gateway6}" >> ${_tmpfile}
+                printf '      - to: ::/0\n        via: %s\n' "${_network_config_gateway6}" || return 1
             fi
         fi
     fi
-
-
-    cat "${_tmpfile}"
-    rm -f -- "${_tmpfile}"
+    return 0
 }
 
 # write cloud image to disk image
@@ -597,13 +629,15 @@ core::write_img(){
 # @param string _name name of the guest
 #
 core::add(){
-    local _name _device _type _sopt _opt
+    local _name _device _type _sopt _opt _backend _hostfwd
 
-    while getopts d:t:s: _opt; do
+    while getopts d:t:s:b:H: _opt; do
         case $_opt in
             d) _device=${OPTARG} ;;
             t) _type=${OPTARG} ;;
             s) _sopt=${OPTARG} ;;
+            b) _backend=${OPTARG} ;;
+            H) _hostfwd=${OPTARG} ;;
             *) help::show "add" 1;;
         esac
     done
@@ -612,12 +646,15 @@ core::add(){
     _name="$1"
 
     # check guest
-    [ -z "${_name}" ] && help::show "add" 1
-    datastore::get_guest "${_name}" || "${_name} does not appear to be a valid virtual machine"
+    [ "$#" -eq 1 ] || help::show "add" 1
+    datastore::get_guest "${_name}" || util::err "${_name} does not appear to be a valid virtual machine"
+    case "${_backend}" in ""|slirp) ;; *) util::err "unknown network backend ${_backend}" ;; esac
+    [ -z "${_backend}" ] || [ "${_device}" = network ] || util::err "-b is only used for network devices"
+    [ -z "${_hostfwd}" ] || [ "${_backend}" = slirp ] || util::err "-H requires -b slirp"
 
     case "${_device}" in
         disk)    core::add_disk "${_name}" "${_type}" "${_sopt}" ;;
-        network) core::add_network "${_name}" "${_sopt}" ;;
+        network) core::add_network "${_name}" "${_sopt}" "${_backend}" "${_hostfwd}" ;;
         *)       util::err "device must be one of the following: disk network" ;;
     esac
 }
@@ -690,15 +727,22 @@ core::add_disk(){
 core::add_network(){
     local _name="$1"
     local _switch="$2"
-    local _num=0 _curr _emulation
+    local _backend="$3" _hostfwd="$4"
+    local _num=0 _curr _emulation _changes _mac _path
 
-    [ -z "${_switch}" ] && help::show "add" 1
+    if [ "${_backend}" = slirp ]; then
+        [ -z "${_switch}" ] || util::err "SLIRP does not use a switch (-s)"
+        vm::confirm_stopped "${_name}" && ! vm::has_saved_state "${_name}" || util::err "power off the guest completely before changing SLIRP hardware"
+    elif [ -z "${_switch}" ]; then
+        help::show "add" 1
+    fi
 
-    config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
+    _path="${VM_DS_PATH}/${_name}/${_name}.conf"
+    config::load "${_path}"
 
     while true; do
         _emulation="${_curr}"
-        config::get "_curr" "network${_num}_type"
+        config::get "_curr" "network${_num}_type" || true
         [ -z "${_curr}" ] && break
         _num=$((_num + 1))
     done
@@ -707,9 +751,18 @@ core::add_network(){
     : ${_emulation:=virtio-net}
 
     # update configuration
-    config::set "${_name}" "network${_num}_type" "${_emulation}"
-    config::set "${_name}" "network${_num}_switch" "${_switch}" "1"
-    [ $? -eq 0 ] || util::err "errors encountered while updating guest configuration"
+    if [ "${_backend}" = slirp ]; then
+        _changes=$(slirp::settings "${_num}" "${_emulation}" "${_hostfwd}") || return 1
+        _mac=$(vm::new_mac) || return 1
+        _changes="${_changes}
+network${_num}_mac=\"${_mac}\""
+        VM_CONFIG=$(printf '%s\n' "${_changes}" | config::render_settings "${_path}" - | config::read -) || return 1
+        vm::validate_networks || return 1
+        config::apply_settings "${_path}" "${_changes}" || util::err "unable to update SLIRP network configuration"
+    else
+        config::set "${_name}" "network${_num}_type" "${_emulation}" &&
+            config::set "${_name}" "network${_num}_switch" "${_switch}" "1" || util::err "errors encountered while updating guest configuration"
+    fi
 }
 
 # 'vm install'
@@ -987,21 +1040,10 @@ core::__start(){
         return 1
     fi
 
-    # we can only load freebsd without unrestricted guest support
-    if [ -n "${VM_NO_UG}" -a "${_loader}" != "bhyveload" ]; then
-        echo "  ! no unrestricted guest support in cpu. only single vcpu FreeBSD guests supported"
-        return 1
-    fi
-
-    # check loader
-    if [ "${_loader}" = "grub" ]; then
-        _util=$(which grub-bhyve)
-
-        if [ -z "${_util}" ]; then
-            echo "  ! grub requested but sysutils/grub2-bhyve not installed?"
-            return 1
-        fi
-    fi
+    vm::validate_resources || return 1
+    vm::validate_boot_config "${_name}" || return 1
+    vm::validate_disks "${_name}" || return 1
+    vm::validate_networks start || return 1
 
     # check for tmux
     config::core::get "_console" "console" "nmdm"

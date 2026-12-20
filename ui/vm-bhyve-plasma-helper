@@ -68,8 +68,32 @@ def network_config(value):
         return False
 
 
-def deploy_options(args):
-    if len(args) < 6 or not matches(IDENTIFIER, args[-2]) or not matches(GUEST, args[-1]):
+def forwarding_rules(value):
+    listeners = []
+    for rule in re.split(r"[;\s]+", value.strip()):
+        if not rule:
+            continue
+        match = re.fullmatch(r"(tcp|udp):([0-9.]*):([0-9]{1,5})-([0-9.]*):([0-9]{1,5})", rule)
+        if not match:
+            return False
+        protocol, host, port, guest, guest_port = match.groups()
+        try:
+            host = ipaddress.IPv4Address(host or "0.0.0.0")
+            ipaddress.IPv4Address(guest or "0.0.0.0")
+        except ValueError:
+            return False
+        port, guest_port = int(port), int(guest_port)
+        if not (1 <= port <= 65535 and 1 <= guest_port <= 65535):
+            return False
+        if any(proto == protocol and number == port and (host == address or host.is_unspecified or address.is_unspecified)
+               for proto, address, number in listeners):
+            return False
+        listeners.append((protocol, host, port))
+    return bool(listeners)
+
+
+def provision_options(args):
+    if len(args) < 4 or not matches(IDENTIFIER, args[-2]) or not matches(GUEST, args[-1]):
         return False
     options = args[2:-2]
     seen = set()
@@ -87,7 +111,9 @@ def deploy_options(args):
             if not os.path.isabs(value):
                 return False
         elif opt == "-c":
-            if not re.fullmatch(r"[1-9][0-9]{0,2}", value) or int(value) > 256:
+            # The backend checks hw.vmm.maxcpu; this is the native uint16
+            # topology range, not a fixed limit of 256 vCPUs.
+            if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 65535:
                 return False
         elif opt in ("-m", "-s"):
             if not matches(SIZE, value):
@@ -101,13 +127,23 @@ def deploy_options(args):
         elif opt == "-P":
             if value not in ("latency", "throughput"):
                 return False
+        elif opt == "-b":
+            if value != "slirp":
+                return False
+        elif opt == "-H":
+            if not forwarding_rules(value):
+                return False
         else:
             return False
-    return "-k" in seen and not {"-F", "-d"}.issubset(seen)
+    if {"-F", "-d"}.issubset(seen) or ("-H" in seen and "-b" not in seen):
+        return False
+    if args[1] == "deploy" or seen.intersection(("-n", "-N", "-L")):
+        return "-k" in seen
+    return True
 
 
 def wizard_args(args):
-    return (len(args) in (6, 7) and matches(IDENTIFIER, args[3])
+    return (len(args) >= 6 and matches(IDENTIFIER, args[3])
             and matches(GUEST, args[4]) and all(matches(BSF, item) for item in args[5:]))
 
 
@@ -194,8 +230,18 @@ def perf_args(mode, args):
     if action == "network":
         return bool(values) and matches(GUEST, values[-1]) and values[:-1] in (["-J"], ["-J", "-b"], ["-J", "-b", "-r"])
     if action == "nic":
+        if values[:2] == ["-b", "slirp"]:
+            values = values[2:]
+            if values[:1] == ["-H"]:
+                if len(values) < 2 or not forwarding_rules(values[1]):
+                    return False
+                values = values[2:]
+            return (len(values) in (3, 4) and matches(GUEST, values[0])
+                    and (values[1] == "add" or (re.fullmatch(r"(?:0|[1-9][0-9]{0,4})", values[1]) and int(values[1]) <= 65535))
+                    and values[2] in ("virtio-net", "e1000")
+                    and (len(values) == 3 or small_number(values[3], 1280, 9000)))
         return bool(len(values) in (4, 5) and matches(GUEST, values[0])
-                and (values[1] == "add" or re.fullmatch(r"(?:0|[1-9][0-9]{0,2})", values[1]))
+                and (values[1] == "add" or (re.fullmatch(r"(?:0|[1-9][0-9]{0,4})", values[1]) and int(values[1]) <= 65535))
                 and values[2] in ("virtio-net", "e1000") and re.fullmatch(r"[A-Za-z](?:[A-Za-z0-9_]{0,10}[A-Za-z0-9])?", values[3])
                 and (len(values) == 4 or small_number(values[4], 1280, 9000)))
     return False
@@ -214,10 +260,11 @@ def validate(mode, args):
         return True
     if len(args) >= 2 and args[0] == "list" and args[1] in ("-T", "-J"):
         return args[2:] in ((), ("-a",), ("-v",), ("-a", "-v"))
-    if len(args) == 2 and args[0] == "doctor" and args[1] in ("-T", "-J"):
+    if len(args) == 2 and args[0] in ("doctor", "limits") and args[1] in ("-T", "-J"):
         return True
-    if len(args) == 3 and args[:2] in (("profile", "list"), ("device", "list"), ("device", "groups"),
-                                     ("device", "wizard"), ("os", "list"), ("snapshot", "list"), ("jail", "list")):
+    if len(args) == 3 and args[:2] in (("profile", "list"), ("profile", "status"), ("device", "list"), ("device", "groups"),
+                                     ("device", "wizard"), ("os", "list"), ("snapshot", "list"), ("jail", "list"),
+                                     ("switch", "list"), ("datastore", "list")):
         return args[2] in ("-T", "-J")
     if len(args) == 4 and args[2] in ("-T", "-J"):
         if args[:2] == ("profile", "plan"):
@@ -277,13 +324,8 @@ def validate(mode, args):
         return wizard_args(args)
     if args[:2] in (("backup", "send"), ("backup", "create")):
         return backup_args(args)
-    if args[:2] == ("os", "deploy"):
-        return deploy_options(args)
-    if len(args) == 4 and args[:2] == ("os", "install"):
-        return matches(IDENTIFIER, args[2]) and matches(GUEST, args[3])
-    if len(args) == 6 and args[:3] == ("os", "install", "-k"):
-        return (os.path.isabs(args[3]) and matches(IDENTIFIER, args[4])
-                and matches(GUEST, args[5]))
+    if args[:2] in (("os", "deploy"), ("os", "install")):
+        return provision_options(args)
     return False
 
 

@@ -4,6 +4,7 @@ for the parser checks. The window is built offscreen when PySide6 imports.
 """
 
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -96,6 +97,10 @@ eq(mod.vnc_target("host:70000"), "", "invalid port")
 eq(mod.parse_table('[{"NAME":"myguest","IP":"192.0.2.10"}]'), [{"NAME": "myguest", "IP": "192.0.2.10"}], "JSON table")
 eq(mod.guest_addresses("-,192.0.2.10,2001:db8::1,invalid"), ["192.0.2.10", "2001:db8::1"], "address list")
 eq(mod.remote_url("rdp", "2001:db8::1"), "rdp://[2001:db8::1]", "IPv6 RDP")
+eq(mod.forwarded_endpoint({"SSH_HOST": "127.0.0.1", "SSH_PORT": "2222"}, "ssh"), ("127.0.0.1", 2222), "SLIRP SSH endpoint")
+eq(mod.forwarded_endpoint({"SSH_HOST": "127.0.0.1", "SSH_PORT": "65536"}, "ssh"), None, "invalid forwarded port")
+eq(mod.guest_actions("Running", forwards=("rdp",))["rdp"], True, "forwarded desktop action")
+eq(mod.guest_actions("Running", forwards=("ssh",))["stream"], False, "SLIRP SSH forward does not enable Moonlight")
 eq(mod.moonlight_options({"resolution": "1920x1080", "fps": 120, "bitrate": 25000,
                          "codec": "HEVC", "decoder": "hardware", "frame_pacing": False, "overlay": True}),
    ["--resolution", "1920x1080", "--fps", "120", "--bitrate", "25000", "--video-codec", "HEVC",
@@ -159,6 +164,15 @@ helper_spec = importlib.util.spec_from_loader(loader.name, loader)
 helper = importlib.util.module_from_spec(helper_spec)
 loader.exec_module(helper)
 eq(helper.validate("read", ["list", "-T"]), True, "helper read list")
+eq(helper.validate("read", ["limits", "-J"]), True, "host resource limits")
+eq(helper.validate("read", ["switch", "list", "-J"]), True, "structured switch listing")
+eq(helper.validate("read", ["datastore", "list", "-J"]), True, "structured datastore listing")
+eq(helper.validate("control", ["os", "install", "-c", "384", "-m", "32G", "-s", "128G", "-b", "slirp", "-H", "tcp:127.0.0.1:2222-:22", "debian", "largeguest"]), True, "large ISO guest with SLIRP")
+eq(helper.validate("control", ["os", "deploy", "-c", "65536", "-k", "/tmp/key.pub", "debian", "largeguest"]), False, "native CPU range")
+eq(helper.validate("control", ["os", "install", "-H", "tcp:127.0.0.1:2222-:22", "debian", "natbox"]), False, "forward requires SLIRP")
+eq(helper.validate("control", ["os", "install", "-b", "slirp", "-H", "tcp::2222-:22;tcp:127.0.0.1:2222-:22", "debian", "natbox"]), False, "overlapping forward rejected")
+eq(helper.validate("control", ["perf", "nic", "-b", "slirp", "-H", "tcp:127.0.0.1:2222-:22", "natbox", "0", "virtio-net", "1500"]), True, "SLIRP NIC editor")
+eq(helper.validate("control", ["device", "wizard", "create", "gaming", "gamebox", "1/0/0", "2/0/0", "4/0/0"]), True, "multi-controller GPU wizard")
 eq(helper.validate("read", ["destroy", "-f", "myguest"]), False, "read permission cannot destroy")
 eq(helper.validate("control", ["configure", "myguest"]), False, "helper rejects arbitrary editor")
 eq(helper.validate("control", ["os", "install", "-k", "/tmp/key.pub", "debian-arm64", "armbox"]), True, "cloud deploy")
@@ -241,6 +255,9 @@ Path(fake).write_text(
     "snapshot) printf '%s\\n' '[{\"SNAPSHOT\":\"cachyos@base\",\"CREATED\":\"1797770000\",\"USED\":\"1024\",\"REFERENCED\":\"2048\",\"CLONES\":\"-\",\"HOLDS\":\"0\",\"KEEP\":\"7\"}]' ;;\n"
     "jail) printf '%s\\n' '[{\"NAME\":\"web\",\"STATE\":\"Running\",\"BACKEND\":\"Bastille\",\"JID\":\"1\"}]' ;;\n"
     "doctor) printf '%s\\n' '[{\"CHECK\":\"Firmware\",\"STATUS\":\"OK\",\"DETAILS\":\"available\"}]' ;;\n"
+    "limits) printf '%s\\n' '[{\"ARCH\":\"amd64\",\"VCPUS\":\"64\",\"MAX_VCPUS\":\"512\",\"MEMORY_BYTES\":\"68719476736\",\"SLIRP\":\"Yes\",\"SLIRP_DETAILS\":\"available\"}]' ;;\n"
+    "datastore) printf '%s\\n' '[{\"NAME\":\"default\",\"TYPE\":\"directory\",\"PATH\":\"/vms\"},{\"NAME\":\"fast\",\"TYPE\":\"zfs\",\"PATH\":\"/fast\"}]' ;;\n"
+    "switch) printf '%s\\n' '[{\"NAME\":\"public\",\"TYPE\":\"standard\"}]' ;;\n"
     "watch) printf '%s\\n' '{\"guests\":[{\"NAME\":\"cachyos\",\"DATASTORE\":\"default\",\"LOADER\":\"uefi\",\"CPU\":\"4\",\"MEMORY\":\"8G\",\"VNC\":\"-\",\"AUTO\":\"No\",\"STATE\":\"Stopped\",\"TAGS\":\"games\",\"ZFS\":\"Yes\",\"SUSPEND\":\"Yes\",\"IP\":\"-\",\"IP_SOURCE\":\"-\",\"SSH_USER\":\"-\",\"MOONLIGHT_APP\":\"Desktop\"},{\"NAME\":\"myguest\",\"DATASTORE\":\"default\",\"LOADER\":\"uefi\",\"CPU\":\"2\",\"MEMORY\":\"2G\",\"VNC\":\"127.0.0.1:5901\",\"AUTO\":\"Yes\",\"STATE\":\"Running\",\"TAGS\":\"dev\",\"ZFS\":\"Yes\",\"SUSPEND\":\"Yes\",\"IP\":\"192.0.2.10\",\"IP_SOURCE\":\"configured\",\"SSH_USER\":\"debian\",\"MOONLIGHT_APP\":\"Steam\"}],\"profile\":[{\"PROFILE\":\"desktop\",\"STATE\":\"Active\"}],\"jails\":[{\"NAME\":\"web\",\"STATE\":\"Running\",\"BACKEND\":\"Bastille\",\"JID\":\"1\"}]}'; cat >/dev/null ;;\n"
     "perf) printf '%s\n' '[{\"METRIC\":\"Host_CPU\",\"VALUE\":\"15.0\",\"UNIT\":\"percent\",\"SOURCE\":\"fixture\"}]' ;;\n"
     "fail) printf 'simulated failure\\n' >&2; exit 1 ;;\n"
@@ -251,7 +268,7 @@ Path(fake).write_text(
 os.chmod(fake, 0o755)
 os.environ["VM_PLASMA_VM"] = fake
 os.environ["XDG_CONFIG_HOME"] = fixture.name
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton, QComboBox, QDialog, QLineEdit, QSpinBox
 import plasma_window
 
 app = QApplication([])
@@ -313,6 +330,46 @@ with patch.object(plasma_window.shutil, "which", return_value="/usr/local/bin/mo
 with patch.object(window, "_terminal") as terminal:
     window.connect_guest("ssh")
     terminal.assert_called_once_with(["ssh", "-l", "debian", "--", "192.0.2.10"])
+
+# Forwarded service endpoints enable their corresponding actions even when
+# a NAT guest has no host-routable address. A ready installer opens once.
+original_rows = [dict(row) for row in window._guest_rows]
+nat_rows = [dict(row) for row in original_rows]
+nat_rows[1].update(IP="-", IP_SOURCE="SLIRP forwarding", SSH_HOST="127.0.0.1", SSH_PORT="2222",
+                   RDP_HOST="127.0.0.1", RDP_PORT="33890")
+window._got_guests(json.dumps(nat_rows))
+window.guests.selectRow(1)
+eq(window._controls["ssh"]["action"].isEnabled(), True, "SLIRP SSH action")
+eq(window._controls["stream"]["action"].isEnabled(), False, "SLIRP stream requires a routed address")
+with patch.object(window, "_terminal") as terminal:
+    window.connect_guest("ssh")
+    terminal.assert_called_once_with(["ssh", "-p", "2222", "-l", "debian", "--", "127.0.0.1"])
+with patch.object(plasma_window.shutil, "which", return_value="/usr/local/bin/krdc"), patch.object(plasma_window.subprocess, "Popen") as launch:
+    window.connect_guest("rdp")
+    launch.assert_called_once_with(["krdc", "rdp://127.0.0.1:33890"])
+with patch.object(plasma_window.shutil, "which", return_value="/usr/local/bin/krdc"), patch.object(plasma_window.subprocess, "Popen") as launch:
+    window._pending_consoles["myguest"] = time.monotonic() + 10
+    window._await_consoles(refresh=False)
+    window._await_consoles(refresh=False)
+    launch.assert_called_once_with(["krdc", "vnc://127.0.0.1:5901"])
+window._got_guests(json.dumps(original_rows))
+window.guests.selectRow(1)
+
+def configure_large(dialog):
+    cpu = dialog.findChild(QSpinBox)
+    eq(cpu.maximum(), 512, "host-aware CPU maximum in ISO dialog")
+    cpu.setValue(384)
+    nat = next(combo for combo in dialog.findChildren(QComboBox) if combo.findData("slirp") >= 0)
+    nat.setCurrentIndex(nat.findData("slirp"))
+    forward = next(edit for edit in dialog.findChildren(QLineEdit) if edit.placeholderText().startswith("tcp:"))
+    forward.setText("tcp:127.0.0.1:2222-:22")
+    return QDialog.DialogCode.Accepted
+
+with patch.object(QDialog, "exec", configure_large), patch.object(window, "_run") as run:
+    window._provision_dialog({"NAME": "debian", "CPU": "4", "MEMORY": "8G", "DISK": "64G", "CONSOLE": "VNC"}, "largeguest", cloud=False)
+    command = run.call_args.args[0][1:]
+    eq(command, ["os", "install", "-c", "384", "-m", "8G", "-s", "64G", "-d", "default", "-b", "slirp", "-H", "tcp:127.0.0.1:2222-:22", "debian", "largeguest"], "configured ISO provisioning")
+
 window.search.setText("cachy")
 eq(window.guests.isRowHidden(0), False, "filter keeps cachyos")
 eq(window.guests.isRowHidden(1), True, "filter hides myguest")

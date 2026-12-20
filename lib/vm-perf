@@ -60,11 +60,7 @@ perf::memory_bytes(){
 }
 
 perf::size_bytes(){
-    printf '%s\n' "$1" | awk -v bare="${2:-1}" '/^[0-9]+[kKmMgGtTpP]?$/ {
-        u=tolower(substr($0,length($0),1)); m=$0+0
-        if(u=="k") m*=1024; else if(u=="m") m*=1048576; else if(u=="g") m*=1073741824; else if(u=="t") m*=1099511627776; else if(u=="p") m*=1125899906842624; else m*=bare
-        if(m>=0 && m<=9007199254740991) {printf "%.0f\n",m; ok=1}
-    } END {exit !ok}'
+    util::size_bytes "$@"
 }
 
 perf::raw_pins(){
@@ -80,7 +76,7 @@ perf::raw_pins(){
                 for(j=b[1]+0;j<=end;j++) result=result (result==""?"":",") j
             }
         }
-        END {print bad?"?":result}'
+        END {print (bad?"?":result)}'
 }
 
 # Validate one host CPU per guest vCPU, excluding manual -p options. The
@@ -101,7 +97,7 @@ perf::pin_options(){
 
 perf::record(){
     local _file
-    _file="$(device::rundir)/affinity/$1"
+    _file="$(device::runtime_path)/affinity/$1"
     [ -f "${_file}" ] || return 1
     util::process_matches "$(device::file_get "${_file}" pid)" "$(device::file_get "${_file}" start)" || return 1
     device::file_get "${_file}" cpus
@@ -140,7 +136,7 @@ perf::facts(){
                 # A worker keeps its actual pins even if the config was edited.
                 if _options=$(perf::record "${_guest}" 2>/dev/null); then
                     _pins="${_options}"
-                    _record="$(device::rundir)/affinity/${_guest}"
+                    _record="$(device::runtime_path)/affinity/${_guest}"
                     _mode=$(device::file_get "${_record}" mode) || _mode=pin
                     _mode="${_mode:-pin}"
                 fi

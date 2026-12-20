@@ -39,7 +39,11 @@ vm_dir="${ROOT}/vm"
 VM_DS_PATH="${vm_dir}"
 VM_DATASTORE_LIST=default
 VM_TEST_ROOT="${ROOT}"
+VM_HOST_ARCH=amd64
 mkdir -p "${vm_dir}/.config/profiles" "${vm_dir}/cachyos" "${ROOT}/cfg" "${ROOT}/acs" "${ROOT}/vmm"
+touch "${ROOT}/firmware.fd"
+vm::firmware_path(){ printf '%s\n' "${ROOT}/firmware.fd"; }
+sysctl(){ case "$*" in *hw.vmm.maxcpu*) echo 64 ;; *hw.ncpu*) echo 16 ;; *hw.physmem*) echo 34359738368 ;; *) return 1 ;; esac; }
 
 cat > "${ROOT}/pciconf-l" << 'EOF'
 hostb0@pci0:0:0:0: class=0x060000 rev=0x00 hdr=0x00 vendor=0x8086 device=0x0100 subvendor=0x8086 subdevice=0x0100
@@ -51,6 +55,7 @@ vgapci1@pci0:1:0:0: class=0x030000 rev=0xa1 hdr=0x00 vendor=0x10de device=0x2484
 none0@pci0:1:0:1: class=0x040300 rev=0xa1 hdr=0x00 vendor=0x10de device=0x228b subvendor=0x10de subdevice=0x228b
 xhci1@pci0:2:0:0: class=0x0c0330 rev=0x00 hdr=0x00 vendor=0x1b21 device=0x2142 subvendor=0x1b21 subdevice=0x2142
 nvme0@pci0:3:0:0: class=0x010802 rev=0x00 hdr=0x00 vendor=0x144d device=0xa80a subvendor=0x144d subdevice=0xa80a
+xhci2@pci0:4:0:0: class=0x0c0330 rev=0x00 hdr=0x00 vendor=0x1b21 device=0x2142 subvendor=0x1b21 subdevice=0x2142
 EOF
 
 # Bridge windows: secondary/subordinate in bytes 1 and 2 of register 0x18.
@@ -202,6 +207,9 @@ grep -q "storage" "${ROOT}/pre5.err" || fail "storage group was not reported: $(
 mv "${ROOT}/pciconf-l.ok" "${ROOT}/pciconf-l"
 
 cat > "${vm_dir}/cachyos/cachyos.conf" << 'EOF'
+loader=uefi
+cpu=4
+memory=4G
 passthru0=1/0/0
 passthru1=1/0/1
 passthru_strict=yes
@@ -210,6 +218,9 @@ EOF
 mkdir -p "${vm_dir}/fedora" "${vm_dir}/usbbox"
 cp "${vm_dir}/cachyos/cachyos.conf" "${vm_dir}/fedora/fedora.conf"
 cat > "${vm_dir}/usbbox/usbbox.conf" << 'EOF'
+loader=uefi
+cpu=2
+memory=2G
 passthru0=2/0/0
 passthru_strict=yes
 passthru_rebind=yes
@@ -345,15 +356,21 @@ actions_before=$(cat "${ROOT}/actions.log")
 devices_before=$(cat "${ROOT}/devctl.log")
 wizard::list -T > "${ROOT}/wizard-list"
 grep -q 'host console GPU' "${ROOT}/wizard-list" || fail "wizard did not identify console conflict"
-wizard::plan newgaming newguest 1/0/0 2/0/0 > "${ROOT}/wizard-plan"
+wizard::plan newgaming newguest 1/0/0 2/0/0 4/0/0 > "${ROOT}/wizard-plan"
 grep -q 'stop="cachyos usbbox"' "${ROOT}/wizard-plan" || fail "wizard missed conflicting owners"
 grep -q 'passthru1="1/0/1"' "${ROOT}/wizard-plan" || fail "wizard omitted GPU audio function"
 [ ! -e "${vm_dir}/.config/profiles/newgaming.conf" ] || fail "preview wrote a profile"
-profile::guard wizard::create newgaming newguest 1/0/0 2/0/0 >/dev/null
-grep -q 'handoff="1/0/0 1/0/1 2/0/0"' "${vm_dir}/.config/profiles/newgaming.conf" || fail "wizard profile incomplete"
+profile::guard wizard::create newgaming newguest 1/0/0 2/0/0 4/0/0 >/dev/null
+grep -q 'handoff="1/0/0 1/0/1 2/0/0 4/0/0"' "${vm_dir}/.config/profiles/newgaming.conf" || fail "wizard profile incomplete"
 profile::plan -T newgaming > "${ROOT}/generated-plan"
 grep -q $'Validation\tnewgaming\tReady' "${ROOT}/generated-plan" || fail "generated profile did not pass preflight"
 grep -q '8G memory' "${ROOT}/generated-plan" || fail "plan omitted resources"
+printf 'loader=uefi\ncpu=65\nmemory=8G\n' > "${vm_dir}/newguest/newguest.conf"
+profile::plan -T newgaming > "${ROOT}/oversized-plan"
+grep -q 'exceed the host' "${ROOT}/oversized-plan" || fail "profile omitted host vCPU limit"
+actions_before=$(cat "${ROOT}/actions.log")
+if profile::apply newgaming >/dev/null 2>&1; then fail "profile accepted an oversized guest"; fi
+eq "$(cat "${ROOT}/actions.log")" "${actions_before}" "oversized target did not stop another guest"
 eq "$(cat "${ROOT}/actions.log")" "${actions_before}" "preview and wizard did not change guests"
 eq "$(cat "${ROOT}/devctl.log")" "${devices_before}" "preview and wizard did not change PCI bindings"
 if ( wizard::plan unsafe newguest 0/2/0 ) >/dev/null 2>&1; then fail "wizard accepted host console GPU"; fi

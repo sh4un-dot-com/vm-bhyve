@@ -57,10 +57,93 @@ util::tap_module(){
     return 0
 }
 
+# The current VMM reports its per-guest vCPU ceiling. Older amd64 releases
+# used a fixed 16-vCPU limit. If the modern module is unloaded, its actual
+# limit is unknown (the loader tunable can differ from hw.ncpu).
+util::vcpu_limit(){
+    local _limit _version="${VERSION_BSD:-}"
+    _limit=$(sysctl -n hw.vmm.maxcpu 2>/dev/null) || _limit=""
+    if util::positive_integer "${_limit}" 65535; then
+        printf '%s\n' "${_limit}"
+        return 0
+    fi
+    case "${VM_HOST_ARCH:-}:${_version}" in
+        amd64:[0-9]*|x86_64:[0-9]*)
+            if util::positive_integer "${_version}" 9999999 && [ "${_version}" -lt 1302000 ]; then
+                printf '16\n'
+                return 0
+            fi ;;
+    esac
+    return 1
+}
+
+util::positive_integer(){
+    case "$1" in ""|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le "${#2}" ] && [ "$1" -le "$2" ]
+}
+
+util::validate_cpu_count(){
+    local _count="$1" _limit
+    if ! util::positive_integer "${_count}" 65535; then
+        echo "vCPU count must be a positive integer in the bhyve topology range (1-65535)" >&2
+        return 1
+    fi
+    if _limit=$(util::vcpu_limit) && [ "${_count}" -gt "${_limit}" ]; then
+        echo "${_count} vCPUs exceed the host's bhyve limit of ${_limit} (hw.vmm.maxcpu)" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Parse bhyve's topology syntax, including a raw -c specification in an
+# existing guest config. With an explicit count, omitted sockets default
+# to that count and omitted cores/threads default to one.
+util::cpu_count(){
+    printf '%s\n' "$1" | awk -F, '
+        function valid(n) {return n ~ /^[1-9][0-9]*$/ && n+0<=65535}
+        NR!=1 {bad=1; next}
+        {
+            for(i=1;i<=NF;i++) {
+                n=split($i,a,"=")
+                key=(n==1?"cpus":a[1]); value=(n==1?a[1]:a[2])
+                if(n>2 || key !~ /^(cpus|sockets|cores|threads)$/ || !valid(value)) {bad=1; next}
+                option[key]=value+0
+            }
+            sockets=("sockets" in option?option["sockets"]:("cpus" in option?option["cpus"]:1))
+            cores=("cores" in option?option["cores"]:1)
+            threads=("threads" in option?option["threads"]:1)
+            total=sockets*cores*threads
+            if(total>65535 || ("cpus" in option && option["cpus"]!=total)) bad=1
+        }
+        END {if(!bad && NR==1 && total>0) print total; else exit 1}'
+}
+
+# bhyve interprets bare memory sizes as MiB, while disk sizes are bytes.
+# Use an exact integer range shared by the planner and provisioning code.
+util::size_bytes(){
+    printf '%s\n' "$1" | awk -v bare="${2:-1}" 'NR==1 && /^[0-9]+[kKmMgGtTpP]?$/ {
+        u=tolower(substr($0,length($0),1)); m=$0+0
+        if(u=="k") m*=1024; else if(u=="m") m*=1048576; else if(u=="g") m*=1073741824; else if(u=="t") m*=1099511627776; else if(u=="p") m*=1125899906842624; else m*=bare
+        if(m>=0 && m<=9007199254740991) ok=1
+    } END {if(ok && NR==1) printf "%.0f\n",m; else exit 1}'
+}
+
+util::limits(){
+    local _tsv _cpus _max _memory _slirp=No _detail
+    if [ "$1" = -J ] && [ "$#" -eq 1 ]; then util::json_output util::limits -T; return $?; fi
+    if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then help::show limits 1; fi
+    _cpus=$(sysctl -n hw.ncpu 2>/dev/null) || _cpus="-"
+    _max=$(util::vcpu_limit) || _max="-"
+    _memory=$(sysctl -n hw.physmem 2>/dev/null) || _memory="-"
+    if slirp::supported _detail; then _slirp=Yes; _detail="available"; fi
+    util::table_row "${_tsv}" '%-14s %-12s %-12s %-18s %-8s %s\n' ARCH VCPUS MAX_VCPUS MEMORY_BYTES SLIRP SLIRP_DETAILS
+    util::table_row "${_tsv}" '%-14s %-12s %-12s %-18s %-8s %s\n' "${VM_HOST_ARCH}" "${_cpus}" "${_max}" "${_memory}" "${_slirp}" "${_detail}"
+}
+
 # make sure we have the right environment
 #
 util::setup(){
-    local _examples
+    local _examples _default=default
 
     util::load_module "nmdm"
     util::load_module "if_bridge"
@@ -73,8 +156,9 @@ util::setup(){
     # do we have the default template example, but no default in our .templates?
     # if so, get a copy, this at least allows a simple "vm create" to work out of the box
     _examples=$(profile::examples_dir) || _examples=""
-    if [ -n "${_examples}" ] && [ -e "${_examples}/default.conf" ] && [ ! -e "${vm_dir}/.templates/default.conf" ]; then
-        cp "${_examples}/default.conf" "${vm_dir}/.templates/" >/dev/null 2>&1
+    case "${VM_HOST_ARCH}" in arm64|aarch64) _default=freebsd-arm64 ;; esac
+    if [ -n "${_examples}" ] && [ -e "${_examples}/${_default}.conf" ] && [ ! -e "${vm_dir}/.templates/default.conf" ]; then
+        cp "${_examples}/${_default}.conf" "${vm_dir}/.templates/default.conf" >/dev/null 2>&1
     fi
 
     # Seed workspace profiles and the PCI reset allow-list once.
@@ -174,19 +258,13 @@ util::check_bhyve_support(){
 # @return success if host has vt-d or amdvi
 #
 util::check_bhyve_iommu(){
-    local _vtd
-    local _amdvi
-
     # don't check if user wants to bypass host checks
     # think this check is fairly solid but there's probably someone somewhere
     # with iommu support that our tests fail for.
     util::yesno "$vm_disable_host_checks" && return 0
 
-    _vtd=$(acpidump -t |grep DMAR)
-    _amdvi=$(sysctl hw |grep 'vmm.amdvi.enable: 1')
-    [ -z "${_vtd}" -a -z "${_amdvi}" ] && return 1
-
-    return 0
+    [ "$(sysctl -n hw.vmm.amdvi.enable 2>/dev/null)" = 1 ] && return 0
+    acpidump -t 2>/dev/null | grep -q DMAR
 }
 
 # check if bhyve support snapshot/suspend
@@ -259,6 +337,7 @@ Help / Information
   help          Display help about any subcommand
   version       Display version information about vm-bhyve
   doctor        Check host readiness, firmware, storage, and guest configuration
+  limits        Report host vCPU, RAM and SLIRP capabilities
   perf          Plan and measure VM performance, resource allocation and storage
   watch         Stream JSON guest and profile state changes
 
@@ -589,11 +668,15 @@ util::json_table(){
             }
             return out "\""
         }
-        function inventory_row(    name,ip,user,tags,n,a,i,group,vars) {
+        function inventory_row(    name,ip,user,tags,n,a,i,group,vars,port) {
             name=$field["NAME"]; ip=$field["IP"]; user=$field["SSH_USER"]; tags=$field["TAGS"]
+            if("SSH_HOST" in field && "SSH_PORT" in field && $field["SSH_PORT"] ~ /^[0-9]+$/ && $field["SSH_HOST"]!="-") {
+                ip=$field["SSH_HOST"]; port=$field["SSH_PORT"]+0
+            }
             if (ip=="" || ip=="-") return
             split(ip,a,","); ip=a[1]
             vars="{\"ansible_host\":" quote(ip)
+            if(port>0 && port<=65535) vars=vars ",\"ansible_port\":" port
             if(user!="" && user!="-") vars=vars ",\"ansible_user\":" quote(user)
             vars=vars ",\"vm_bhyve_state\":" quote($field["STATE"]) ",\"vm_bhyve_datastore\":" quote($field["DATASTORE"]) "}"
             if(host!="") { if(name==host) selected=vars; return }
@@ -614,14 +697,14 @@ util::json_table(){
         NF!=count { malformed=1; exit 1 }
         mode=="inventory" { inventory_row(); next }
         {
-            printf "%s{", rows++ ? ",\n" : "\n"
-            for (i=1;i<=count;i++) printf "%s%s:%s", i==1?"":",", quote(keys[i]),quote($i)
+            printf "%s{", (rows++ ? ",\n" : "\n")
+            for (i=1;i<=count;i++) printf "%s%s:%s", (i==1?"":","), quote(keys[i]),quote($i)
             printf "}"
         }
         END {
             if(malformed) exit 1
-            if(mode!="inventory") printf "%s]\n",rows?"\n":""
-            else if (host!="") print selected==""?"{}":selected
+            if(mode!="inventory") printf "%s]\n",(rows?"\n":"")
+            else if (host!="") print (selected==""?"{}":selected)
             else {
                 printf "{\"_meta\":{\"hostvars\":{%s}},\"all\":{\"hosts\":[%s]},\"vm_bhyve\":{\"hosts\":[%s]}",hostvars,hosts,hosts
                 for(group in groups) printf ",%s:{\"hosts\":[%s]}",quote(group),groups[group]

@@ -20,6 +20,10 @@ help::show() { echo "help: $*" >&2; return 1; }
 # shellcheck disable=SC1091
 . ./lib/vm-os
 . ./lib/vm-core
+. ./lib/vm-config
+. ./lib/vm-run
+. ./lib/vm-profile
+. ./lib/vm-slirp
 
 fail() {
     echo "FAIL: $*" >&2
@@ -41,7 +45,10 @@ fix() {
 vm_dir="${ROOT}/vm"
 VM_HOST_ARCH=amd64
 VM_OS_DIR="$(pwd)/os"
+VM_EXAMPLES="$(pwd)/sample-templates"
 VM_TEST_ROOT="${ROOT}"
+sysctl(){ case "$*" in *hw.vmm.maxcpu*) echo 512 ;; *) return 1 ;; esac; }
+slirp::supported(){ [ -z "$1" ] || setvar "$1" ""; return 0; }
 mkdir -p "${ROOT}/http" "${vm_dir}/.config/os" "${vm_dir}/.iso"
 
 # list is local. It must succeed before any fixture exists.
@@ -478,6 +485,12 @@ cmp -s "${ROOT}/demo-body" "${vm_dir}/.iso/demo.iso" || fail "demo body after re
 os::install demo demoguest >"${ROOT}/demoinst.out"
 grep -q "create -t demo -s 8G -c 2 -m 1G demoguest" "${ROOT}/actions.log" || fail "demo create"
 grep -q "install demoguest demo.iso" "${ROOT}/actions.log" || fail "demo install"
+os::install -c 384 -m 32G -s 128G -b slirp -H 'tcp:127.0.0.1:2222-:22' demo largeguest > "${ROOT}/large.out"
+grep -q 'create -t demo -s 128G -c 384 -m 32G largeguest' "${ROOT}/actions.log" || fail "custom ISO resources lost"
+grep -q '^hostfwd tcp:127.0.0.1:2222-:22$' "${ROOT}/actions.log" || fail "SLIRP rules lost"
+if ( os::install -c 513 demo too-large ) >/dev/null 2>&1; then fail "catalog accepted CPUs beyond the host limit"; fi
+if ( os::install -c 4 demo largeguest ) >/dev/null 2>&1; then fail "catalog silently ignored resource changes for existing guest"; fi
+if ( os::install -b slirp -H 'tcp:127.0.0.1:65536-:22' demo invalid-forward ) >/dev/null 2>&1; then fail "catalog accepted invalid forwarding rule"; fi
 case "$(os::list | awk 'NR>1 {print $1}')" in
     *demo*) ;;
     *) fail "demo missing from list" ;;
@@ -559,6 +572,9 @@ grep -q 'network ip=192.0.2.10/24;gateway4=192.0.2.1' "${ROOT}/actions.log" || f
 grep -q '^datastore fast$' "${ROOT}/actions.log" || fail "datastore override lost"
 if grep -q '^start devbox$' "${ROOT}/actions.log"; then fail "deferred deployment was started"; fi
 if ( os::deploy -k "${ROOT}/key.pub" -n 'ip=192.0.2.10/99' debian badnet ) >/dev/null 2>&1; then fail "invalid deployment network accepted"; fi
+os::deploy -b slirp -H 'tcp:127.0.0.1:2244-:22' -N -k "${ROOT}/key.pub" debian natbox > "${ROOT}/nat.out"
+grep -q '^hostfwd tcp:127.0.0.1:2244-:22$' "${ROOT}/actions.log" || fail "cloud SLIRP forwarding was not passed to guest creation"
+if ( os::deploy -b slirp -H 'tcp:127.0.0.1:2245-:22' -n 'ip=192.0.2.10/24' -k "${ROOT}/key.pub" debian badnat ) >/dev/null 2>&1; then fail "SLIRP accepted a static address outside its subnet"; fi
 
 # FreeBSD release discovery selects BASIC-CLOUDINIT and verifies the xz
 # archive before passing a decompressed private image to creation.

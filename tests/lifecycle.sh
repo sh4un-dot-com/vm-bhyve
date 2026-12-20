@@ -42,6 +42,7 @@ setvar() { eval "$1=\"\$2\""; }
 . "${repo}/lib/vm-cmd"
 . "${repo}/lib/vm-device"
 . "${repo}/lib/vm-run"
+sysctl(){ case "$*" in *hw.vmm.maxcpu*) echo 64 ;; *) return 1 ;; esac; }
 uuidgen() { echo mock-uuid; }
 config::set() { return 0; }
 util::check_bhyve_iommu() { return 0; }

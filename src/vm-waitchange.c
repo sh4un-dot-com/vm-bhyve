@@ -37,6 +37,15 @@ main(int argc, char **argv)
         first++;
     }
 
+    /* An already closed/readable input (including /dev/null) must end
+     * monitoring immediately. FreeBSD's kqueue does not always report
+     * an EOF event for character devices, whereas poll reports them. */
+    if (client) {
+        struct pollfd input = { STDIN_FILENO, POLLIN, 0 };
+        if (poll(&input, 1, 0) > 0)
+            return 2;
+    }
+
 #if defined(__FreeBSD__) || defined(__MidnightBSD__)
     int queue = kqueue();
     int fd;

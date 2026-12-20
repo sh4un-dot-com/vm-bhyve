@@ -6,11 +6,14 @@
 # show configured datastores
 #
 datastore::list(){
-    local _format="%-15s %-11s %-25s %s"
+    local _format="%-15s %-11s %-25s %s\n" _tsv
     local _name _type _dataset _path _spec
+    if [ "$1" = -J ] && [ "$#" -eq 1 ]; then util::json_output datastore::list -T; return $?; fi
+    if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then help::show datastore 1; fi
 
     # headings
-    printf "${_format}\n" "NAME" "TYPE" "PATH" "ZFS DATASET"
+    if [ -n "${_tsv}" ]; then util::tsv_row NAME TYPE PATH ZFS_DATASET
+    else printf "${_format}" "NAME" "TYPE" "PATH" "ZFS DATASET"; fi
 
     # add the default datastore
     _name="default"
@@ -25,18 +28,18 @@ datastore::list(){
         _dataset="-"
     fi
 
-    printf "${_format}\n" "${_name}" "${_type}" "${_path}" "${_dataset}"
+    util::table_row "${_tsv}" "${_format}" "${_name}" "${_type}" "${_path}" "${_dataset}"
 
     for _name in ${VM_DATASTORE_LIST}; do
         [ "${_name}" = "default" ] && continue
 
-        config::core::get "_spec" "path_${_name}"
+        config::core::get "_spec" "path_${_name}" || true
         [ -z "${_spec}" ] && continue
 
         if [ "${_spec%%:*}" = "zfs" ]; then
             _type="zfs"
             _dataset="${_spec#*:}"
-            datastore::__resolve_path "_path" "${_spec}"
+            datastore::__resolve_path "_path" "${_spec}" || true
         elif [ "${_spec%%:*}" = "iso" ]; then
             _type="iso"
             _path="${_spec#*:}"
@@ -51,8 +54,9 @@ datastore::list(){
             _dataset="-"
         fi
 
-        printf "${_format}\n" "${_name}" "${_type}" "${_path}" "${_dataset}"
+        util::table_row "${_tsv}" "${_format}" "${_name}" "${_type}" "${_path}" "${_dataset}"
     done
+    return 0
 }
 
 # 'vm datastore add'

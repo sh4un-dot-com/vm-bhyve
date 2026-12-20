@@ -16,15 +16,17 @@
 # owner locks and dynamic handoff records along with the ppt bindings
 # the loader did not make.
 #
+device::runtime_path(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        printf '%s\n' "${VM_TEST_ROOT}/run"
+    else
+        printf '%s\n' /var/run/vm-bhyve
+    fi
+}
+
 device::rundir(){
     local _d
-
-    if [ -n "${VM_TEST_ROOT}" ]; then
-        _d="${VM_TEST_ROOT}/run"
-    else
-        _d="/var/run/vm-bhyve"
-    fi
-
+    _d=$(device::runtime_path) || return 1
     ( umask 077; mkdir -p "${_d}/owners" "${_d}/handoff" ) || return 1
     echo "${_d}"
 }
@@ -56,13 +58,13 @@ device::key_of(){
 
 device::owner_file(){
     local _dir
-    _dir=$(device::rundir) || return 1
+    _dir=$(device::runtime_path) || return 1
     echo "${_dir}/owners/$(device::key_of "$1")"
 }
 
 device::handoff_file(){
     local _dir
-    _dir=$(device::rundir) || return 1
+    _dir=$(device::runtime_path) || return 1
     echo "${_dir}/handoff/$(device::key_of "$1")"
 }
 

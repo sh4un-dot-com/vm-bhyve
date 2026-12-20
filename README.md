@@ -564,6 +564,66 @@ compressed upstream image is verified and decompressed in a temporary file.
 These entries are available for amd64 and arm64. Both Linux and BSD images
 use the NoCloud seed mechanism. [NoCloud documentation](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html), [FreeBSD VM image releases](https://download.freebsd.org/releases/VM-IMAGES/)
 
+### Larger guests and host capacity
+
+`vm limits` reports the host's logical CPUs, physical RAM and active bhyve
+vCPU ceiling. `vm os install` and `vm os deploy` both accept CPU, memory,
+disk, datastore and storage-preset overrides for new guests. The Plasma
+catalog offers editable resource sizes and 8, 16 and 32 vCPU presets within
+the reported host limit.
+
+```sh
+vm limits -J
+vm os install -c 16 -m 32G -s 256G windows11 winbox
+vm os deploy -c 32 -m 64G -s 512G -k ~/.ssh/id_ed25519.pub debian compute01
+vm create -t linux-workstation workstation
+vm create -t linux-gpu-large gamebox
+vm create -t windows11-large winwork
+```
+
+The installed examples include `linux-workstation` and `freebsd-large`
+(8 vCPUs, 16G RAM, 128G disk), plus `linux-gpu-large`, `windows11-large`
+and `linux-arm64-large` (16 vCPUs, 32G RAM, 256G disk). The GPU template
+uses wired memory and is ready for the device wizard. The Windows 11
+templates present one virtual socket with an automatically derived core
+count (`cpu_cores=auto`), including when `-c` overrides the template.
+On amd64 and arm64, the VMM's actual capacity governs each guest's CPU
+count. Recent FreeBSD releases expose this as `hw.vmm.maxcpu`, which can
+be adjusted as a loader tunable. Profile previews show estimated aggregate
+CPU and RAM use, including the guests that remain running. Wired guests
+require sufficient physical host memory. [bhyve manual](https://man.freebsd.org/cgi/man.cgi?query=bhyve&sektion=8&manpath=FreeBSD+15.2-RELEASE+and+Ports.quarterly)
+
+### Bridge-free networking with SLIRP
+
+On FreeBSD 15.1 and later, install the `libslirp` package to use bhyve's
+SLIRP NAT backend. `vm doctor` and `vm limits` check for the necessary
+helper and library. This backend supplies DHCP and DNS on 10.0.2.0/24
+and is useful on Wi-Fi and other hosts without a virtual switch.
+
+```sh
+pkg install libslirp
+vm os deploy -b slirp -H 'tcp:127.0.0.1:2222-:22' \
+    -k ~/.ssh/id_ed25519.pub debian natbox
+ssh -p 2222 debian@127.0.0.1
+# After natbox has shut down, change its forwarding port.
+vm perf nic -b slirp -H 'tcp:127.0.0.1:2223-:22' natbox 0 virtio-net
+```
+
+Choose a unique host port for each guest. `-H` uses the native
+`proto:hostaddr:hostport-guestaddr:guestport` format. Multiple rules can be
+separated by semicolons. A loopback host address exposes a service locally,
+and an empty host address binds all IPv4 interfaces. Direct guest settings
+are `networkN_backend="slirp"`, `networkN_slirp_open="yes"` and
+`networkN_slirp_hostfwd`. DHCP is the default, and static cloud-init
+addresses on the native SLIRP subnet are supported. The Performance page
+can configure SLIRP on stopped guests and the catalog supports it for new
+guests. Linked guest clones receive fresh MACs and clear existing SLIRP
+port forwards so each clone can be assigned its own endpoints.
+
+The NAT backend performs packet handling in user space. Use virtual
+switch networking for higher-throughput transfers and gaming workloads.
+The SLIRP feature was inspired by the [amutu vm-bhyve fork](https://github.com/amutu/vm-bhyve/commit/d14d02fd0cd39bb5d3ea02b3de132c89337c2184).
+
 ### Vulkan and Proton
 
 Proton and the Vulkan drivers inside a Linux guest are updated by that guest after installation. Steam updates Proton. CachyOS and Arch update packages with `pacman`. Bazzite updates with `rpm-ostree`. `vm os fetch` stores the current installer and checks the checksum published for that file. Run it again when you want a newer install image. The running guest keeps its own packages current after that.
@@ -580,16 +640,19 @@ List commands accept `-T` for escaped TSV with headers or `-J` for a JSON
 array of objects with those same column names. All values are strings,
 including empty values. Examples include `vm list -J -a`, `vm profile list -J`,
 `vm profile plan -J gaming`, `vm device groups -J`, `vm os list -J`,
-`vm snapshot list -J`, `vm jail list -J`, and `vm doctor -J`. Plasma consumes
+`vm snapshot list -J`, `vm jail list -J`, `vm switch list -J`,
+`vm datastore list -J`, `vm limits -J` and `vm doctor -J`. Plasma consumes
 the JSON interface and also accepts TSV. Diagnostics and dry-run reports
 contain status fields such as `ERROR` or `Blocked` for automation to inspect.
 
 Run `make test-shell` for the shell fixtures and native file-lock checks.
 Run `make test-ui` with PySide6 installed for the offscreen desktop checks.
-The CI workflow also runs `make test-freebsd` as root inside its FreeBSD VM.
+The CI workflow also runs `make test-freebsd` as root inside FreeBSD 14.x
+and 15.x amd64 VMs and a FreeBSD 15.x arm64 VM.
 That test creates a disposable file-backed ZFS pool and persistent test jail,
 exercises real snapshots, clones, rollback, full/incremental replication and
-jail discovery, and removes the test resources. Live bhyve and physical PCI
+jail discovery, tests native SLIRP configuration where supported, and
+removes the test resources. Live bhyve and physical PCI
 handoff need virtualization-capable FreeBSD hardware.
 
 ## Day-to-day workspace management
@@ -602,7 +665,8 @@ virtual switches, storage, and required cloud image tools. The Diagnostics
 page runs the same report. `vm profile plan gaming` previews the proposed
 guest and jail transitions, PCI handoffs, estimated vCPU and memory totals,
 snapshots, boot environment and hooks. The Profiles page shows this preview
-before applying a profile.
+before applying a profile. It checks startup firmware, virtual disk paths,
+CPU topology, configured networking and PCI ownership using read-only probes.
 
 ### GPU passthrough wizard
 
@@ -623,7 +687,8 @@ vm profile apply gaming-new
 Creation updates the stopped guest's passthrough settings and writes a new
 profile. Review the preview, any guests in the stop set, and the physical USB
 connections on the selected controller before applying. The Devices page has
-the same wizard and requires an eligible GPU group and stopped guest.
+the same wizard and supports selecting multiple eligible USB controllers
+for one GPU workspace.
 
 ### Guest networking, remote access and Ansible
 
@@ -645,11 +710,19 @@ uses the guest address for SSH, RDP, guest VNC and Moonlight. Install KRDC
 and Konsole (or xterm) for the corresponding connections. Guest-side SSH,
 RDP or VNC services must be running and reachable. [KRDC command-line documentation](https://docs.kde.org/trunk_kf6/en/krdc/krdc/command-line.html)
 
+For running SLIRP guests, `vm list -J -a` reports `SSH_HOST`, `SSH_PORT`,
+`RDP_HOST`, `RDP_PORT`, `VNC_HOST` and `VNC_PORT` when those TCP services
+have explicit forwards. The Connect menu uses those endpoints automatically,
+and a catalog installer can open its graphical console once it is ready.
+
 For Ansible, the installed inventory script accepts `--list` and `--host`.
 Guests with known addresses are grouped under `vm_bhyve` and `tag_<name>`
 (punctuation in tag names becomes underscores). The root CLI can be used
 directly, or the Plasma **More → Export Ansible inventory** action saves a
 static JSON inventory for use from the desktop or another host.
+SLIRP SSH forwards contribute `ansible_host` and `ansible_port` to the
+inventory of running guests. A loopback forward is reachable from the
+FreeBSD host itself.
 
 ```sh
 vm inventory --list

@@ -48,14 +48,14 @@ if awk '/^switch::provision\(\)/,/^}/' lib/vm-switch | grep -v '^[[:space:]]*#' 
 fi
 
 # Do not create a real tap. Report the mac provision was given.
-switch::type() { setvar "$1" "standard"; return 0; }
+switch::type() { [ -n "$2" ] || return 1; setvar "$1" "standard"; return 0; }
 switch::standard::provision() {
     if [ -n "${_mac}" ]; then
         printf 'mac %s\n' "${_mac}" >> "${ROOT}/log"
     else
         printf 'nomac\n' >> "${ROOT}/log"
     fi
-    return 0
+    [ -z "${FAIL_PROVISION}" ]
 }
 
 mkdir -p "${VM_DS_PATH}/${_name}"
@@ -94,5 +94,13 @@ network0_mac=58:9c:fc:aa:bb:cc
 EOF
 provision
 eq "$(cat "${ROOT}/log")" "mac 58:9c:fc:aa:bb:cc" "stored mac"
+
+load_guest << 'EOF'
+network0_type=virtio-net
+network0_device=tap9
+EOF
+provision
+eq "$(cat "${ROOT}/log")" "nomac" "custom TAP without a switch"
+if FAIL_PROVISION=1 provision; then fail "failed TAP setup reported success"; fi
 
 echo "mac: ok"

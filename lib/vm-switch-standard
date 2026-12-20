@@ -57,15 +57,17 @@ switch::standard::show(){
     local _format="$2"
     local _id _vlan _ports _addr _addr6 _mtu _priv
 
-    switch::find "_id" "${_name}"
-    config::core::get "_ports" "ports_${_name}"
-    config::core::get "_vlan" "vlan_${_name}"
-    config::core::get "_addr" "addr_${_name}"
-    config::core::get "_addr6" "addr6_${_name}"
-    config::core::get "_mtu" "mtu_${_name}"
-    config::core::get "_priv" "private_${_name}" "no"
+    switch::find "_id" "${_name}" || true
+    config::core::get "_ports" "ports_${_name}" || true
+    config::core::get "_vlan" "vlan_${_name}" || true
+    config::core::get "_addr" "addr_${_name}" || true
+    config::core::get "_addr6" "addr6_${_name}" || true
+    config::core::get "_mtu" "mtu_${_name}" || true
+    config::core::get "_priv" "private_${_name}" "no" || true
 
-    if [ -n "${_addr}" -a -n "${_addr6}" ]; then
+    if [ -n "${_tsv}" ] && [ -n "${_addr}" ] && [ -n "${_addr6}" ]; then
+      util::table_row "${_tsv}" "${_format}" "${_name}" standard "${_id:--}" "${_addr},${_addr6}" "${_priv}" "${_mtu:--}" "${_vlan:--}" "${_ports:--}"
+    elif [ -n "${_addr}" -a -n "${_addr6}" ]; then
       # if the interface has both IPv4 and IPv6 addresses, print IPv4 first
       printf "${_format}" "${_name}" "standard" "${_id:--}" "${_addr:--}" "${_priv}" "${_mtu:--}" \
         "${_vlan:--}" "${_ports:--}"
@@ -77,7 +79,7 @@ switch::standard::show(){
                 "$(util::pad_spaces "${_priv}")" "$(util::pad_spaces "${_mtu}")" \
                 "$(util::pad_spaces "${_vlan}")" "$(util::pad_spaces "${_ports}")"
     else
-      printf "${_format}" "${_name}" "standard" "${_id:--}" "${_addr:-${_addr6:--}}" "${_priv}" \
+      util::table_row "${_tsv}" "${_format}" "${_name}" "standard" "${_id:--}" "${_addr:-${_addr6:--}}" "${_priv}" \
         "${_mtu:--}" "${_vlan:--}" "${_ports:--}"
     fi
 }
@@ -433,11 +435,11 @@ switch::standard::provision(){
             util::log "guest" "${_name}" "adding ${_tap} -> ${_sid} (${_switch} ${_member_type})"
             if ! ifconfig "${_sid}" "${_member_type}" "${_tap}" >/dev/null 2>&1; then
                 util::log "guest" "${_name}" "failed to add ${_tap} to ${_sid}"
-                [ -z "${_vm_mtu}" ] || return 1
+                return 1
             fi
 
             util::log "guest" "${_name}" "bring up ${_tap} -> ${_sid} (${_switch} ${_member_type})"
-            ifconfig "${_tap}" up >/dev/null 2>&1 || util::log "guest" "${_name}" "failed to bring up ${_tap} in ${_sid}"
+            ifconfig "${_tap}" up >/dev/null 2>&1 || { util::log "guest" "${_name}" "failed to bring up ${_tap} in ${_sid}"; return 1; }
 
             # set private if configured
             switch::is_private "${_switch}" && ifconfig "${_sid}" "private" "${_tap}" >/dev/null 2>&1

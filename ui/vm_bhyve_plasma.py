@@ -151,7 +151,7 @@ _GUEST_ACTIONS = (
 )
 
 
-def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False, ip=False):
+def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False, ip=False, forwards=()):
     """Actions are enabled only for eligible guest states and capabilities."""
     flags = {name: False for name in _GUEST_ACTIONS}
     if not selected:
@@ -169,9 +169,9 @@ def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False, ip=Fa
             "poweroff": running or kind in ("bootloader", "orphaned", "stopping"),
             "console": running or kind == "bootloader",
             "display": bool(vnc) and running,
-            "ssh": bool(ip) and running,
-            "rdp": bool(ip) and running,
-            "guest_vnc": bool(ip) and running,
+            "ssh": (bool(ip) or "ssh" in forwards) and running,
+            "rdp": (bool(ip) or "rdp" in forwards) and running,
+            "guest_vnc": (bool(ip) or "vnc" in forwards) and running,
             "stream": bool(ip) and running,
             "pair": bool(ip) and running,
             "info": True,
@@ -196,6 +196,18 @@ def guest_addresses(value):
         if not ip.is_unspecified and not ip.is_multicast and str(ip) not in addresses:
             addresses.append(str(ip))
     return addresses
+
+
+def forwarded_endpoint(row, protocol):
+    """Validate the host side of a configured guest service forward."""
+    if protocol not in ("ssh", "rdp", "vnc"):
+        return None
+    prefix = protocol.upper()
+    addresses = guest_addresses(row.get(prefix + "_HOST", ""))
+    port = row.get(prefix + "_PORT", "")
+    if len(addresses) == 1 and re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535:
+        return addresses[0], int(port)
+    return None
 
 
 def remote_url(protocol, address, port=None):
@@ -240,7 +252,7 @@ def columns_for(rows, preferred):
 def read_command(args):
     if not args:
         return False
-    if args[0] in ("version", "list", "info", "doctor", "inventory", "watch"):
+    if args[0] in ("version", "list", "info", "doctor", "limits", "inventory", "watch"):
         return True
     if len(args) < 2:
         return False
@@ -252,6 +264,8 @@ def read_command(args):
         "os": ("list", "show", "versions"),
         "snapshot": ("list", "retain") if "-f" not in args else ("list",),
         "jail": ("list", "info"),
+        "switch": ("list",),
+        "datastore": ("list",),
         "perf": ("audit", "plan", "sample", "compare", "storage", "nics", "bases", "jail-limits"),
     }.get(args[0], ())
 

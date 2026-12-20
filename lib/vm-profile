@@ -81,7 +81,7 @@ profile::get(){
 }
 
 profile::active_file(){
-    echo "$(device::rundir)/profile.active"
+    echo "$(device::runtime_path)/profile.active"
 }
 
 profile::mark_active(){
@@ -417,7 +417,7 @@ profile::already_active(){
         fi
         case "${_drv}" in ppt*) ;; *) return 1 ;; esac
     done
-    for _file in "$(device::rundir)/handoff"/*; do
+    for _file in "$(device::runtime_path)/handoff"/*; do
         [ -f "${_file}" ] || continue
         util::contains_word "${_keep}" "$(device::file_get "${_file}" bsf)" || return 1
     done
@@ -451,7 +451,7 @@ profile::read_fields(){
 # Validate the complete plan before stopping a guest or binding devices.
 # Build a per-device owner map from each target guest's actual config.
 profile::validate(){
-    local _g _bsf _entry _fail=0 _file _owner _timeout
+    local _g _bsf _entry _fail=0 _file _owner _timeout _forwards="" _rules _error _network_mode=""
     PROF_DEVICE_MAP=""
     PROF_KEEP=""
 
@@ -485,6 +485,7 @@ profile::validate(){
         fi
     fi
 
+    [ -n "${PROF_STOP}" ] || _network_mode=start
     for _g in ${PROF_START}; do
         if util::contains_word "${PROF_STOP}" "${_g}"; then
             echo "  ! ${_g} is in both start and stop" >&2
@@ -492,6 +493,14 @@ profile::validate(){
         fi
         datastore::get_guest "${_g}" || return 1
         config::load "${VM_DS_PATH}/${_g}/${_g}.conf"
+        if ! profile::guest_started "${_g}" && { ! _error=$(vm::validate_resources 2>&1) || ! _error=$(vm::validate_boot_config "${_g}" 2>&1) || ! _error=$(vm::validate_disks "${_g}" 2>&1) || ! _error=$(vm::validate_networks "${_network_mode}" 2>&1); }; then
+            echo "  ! ${_g}: ${_error}" >&2
+            _fail=1
+        fi
+        case "${VM_CONFIG}" in *_backend=slirp*)
+            _rules=$(slirp::guest_rules) || return 1
+            _forwards="${_forwards} ${_rules}" ;;
+        esac
         device::preflight "${_g}" "${PROF_HANDOFF}" "${PROF_STOP}" "${PROF_CONSOLE}" || _fail=1
         for _bsf in $(device::guest_bsfs); do
             if util::contains_word "${PROF_KEEP}" "${_bsf}"; then
@@ -503,6 +512,10 @@ profile::validate(){
             fi
         done
     done
+
+    if [ -n "${_forwards}" ]; then
+        slirp::normalize_rules "${_forwards}" >/dev/null || _fail=1
+    fi
 
     for _bsf in ${PROF_HANDOFF}; do
         if ! util::contains_word "${PROF_KEEP}" "${_bsf}"; then
@@ -535,7 +548,7 @@ profile::validate(){
 
     # A desktop transition must not detach a device still in use by a
     # guest outside its stop set.
-    for _file in "$(device::rundir)/handoff"/*; do
+    for _file in "$(device::runtime_path)/handoff"/*; do
         [ -f "${_file}" ] || continue
         _bsf=$(device::file_get "${_file}" bsf)
         util::contains_word "${PROF_KEEP}" "${_bsf}" && continue
@@ -588,7 +601,7 @@ profile::plan_row(){
 # apply. No snapshots, hooks, driver changes or guest lifecycle operations.
 profile::plan(){
     local _tsv _name _guest _bsf _owner _state _file _action _cpu _memory _details _rc=0
-    local _requirements="" _available _total _validation
+    local _requirements="" _available _total _validation _max _host_cpus _host_memory _facts _others _resource_state
     if [ "$1" = -J ]; then shift; util::json_output profile::plan -T "$@"; return $?; fi
     if [ "$1" = -T ]; then _tsv=1; shift; fi
     _name="$1"
@@ -602,7 +615,7 @@ profile::plan(){
     _validation=$(cat "${_file}")
     rm -f "${_file}"
     profile::plan_row ACTION TARGET STATE DETAILS
-    if [ "${_rc}" -eq 0 ] && profile::already_active "${_name}"; then
+    if [ "${_rc}" -eq 0 ] && profile::already_active "${_name}" readonly; then
         profile::plan_row Profile "${_name}" Ready "already active; no transition is required"
         return 0
     fi
@@ -631,19 +644,32 @@ profile::plan(){
             profile::plan_row Snapshot "${_guest}" "${_state}" "${_details}"
         fi
     done
-    _total=$(printf '%s' "${_requirements}" | awk 'NF==2 {
-        if($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+[kKmMgGtT]?$/) {unknown=1; next}
+    _host_memory=$(sysctl -n hw.physmem 2>/dev/null) || _host_memory=""
+    _host_cpus=$(sysctl -n hw.ncpu 2>/dev/null) || _host_cpus=""
+    _max=$(util::vcpu_limit) || _max="unknown"
+    _others=""
+    if command -v perf::facts >/dev/null 2>&1; then
+        _facts=$(perf::facts) || _facts=""
+        _others=$(printf '%s\n' "${_facts}" | awk -F '\t' -v targets="${PROF_START} ${PROF_STOP}" '
+            BEGIN {n=split(targets,a," "); for(i=1;i<=n;i++) exclude[a[i]]=1}
+            $2=="Active" && !($1 in exclude) {print $3, $4 "B"}')
+    fi
+    _total=$(printf '%s\n%s\n' "${_requirements}" "${_others}" | awk 'NF==2 {
+        if($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+[bBkKmMgGtT]?$/) {unknown=1; next}
         cpu+=$1; m=$2+0; u=tolower(substr($2,length($2),1))
-        if(u=="k") m/=1024; else if(u=="g") m*=1024; else if(u=="t") m*=1048576
+        if(u=="b") m/=1048576; else if(u=="k") m/=1024; else if(u=="g") m*=1024; else if(u=="t") m*=1048576
         mem+=m
-    } END {printf "%g vCPU, %g MiB memory%s",cpu,mem,unknown?" (plus unparsed requirements)":""}')
-    _available=$(sysctl -n hw.physmem 2>/dev/null | awk '{printf "%.0f MiB host RAM",$1/1048576}') || _available=""
-    profile::plan_row Resources "${_name}" Estimate "${_total}${_available:+; ${_available}}"
+    } END {printf "%g vCPU, %g MiB memory%s",cpu,mem,(unknown?" (plus unparsed requirements)":"")}')
+    _available=$(printf '%s\n' "${_host_memory}" | awk '/^[0-9]+$/ {printf "%.0f MiB host RAM",$1/1048576}')
+    profile::plan_row Resources "${_name}" Estimate "${_total} including guests that will remain running${_available:+; ${_available}}"
+    profile::plan_row Capacity Host Info "${_host_cpus:-unknown} logical CPUs; ${_max} maximum vCPUs per guest"
+    _resource_state=$(printf '%s\n' "${_total}" | awk -v cpu="${_host_cpus}" -v bytes="${_host_memory}" '{if(cpu+0>0 && $1+0>cpu+0) print "CPU overcommit"; if(bytes+0>0 && $3+0>bytes/1048576) print "memory overcommit"}' | tr '\n' ' ')
+    if [ -n "${_resource_state}" ]; then profile::plan_row Capacity Host Warn "${_resource_state% } after transition"; fi
     for _bsf in ${PROF_HANDOFF}; do
         _owner=$(profile::target_owner "${_bsf}") || _owner="?"
         profile::plan_row Handoff "${_bsf}" Pending "$(device::driver_of "${_bsf}" 2>/dev/null || echo unknown) -> ppt for ${_owner}"
     done
-    for _file in "$(device::rundir)/handoff"/*; do
+    for _file in "$(device::runtime_path)/handoff"/*; do
         [ -f "${_file}" ] || continue
         _bsf=$(device::file_get "${_file}" bsf)
         util::contains_word "${PROF_KEEP}" "${_bsf}" && continue

@@ -24,6 +24,20 @@ config::render_settings(){
         END {for(key in value) if(!seen[key]) print value[key]}' "$2" "$1"
 }
 
+# Publish a group of settings together, including quoted strings which
+# contain native network forwarding separators. Keep file permissions.
+config::apply_settings() (
+    local _path="$1" _changes="$2" _staged
+    _staged=$(mktemp "${_path}.XXXXXX") || return 1
+    trap 'rm -f "${_staged}"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cp -p "${_path}" "${_staged}" || return 1
+    config::render_settings "${_path}" - > "${_staged}" << EOF_SETTINGS || return 1
+${_changes}
+EOF_SETTINGS
+    mv -f "${_staged}" "${_path}"
+)
+
 config::load(){
     VM_CONFIG=$(config::read "$1") || VM_CONFIG=""
 }

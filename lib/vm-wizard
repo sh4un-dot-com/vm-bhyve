@@ -54,9 +54,10 @@ EOF
 }
 
 wizard::prepare(){
-    local _name="$1" _guest="$2" _gpu="$3" _usb="$4" _entry _bsf _reason _owner _num=0 _configured _existing
+    local _name="$1" _guest="$2" _gpu="$3" _usb _entry _bsf _reason _owner _num=0 _configured _existing _members
     local DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE
-    [ "$#" -ge 3 ] && [ "$#" -le 4 ] || help::show device 1
+    [ "$#" -ge 3 ] || help::show device 1
+    shift 3
     profile::valid_name "${_name}" && util::check_name "${_guest}" || util::err "invalid profile or guest name"
     WIZ_PROFILE="$(profile::dir)/${_name}.conf"
     [ ! -e "${WIZ_PROFILE}" ] && [ ! -L "${WIZ_PROFILE}" ] || util::err "profile ${_name} already exists"
@@ -77,12 +78,15 @@ wizard::prepare(){
     fi
     _entry=$(device::lookup "${_gpu}") || util::err "unknown GPU ${_gpu}"
     case "$(printf '%s\n' "${_entry}" | awk '{print $4}')" in 0x03*) ;; *) util::err "select a display controller" ;; esac
-    if [ -n "${_usb}" ]; then
+    _members=$(wizard::members "${_gpu}") || return 1
+    for _usb in "$@"; do
+        [ -n "${_usb}" ] || continue
         _entry=$(device::lookup "${_usb}") || util::err "unknown USB controller ${_usb}"
         case "$(printf '%s\n' "${_entry}" | awk '{print $4}')" in 0x0c03*) ;; *) util::err "select a USB controller" ;; esac
-    fi
+        _members="${_members} $(wizard::members "${_usb}")"
+    done
     WIZ_DEVICES=""; WIZ_APPEND=""; WIZ_STOP=""
-    for _bsf in ${_existing} $(wizard::members "${_gpu}") ${_usb:+$(wizard::members "${_usb}")}; do
+    for _bsf in ${_existing} ${_members}; do
         util::contains_word "${WIZ_DEVICES}" "${_bsf}" && continue
         _reason=$(wizard::block_reason "${_bsf}")
         [ -z "${_reason}" ] || util::err "cannot include ${_bsf}: ${_reason}"

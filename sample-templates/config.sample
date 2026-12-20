@@ -62,6 +62,8 @@ cpu_sockets="1"
 
 # cpu_cores
 # the number of cores to create per physical processor
+# auto derives this value from cpu / (cpu_sockets * cpu_threads).
+# With cpu_sockets=1 and cpu_cores=auto, CPU overrides retain a single socket.
 #
 cpu_cores="1"
 
@@ -259,6 +261,14 @@ network0_type="virtio-net"
 #
 network0_switch="public"
 
+# Optional user-mode NAT backend on FreeBSD 15.1+ with net/libslirp.
+# SLIRP provides DHCP/DNS at 10.0.2.0/24 without a host virtual switch.
+# Clear network0_switch, network0_device, network0_name and VLAN settings
+# if choosing SLIRP. Outbound connections are enabled by default.
+# network0_backend="slirp"
+# network0_slirp_open="yes"
+# network0_slirp_hostfwd="tcp:127.0.0.1:2222-:22;tcp:127.0.0.1:33890-:3389"
+
 # Explicit virtio-net MTU (1280-9000). Match the host bridge and path MTU.
 # network0_mtu="1500"
 
@@ -304,6 +314,7 @@ network0_span="no"
 # force the host device 6/0/0 to use slot 2:0 in the guest
 #
 # passthru0="6/0/0=2:0"
+# For an explicit bus, use BUS:SLOT:FUNC, e.g. passthru0="6/0/0=1:2:0".
 #
 # Please note that in order to stop the bhyve host from attaching to the device,
 # there are some steps required to reserve the device in /boot/loader.conf.

@@ -22,20 +22,32 @@ jobs:
       - name: Offscreen Plasma tests
         run: make test-ui PYTHON_TEST="$RUNNER_TEMP/vm-bhyve-qt/bin/python"
 
-  lint_manpages:
+  freebsd-native:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release: "14"
+            arch: x86_64
+          - release: "15"
+            arch: x86_64
+          - release: "15"
+            arch: aarch64
 
     steps:
       - name: checkout sources
         uses: actions/checkout@v6
 
-      - name: lint manpages
+      - name: Native tests and staged installation
         uses: vmactions/freebsd-vm@v1
         with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
           prepare: |
-            pkg install -y bash tmux qemu-tools
+            pkg install -y bash tmux doas qemu-tools libslirp
             # workaround: mandoc convers only base system
-            cp /usr/local/share/man/man1/tmux.1.gz /usr/share/man/man1/
+            cp "$(man -w tmux)" "$(man -w doas)" /usr/share/man/man1/
             makewhatis /usr/share/man
 
           run: |
@@ -44,11 +56,15 @@ jobs:
             make test-freebsd
             stage=$(mktemp -d)
             trap 'rm -rf "$stage"' EXIT
-            make install DESTDIR="$stage" PREFIX=/opt/vm-bhyve
+            make install-core DESTDIR="$stage" PREFIX=/opt/vm-bhyve
+            test ! -e "$stage/opt/vm-bhyve/libexec/vm-bhyve-plasma-helper"
+            make install-ui DESTDIR="$stage" PREFIX=/opt/vm-bhyve
             grep -F '/opt/vm-bhyve/lib/vm-bhyve' "$stage/opt/vm-bhyve/sbin/vm"
             test -x "$stage/opt/vm-bhyve/lib/vm-bhyve/vm-lockfd"
             test -x "$stage/opt/vm-bhyve/lib/vm-bhyve/vm-waitchange"
             test -x "$stage/opt/vm-bhyve/sbin/vm-bhyve-inventory"
+            test -r "$stage/opt/vm-bhyve/lib/vm-bhyve/vm-slirp"
+            test -r "$stage/opt/vm-bhyve/share/examples/vm-bhyve/windows11-large.conf"
             test -x "$stage/opt/vm-bhyve/libexec/vm-bhyve-plasma-helper"
             test "$(readlink "$stage/opt/vm-bhyve/man/man8/vm-bhyve.8.gz")" = vm.8.gz
             if grep -F "$stage" "$stage/opt/vm-bhyve/sbin/vm"; then exit 1; fi

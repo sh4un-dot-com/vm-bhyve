@@ -5,7 +5,7 @@
 CMD_VALID_LIST="init,switch,datastore,image,get,set,list,create,destroy,rename,install,start,stop,restart"
 CMD_VALID_LIST="${CMD_VALID_LIST},add,reset,poweroff,startall,stopall,console,iso,img,configure,passthru,_run"
 CMD_VALID_LIST="${CMD_VALID_LIST},info,clone,snapshot,rollback,migrate,version,usage,edit"
-CMD_VALID_LIST="${CMD_VALID_LIST},device,profile,os,doctor,inventory,jail,backup,perf,watch"
+CMD_VALID_LIST="${CMD_VALID_LIST},device,profile,os,doctor,limits,inventory,jail,backup,perf,watch"
 CMD_VALID_LIST="${CMD_VALID_LIST},suspend,suspendall,discard,help,tags"
 
 # cmd: vm ...
@@ -28,6 +28,18 @@ cmd::parse_info(){
     case "${_cmd}" in
         version) util::version && exit ;;
         doctor) shift; doctor::run "$@"; exit $? ;;
+        limits) shift; util::limits "$@"; exit $? ;;
+        profile)
+            if [ "$2" = plan ]; then
+                # A dry run is useful even before vmm has been loaded.
+                zfs::init
+                [ -d "${vm_dir}" ] || util::err "vm_dir is unavailable; see vm doctor"
+                config::core::load_readonly
+                datastore::load
+                shift 2
+                profile::plan "$@"
+                exit $?
+            fi ;;
         perf) case "$2" in audit|jail-limits|jail-limit) shift; perf::dispatch "$@"; exit $? ;; esac ;;
         jail) shift; jail::dispatch "$@"; exit $? ;;
         usage)   util::usage ;;
@@ -139,7 +151,7 @@ cmd::parse_switch(){
 
     case "${_cmd}" in
         create)  switch::create "$@" ;;
-        list)    switch::list ;;
+        list)    switch::list "$@" ;;
         destroy) switch::remove "$@" ;;
         add)     switch::add_member "$@" ;;
         remove)  switch::remove_member "$@" ;;
@@ -169,7 +181,7 @@ cmd::parse_datastore(){
     shift
 
     case "${_cmd}" in
-        list)   datastore::list ;;
+        list)   datastore::list "$@" ;;
         add)    datastore::add "$@" ;;
         remove) datastore::remove "$@" ;;
         iso)    datastore::iso "$@" ;;

@@ -58,22 +58,54 @@ network::guest_addresses(){
     case "${_run}" in Running*) ;; *) return 0 ;; esac
 
     _found=$(printf '%s\n%s\n%s\n' "${VM_CONFIG}" '--neighbors--' "${VM_NEIGHBORS}" | awk '
-        $0=="--neighbors--" {neighbors=1; next}
+        $0=="--neighbors--" {for(id in nicmac) if(!(id in slirp)) macs[nicmac[id]]=1; neighbors=1; next}
+        !neighbors && /^network[0-9]+_backend=slirp$/ {id=$0; sub(/_backend=.*/,"",id); slirp[id]=1; next}
         !neighbors && /^network[0-9]+_mac=/ {
+            id=$0; sub(/_mac=.*/,"",id)
             sub(/^[^=]*=/,""); n=split(tolower($0),a,":"); if(n!=6) next
             mac=""; for(i=1;i<=n;i++) mac=mac (i==1?"":":") (length(a[i])==1?"0":"") a[i]
-            macs[mac]=1; next
+            nicmac[id]=mac; next
         }
         neighbors && NF==3 && ($1 in macs) && !seen[$2]++ {
-            printf "%s%s",found++?",":"",$2; sources[$3]=1
+            printf "%s%s",(found++?",":""),$2; sources[$3]=1
         }
-        END { if(found) printf "\n%s",sources["lease"]?(sources["neighbor"]?"neighbor cache/DHCP lease":"DHCP lease"):"neighbor cache" }
+        END { if(found) printf "\n%s",(sources["lease"]?(sources["neighbor"]?"neighbor cache/DHCP lease":"DHCP lease"):"neighbor cache") }
     ')
     if [ -n "${_found}" ]; then
         VM_GUEST_IP="${_found%%$'\n'*}"
         VM_GUEST_IP_SOURCE="${_found#*$'\n'}"
     else
         VM_GUEST_IP="-"
+    fi
+    return 0
+}
+
+# The addresses inside SLIRP are private to each VM. Advertise the host
+# side of explicit TCP service forwards for locally running guests. Other
+# connection types (including Moonlight) continue to use routed addresses.
+network::guest_endpoints(){
+    local _rules _service _address _port
+    VM_GUEST_SSH_HOST="-"; VM_GUEST_SSH_PORT="-"
+    VM_GUEST_RDP_HOST="-"; VM_GUEST_RDP_PORT="-"
+    VM_GUEST_VNC_HOST="-"; VM_GUEST_VNC_PORT="-"
+    case "$1" in Running*) ;; *) return 0 ;; esac
+    case "${VM_CONFIG}" in *_backend=slirp*) ;; *) return 0 ;; esac
+    _rules=$(slirp::guest_rules) || return 0
+    _rules=$(slirp::normalize_rules "${_rules}" 2>/dev/null) || return 0
+    while read -r _service _address _port; do
+        case "${_service}" in
+            22) VM_GUEST_SSH_HOST="${_address}"; VM_GUEST_SSH_PORT="${_port}" ;;
+            3389) VM_GUEST_RDP_HOST="${_address}"; VM_GUEST_RDP_PORT="${_port}" ;;
+            5900) VM_GUEST_VNC_HOST="${_address}"; VM_GUEST_VNC_PORT="${_port}" ;;
+        esac
+    done << EOF_ENDPOINTS
+$(printf '%s\n' "${_rules}" | awk -F ';' '{for(i=1;i<=NF;i++) {
+    if(split($i,a,/[:-]/)!=5 || a[1]!="tcp" || a[5]!~/^(22|3389|5900)$/ || seen[a[5]]++) continue
+    print a[5],(a[2]==""||a[2]=="0.0.0.0"?"127.0.0.1":a[2]),a[3]
+}}')
+EOF_ENDPOINTS
+    if [ "${VM_GUEST_IP}" = - ] && [ "${VM_GUEST_SSH_HOST}${VM_GUEST_RDP_HOST}${VM_GUEST_VNC_HOST}" != '---' ]; then
+        VM_GUEST_IP_SOURCE="SLIRP forwarding"
     fi
     return 0
 }

@@ -4,7 +4,7 @@
 set -eo pipefail
 cd "$(dirname "$0")/.."
 setvar() { eval "$1=\"\$2\""; }
-for lib in util config cmd datastore core run device profile zfs jail network-info backup doctor; do . "./lib/vm-${lib}"; done
+for lib in util config cmd datastore core run device profile zfs jail network-info backup doctor slirp; do . "./lib/vm-${lib}"; done
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 VM_TEST_ROOT="${fixture}"
@@ -97,8 +97,14 @@ cp "${vm_dir}/guest/guest.conf" "${vm_dir}/.templates/default.conf"
 kldstat(){ return 1; }
 util::check_bhyve_iommu(){ return 1; }
 sysctl(){ case "$*" in *hw.physmem*) echo 8589934592 ;; *net.link.tap.up_on_open*) echo 1 ;; *) return 1 ;; esac; }
+switch::id(){ return 1; }
+vm::firmware_path(){ printf '%s\n' "${fixture}/firmware.fd"; }
+touch "${fixture}/firmware.fd"
 report=$(doctor::run -J)
 case "${report}" in *'"CHECK":"IOMMU","STATUS":"WARN"'*) ;; *) fail "doctor did not report missing IOMMU" ;; esac
 case "${report}" in *'"CHECK":"Datastore","STATUS":"OK"'*) ;; *) fail "doctor missed usable datastore" ;; esac
 case "${report}" in *'"CHECK":"Guest guest","STATUS":"OK"'*) ;; *) fail "doctor missed guest configuration" ;; esac
+rm "${fixture}/firmware.fd"
+report=$(doctor::run -J)
+case "${report}" in *'"CHECK":"Guest guest","STATUS":"WARN","DETAILS":"missing firmware'*) ;; *) fail "doctor missed missing guest firmware" ;; esac
 echo "workspace-features: ok"

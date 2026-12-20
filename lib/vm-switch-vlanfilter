@@ -67,18 +67,20 @@ switch::vlanfilter::show(){
     local _format="$2"
     local _id _ports _addr _addr6 _mtu _priv _tagged _untagged _vlans
 
-    switch::find "_id" "${_name}"
-    config::core::get "_ports" "ports_${_name}"
-    config::core::get "_addr" "addr_${_name}"
-    config::core::get "_addr6" "addr6_${_name}"
-    config::core::get "_mtu" "mtu_${_name}"
-    config::core::get "_priv" "private_${_name}" "no"
-    config::core::get "_tagged" "vlanfilter_tagged_${_name}" "1-4094"
-    config::core::get "_untagged" "vlanfilter_untagged_${_name}"
+    switch::find "_id" "${_name}" || true
+    config::core::get "_ports" "ports_${_name}" || true
+    config::core::get "_addr" "addr_${_name}" || true
+    config::core::get "_addr6" "addr6_${_name}" || true
+    config::core::get "_mtu" "mtu_${_name}" || true
+    config::core::get "_priv" "private_${_name}" "no" || true
+    config::core::get "_tagged" "vlanfilter_tagged_${_name}" "1-4094" || true
+    config::core::get "_untagged" "vlanfilter_untagged_${_name}" || true
 
     _vlans="${_tagged}"
 
-    if [ -n "${_addr}" -a -n "${_addr6}" ]; then
+    if [ -n "${_tsv}" ] && [ -n "${_addr}" ] && [ -n "${_addr6}" ]; then
+      util::table_row "${_tsv}" "${_format}" "${_name}" vlanfilter "${_id:--}" "${_addr},${_addr6}" "${_priv}" "${_mtu:--}" "${_vlans:--}" "${_ports:--}"
+    elif [ -n "${_addr}" -a -n "${_addr6}" ]; then
       # if the interface has both IPv4 and IPv6 addresses, print IPv4 first
       printf "${_format}" "${_name}" "vlanfilter" "${_id:--}" "${_addr:--}" "${_priv}" "${_mtu:--}" \
         "${_vlans:--}" "${_ports:--}"
@@ -90,7 +92,7 @@ switch::vlanfilter::show(){
                 "$(util::pad_spaces "${_priv}")" "$(util::pad_spaces "${_mtu}")" \
                 "$(util::pad_spaces "${_vlans}")" "$(util::pad_spaces "${_ports}")"
     else
-      printf "${_format}" "${_name}" "vlanfilter" "${_id:--}" "${_addr:-${_addr6:--}}" "${_priv}" \
+      util::table_row "${_tsv}" "${_format}" "${_name}" "vlanfilter" "${_id:--}" "${_addr:-${_addr6:--}}" "${_priv}" \
         "${_mtu:--}" "${_vlans:--}" "${_ports:--}"
     fi
 }
@@ -434,7 +436,7 @@ switch::vlanfilter::provision(){
             util::log "guest" "${_name}" "adding ${_tap} -> ${_sid} (${_switch} ${_member_type})"
             if ! ifconfig "${_sid}" "${_member_type}" "${_tap}" >/dev/null 2>&1; then
                 util::log "guest" "${_name}" "failed to add ${_tap} to ${_sid}"
-                [ -z "${_vm_mtu}" ] || return 1
+                return 1
             fi
 
             # vlan access list only apply bridge members, not span ports
