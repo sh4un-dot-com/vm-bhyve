@@ -48,7 +48,7 @@ make test-docs
 
 The native integration suite requires root on a FreeBSD test host and the appropriate tools (`bash`, `tmux`, `doas`, `qemu-tools` and `libslirp` where supported). It creates a disposable file-backed pool and persistent test jail and tears them down on exit. The backup exercise uses local SSH stand-ins around genuine ZFS send/receive, and the cloud import uses a controlled verified fixture image. Run it on an isolated FreeBSD system.
 
-The [GitHub Actions workflow](../.github/workflows/ci.yml) runs portable shell, Qt and documentation checks and native test jobs for FreeBSD 14 and 15 amd64 and FreeBSD 15 arm64. The FreeBSD jobs also lint the man page and check staged core/UI installations. Use workflow results for the actual build status of a revision.
+The [GitHub Actions workflow](../.github/workflows/ci.yml) runs portable shell, Qt and documentation checks and native test jobs for FreeBSD 14 and 15 amd64 and FreeBSD 15 arm64. The FreeBSD jobs also lint the man page and check staged core/UI installations. The amd64 jobs perform full mdoc style and cross-reference linting. The arm64 job checks warnings and errors because its installed base manual omits the amd64-specific vmm(4) and bhyveload(8) references. Use workflow results for the actual build status of a revision.
 
 ### Hardware validation
 

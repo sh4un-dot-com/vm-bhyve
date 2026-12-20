@@ -58,7 +58,13 @@ jobs:
             makewhatis /usr/share/man
 
           run: |
-            mandoc -Tlint ./vm.8
+            # arm64 omits the amd64-only vmm(4) and bhyveload(8) pages.
+            # Keep full style and cross-reference checking on amd64,
+            # while requiring clean syntax and warnings on arm64.
+            case "$(uname -m)" in
+              arm64|aarch64) mandoc -Tlint -W warning ./vm.8 ;;
+              *) mandoc -Tlint ./vm.8 ;;
+            esac
             make test-shell
             make test-freebsd
             stage=$(mktemp -d)
