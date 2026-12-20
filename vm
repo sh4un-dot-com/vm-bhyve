@@ -27,5 +27,6 @@ fi
 . "${LIB}/vm-zfs"
 . "${LIB}/vm-device"
 . "${LIB}/vm-profile"
+. "${LIB}/vm-os"
 
 . "${LIB}/vm-base"

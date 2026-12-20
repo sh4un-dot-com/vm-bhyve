@@ -24,6 +24,8 @@ install:
 
 	$(MKDIR) -p $(LIBDIR)
 	$(INSTALL) lib/* $(LIBDIR)/
+	$(MKDIR) -p $(LIBDIR)/os
+	$(INSTALL) os/* $(LIBDIR)/os/
 
 	$(MKDIR) -p $(EXAMPLESDIR)
 	$(INSTALL) sample-templates/* $(EXAMPLESDIR)/

@@ -250,6 +250,7 @@ Snapshot Operations
 Image Management
   iso           List stored ISOs or download one
   img           List stored VM images or download one
+  os            List operating systems and fetch the current install image
 EOT
     exit 1
 }

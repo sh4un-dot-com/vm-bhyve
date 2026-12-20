@@ -17,6 +17,7 @@ Some of the main features include:
 * Multiple datastores
 * VNC graphics & tmux support (1.1+ only. See wiki for instructions)
 * PCI group checks, exclusive device ownership, and workspace profiles
+* Guest install catalog with the current image for CachyOS, Arch, Fedora, Bazzite, Tails, Windows 11, and openSUSE
 * Dependency free[[*](#optional-dependencies)]
 
 ### Optional dependencies
@@ -380,6 +381,35 @@ Sample profiles are `desktop`, `work`, `dev`, `gaming`, and `clean`. They are co
 
 The gaming guest's picture comes from the GPU's own outputs. `display_hook` in the profile is a shell command for a monitor input switch. A whole USB controller in `handoff` is the low-latency path for a Quest headset, a gamepad, or a joystick. bhyve does not pass through a single USB device, and it does not provide the shared-memory device Looking Glass needs.
 
+## Guest operating systems
+
+`vm os` lists install images for CachyOS, Arch Linux, Fedora Workstation, Bazzite, Bazzite with NVIDIA drivers, Tails, Windows 11, openSUSE Tumbleweed, and openSUSE Leap. `vm os list` stays on this machine. `vm os versions` asks each project for the current image. `vm os fetch <name>` downloads it into the ISO store and checks the published checksum. `vm os install <name> [guest]` creates the guest when it is missing and boots the installer. `vm os menu` is the same set of choices in `bsddialog` or `dialog` when one of those is installed and the output is a terminal.
+
+```
+vm os
+vm os versions
+vm os fetch cachyos
+vm os install cachyos cachyos
+```
+
+Windows 11 is on the list as the version named on Microsoft's download page. Microsoft creates the download link in the browser, so `vm os fetch windows11` prints that page and waits for the x64 ISO to be saved as `$vm_dir/.iso/windows11.iso`. The installer asks for TPM 2.0 and Secure Boot, which this tool does not provide.
+
+Tails is fetched from the official feed. A Tails guest is visible to the host. The amnesic path is a USB stick.
+
+A file at `$vm_dir/.config/os/<name>.conf` replaces settings for that name. A new file there is another operating system. The built-in catalog is read on each run, so a later vm-bhyve update can change an upstream address. The override file keeps only the keys you set.
+
+```
+name=My image
+summary=A local install ISO
+resolver=static
+iso_url=https://mirror.example/my.iso
+sum_url=https://mirror.example/my.iso.sha256
+version=1
+disk=40G
+cpu=2
+memory=4G
+```
+
 ## Autocomplete
 
 If you are using the default csh/tcsh shell built into FreeBSD, running the following command should allow
@@ -391,7 +421,8 @@ To make the autocomplete features available permanently, add the following to yo
 logout/login, or run `source ~/.cshrc` to cause the `.cshrc` file to be reloaded.
 
     complete vm \
-     'p@1@(list create install start stop console configure reset poweroff destroy clone snapshot rollback add switch iso device profile)@' \
+     'p@1@(list create install start stop console configure reset poweroff destroy clone snapshot rollback add switch iso device profile os)@' \
+     'n@os@(list versions latest show fetch install menu)@' \
      'n@create@n@' \
      'n@list@n@' \
      'n@iso@n@' \

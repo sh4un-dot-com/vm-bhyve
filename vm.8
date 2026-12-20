@@ -185,6 +185,25 @@
 .Nm
 .Cm profile status
 .Nm
+.Cm os
+.Op Cm list
+.Nm
+.Cm os Cm versions
+.Nm
+.Cm os Cm latest
+.Nm
+.Cm os Cm show
+.Ar name
+.Nm
+.Cm os Cm fetch
+.Ar name
+.Nm
+.Cm os Cm install
+.Ar name
+.Op Ar guest
+.Nm
+.Cm os Cm menu
+.Nm
 .Cm clone
 .Ar name[@snapshot]
 .Ar new-name
@@ -1201,6 +1220,48 @@ It is not a frame-copying display path.
 Low-latency input is a whole USB controller in the handoff list.
 Per-device USB passthrough, a virtio HID fast path, Looking Glass, and a
 mediated GPU are not provided by this tool.
+.It Cm os Op Cm list
+.It Cm os Cm versions
+.It Cm os Cm latest
+.It Cm os Cm show Ar name
+.It Cm os Cm fetch Ar name
+.It Cm os Cm install Ar name Op Ar guest
+.It Cm os Cm menu
+List guest operating systems, ask each upstream for the current image,
+and download it into the ISO store.
+.Cm list
+does not use the network.
+.Cm versions
+and
+.Cm latest
+print the current version.
+.Cm fetch
+downloads the image and checks the published checksum.
+.Cm install
+creates the guest when it does not exist and then boots the installer.
+.Cm menu
+uses
+.Nm bsddialog
+or
+.Nm dialog
+when one of them is installed and standard output is a terminal.
+.Pp
+The catalog is installed with the libraries. A file
+.Pa $vm_dir/.config/os/ Ns Ar name Ns Pa .conf
+replaces individual settings. A new file there adds an operating system.
+Set
+.Sy resolver Ns = Ns Sy static
+and
+.Sy iso_url
+for an image that is only a direct address. The built-in catalog is read
+on each run, so an update of this tool can change an upstream address.
+The override file keeps the keys you set.
+.Pp
+Windows 11 is listed with the version named on Microsoft's download page.
+The image is saved by hand. This tool does not request the short-lived
+download link. The installer asks for TPM 2.0 and Secure Boot, which
+bhyve does not provide here.
+Tails in a guest is visible to the host. The amnesic path is a USB stick.
 .It Cm clone Ar name[@snapshot] Ar new-name
 Create a clone of the virtual machine
 .Pa name ,

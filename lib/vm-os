@@ -1,0 +1,1058 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 vm-bhyve contributors
+#
+# Catalog of guest operating systems. `vm os` lists them, asks the
+# upstream for the current image, and can download it into the ISO
+# store. Entries ship in ${LIB}/os/*.conf. A file of the same name in
+# ${vm_dir}/.config/os/ replaces individual settings, and a new file
+# there adds an operating system.
+
+# Directory of the shipped catalog.
+#
+os::builtin_dir(){
+    if [ -n "${VM_OS_DIR}" ]; then
+        printf '%s\n' "${VM_OS_DIR}"
+        return 0
+    fi
+
+    if [ -n "${LIB}" ] && [ -d "${LIB}/os" ]; then
+        printf '%s\n' "${LIB}/os"
+        return 0
+    fi
+
+    echo "operating system catalog is not installed" >&2
+    return 1
+}
+
+os::user_dir(){
+    [ -n "${vm_dir}" ] || return 1
+    printf '%s\n' "${vm_dir}/.config/os"
+}
+
+os::user_file(){
+    local _dir
+
+    _dir=$(os::user_dir) || return 1
+    printf '%s\n' "${_dir}/${1}.conf"
+}
+
+# Drop values left by the previous entry.
+#
+os::clear(){
+    OS_ID=
+    OS_NAME=
+    OS_SUMMARY=
+    OS_TEMPLATE=
+    OS_DISK=
+    OS_CPU=
+    OS_MEMORY=
+    OS_RESOLVER=
+    OS_INDEX_URL=
+    OS_ISO_URL=
+    OS_SUM_URL=
+    OS_SUM_KIND=
+    OS_VERSION_HINT=
+    OS_PAGE_URL=
+    OS_VARIANT=
+    OS_ARCH=
+    OS_NOTES=
+    OS_VERSION=
+    OS_FILE=
+    OS_SHA=
+    OS_URL=
+    OS_MANUAL=
+}
+
+# Read one catalog file. Keys already set are replaced when the file
+# contains them, so a user file can override a single url.
+#
+os::read_file(){
+    local _file="$1"
+    local _line _key _val
+
+    [ -f "${_file}" ] || return 1
+
+    while IFS= read -r _line || [ -n "${_line}" ]; do
+        case "${_line}" in
+            ''|\#*) continue ;;
+        esac
+
+        _key="${_line%%=*}"
+        _val="${_line#*=}"
+        case "${_val}" in
+            \"*)
+                _val="${_val#\"}"
+                _val="${_val%\"}"
+                ;;
+        esac
+
+        case "${_key}" in
+            id)        OS_ID="${_val}" ;;
+            name)      OS_NAME="${_val}" ;;
+            summary)   OS_SUMMARY="${_val}" ;;
+            template)  OS_TEMPLATE="${_val}" ;;
+            disk)      OS_DISK="${_val}" ;;
+            cpu)       OS_CPU="${_val}" ;;
+            memory)    OS_MEMORY="${_val}" ;;
+            resolver)  OS_RESOLVER="${_val}" ;;
+            index_url) OS_INDEX_URL="${_val}" ;;
+            iso_url)   OS_ISO_URL="${_val}" ;;
+            sum_url)   OS_SUM_URL="${_val}" ;;
+            sum_kind)  OS_SUM_KIND="${_val}" ;;
+            version)   OS_VERSION_HINT="${_val}" ;;
+            page_url)  OS_PAGE_URL="${_val}" ;;
+            variant)   OS_VARIANT="${_val}" ;;
+            arch)      OS_ARCH="${_val}" ;;
+            notes)     OS_NOTES="${_val}" ;;
+        esac
+    done < "${_file}"
+    return 0
+}
+
+# Load one entry. The filename is the name used on the command line.
+#
+os::load(){
+    local _id="$1"
+    local _dir _file
+
+    [ -n "${_id}" ] || return 1
+    os::clear
+    OS_ID="${_id}"
+
+    _dir=$(os::builtin_dir) || return 1
+    _file="${_dir}/${_id}.conf"
+    if [ -f "${_file}" ]; then
+        os::read_file "${_file}" || return 1
+    fi
+
+    _file=$(os::user_file "${_id}" 2>/dev/null) || _file=""
+    if [ -n "${_file}" ] && [ -f "${_file}" ]; then
+        os::read_file "${_file}" || return 1
+    fi
+
+    if [ -z "${OS_RESOLVER}" ] && [ -z "${OS_NAME}" ]; then
+        return 1
+    fi
+
+    OS_ID="${_id}"
+    : "${OS_TEMPLATE:=${_id}}"
+    : "${OS_DISK:=40G}"
+    : "${OS_CPU:=2}"
+    : "${OS_MEMORY:=4G}"
+    : "${OS_RESOLVER:=static}"
+    : "${OS_NAME:=${_id}}"
+    : "${OS_VARIANT:=Workstation}"
+    : "${OS_ARCH:=x86_64}"
+    return 0
+}
+
+# Names in the order they should be offered, then any extra files.
+#
+os::ids(){
+    local _dir _udir _id _file _seen=" "
+
+    _dir=$(os::builtin_dir) || return 1
+    _udir=$(os::user_dir 2>/dev/null) || _udir=""
+
+    for _id in cachyos arch fedora bazzite bazzite-nvidia tails windows11 opensuse opensuse-leap; do
+        if [ -f "${_dir}/${_id}.conf" ] || { [ -n "${_udir}" ] && [ -f "${_udir}/${_id}.conf" ]; }; then
+            printf '%s\n' "${_id}"
+            _seen="${_seen}${_id} "
+        fi
+    done
+
+    for _file in "${_dir}"/*.conf ${_udir:+"${_udir}"/*.conf}; do
+        [ -f "${_file}" ] || continue
+        _id=$(basename "${_file}" .conf)
+        case "${_seen}" in
+            *" ${_id} "*) continue ;;
+        esac
+        printf '%s\n' "${_id}"
+        _seen="${_seen}${_id} "
+    done
+    return 0
+}
+
+os::http_key(){
+    printf '%s' "$1" | sed 's/[^A-Za-z0-9._-]/_/g'
+}
+
+os::fetch_tool(){
+    if which fetch >/dev/null 2>&1; then
+        echo fetch
+        return 0
+    fi
+    if which curl >/dev/null 2>&1; then
+        echo curl
+        return 0
+    fi
+    if which wget >/dev/null 2>&1; then
+        echo wget
+        return 0
+    fi
+
+    echo "need fetch, curl, or wget to download an image" >&2
+    return 1
+}
+
+# Save the body of a url. Tests place the body at $VM_TEST_ROOT/http/<key>.
+#
+os::http_get(){
+    local _url="$1"
+    local _out="$2"
+    local _key _src _tool
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        _key=$(os::http_key "${_url}")
+        _src="${VM_TEST_ROOT}/http/${_key}"
+        if [ ! -f "${_src}" ]; then
+            echo "no fixture for ${_url}" >&2
+            return 1
+        fi
+        cp "${_src}" "${_out}"
+        return 0
+    fi
+
+    _tool=$(os::fetch_tool) || return 1
+    case "${_tool}" in
+        fetch) fetch -a -o "${_out}" "${_url}" ;;
+        curl)  curl -fsSL --retry 2 -o "${_out}" "${_url}" ;;
+        wget)  wget -q -O "${_out}" "${_url}" ;;
+    esac
+}
+
+os::expand(){
+    printf '%s\n' "$1" | sed "s/%v/${2}/g"
+}
+
+# First checksum and the preferred filename in a sha256 or sha512 file.
+# A versioned name is kept in preference to a generic alias.
+#
+os::read_sum(){
+    local _file="$1"
+    local _line _word _hash="" _name=""
+
+    while IFS= read -r _line || [ -n "${_line}" ]; do
+        # shellcheck disable=SC2086
+        set -- ${_line}
+        for _word in "$@"; do
+            _word=${_word#\*}
+            case "${_word}" in
+                *[!0-9A-Fa-f]*)
+                    case "${_word}" in
+                        *.iso|*.img)
+                            if [ -z "${_name}" ]; then
+                                _name="${_word}"
+                            elif echo "${_word}" | grep -q '[0-9]' && \
+                                 ! echo "${_name}" | grep -q '[0-9]'; then
+                                _name="${_word}"
+                            fi
+                            ;;
+                    esac
+                    ;;
+                *)
+                    if [ -z "${_hash}" ] && { [ "${#_word}" -eq 64 ] || [ "${#_word}" -eq 128 ]; }; then
+                        _hash=$(printf '%s' "${_word}" | tr 'A-F' 'a-f')
+                    fi
+                    ;;
+            esac
+        done
+    done < "${_file}"
+
+    [ -n "${_hash}" ] || return 1
+    printf '%s\n%s\n' "${_hash}" "${_name}"
+    return 0
+}
+
+# Fill OS_SHA, and OS_FILE when the checksum names a versioned image.
+#
+os::attach_sum(){
+    local _body _parsed _hash _name
+
+    [ -n "${OS_SUM_URL}" ] || return 1
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_SUM_URL}" "${_body}"; then
+        rm -f "${_body}"
+        echo "no checksum at ${OS_SUM_URL}" >&2
+        return 1
+    fi
+
+    if ! _parsed=$(os::read_sum "${_body}"); then
+        rm -f "${_body}"
+        echo "could not read a checksum at ${OS_SUM_URL}" >&2
+        return 1
+    fi
+    rm -f "${_body}"
+
+    _hash=$(printf '%s\n' "${_parsed}" | sed -n '1p')
+    _name=$(printf '%s\n' "${_parsed}" | sed -n '2p')
+    OS_SHA="${_hash}"
+
+    if [ -n "${_name}" ]; then
+        case "${_name}" in
+            *[0-9]*) OS_FILE="${_name}" ;;
+            *) [ -z "${OS_FILE}" ] && OS_FILE="${_name}" ;;
+        esac
+    fi
+
+    case "${#_hash}" in
+        128) : "${OS_SUM_KIND:=sha512}" ;;
+        *)   : "${OS_SUM_KIND:=sha256}" ;;
+    esac
+    return 0
+}
+
+os::resolve_arch(){
+    local _ver
+
+    OS_URL="${OS_ISO_URL}"
+    OS_FILE=$(basename "${OS_URL}")
+    os::attach_sum || return 1
+
+    _ver=$(printf '%s\n' "${OS_FILE}" | sed -n 's/^archlinux-\([0-9][0-9.]*\)-x86_64\.iso$/\1/p')
+    [ -n "${_ver}" ] || return 1
+    OS_VERSION="${_ver}"
+    return 0
+}
+
+os::resolve_cachyos(){
+    local _body _ver
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+
+    _ver=$(grep -oE 'href="[0-9]{6}/"' "${_body}" | sed 's/[^0-9]//g' | sort -n | tail -n 1)
+    rm -f "${_body}"
+    if [ -z "${_ver}" ]; then
+        echo "could not find a CachyOS release at ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    OS_VERSION="${_ver}"
+    OS_URL=$(os::expand "${OS_ISO_URL}" "${_ver}")
+    OS_SUM_URL=$(os::expand "${OS_SUM_URL}" "${_ver}")
+    OS_FILE=$(basename "${OS_URL}")
+    os::attach_sum || echo "  * ${_ver} has no checksum file; the download will not be verified" >&2
+    return 0
+}
+
+os::resolve_fedora(){
+    local _body _picked
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+
+    # One JSON object per line. releases.json is pretty-printed and has
+    # no braces inside string values.
+    _picked=$(tr '\n' ' ' < "${_body}" | sed 's/},/}\n/g' | awk \
+        -v wantarch="${OS_ARCH}" -v wantvar="${OS_VARIANT}" '
+        function val(key,    k, p, rest, q) {
+            k = "\"" key "\": \""
+            p = index($0, k)
+            if (p == 0) return ""
+            rest = substr($0, p + length(k))
+            q = index(rest, "\"")
+            if (q == 0) return ""
+            return substr(rest, 1, q - 1)
+        }
+        BEGIN { best = -1 }
+        {
+            ver = val("version")
+            arch = val("arch")
+            link = val("link")
+            variant = val("variant")
+            sha = val("sha256")
+            if (arch != wantarch) next
+            if (variant != wantvar) next
+            if (link !~ /\.iso$/) next
+            if (link ~ /\/test\//) next
+            n = ver
+            sub(/[^0-9].*/, "", n)
+            n = n + 0
+            if (n == 0) next
+            score = n * 10
+            if (ver ~ /Beta|Rawhide|Alpha/) score = score - 1
+            if (link ~ /Live/) score = score + 1
+            if (score > best) {
+                best = score
+                bver = ver
+                blink = link
+                bsha = sha
+            }
+        }
+        END {
+            if (best < 0) exit 1
+            printf "%s\n%s\n%s\n", bver, blink, bsha
+        }
+    ') || _picked=""
+    rm -f "${_body}"
+
+    if [ -z "${_picked}" ]; then
+        echo "no ${OS_VARIANT} ${OS_ARCH} ISO in ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    OS_VERSION=$(printf '%s\n' "${_picked}" | sed -n '1p')
+    OS_URL=$(printf '%s\n' "${_picked}" | sed -n '2p')
+    OS_SHA=$(printf '%s\n' "${_picked}" | sed -n '3p' | tr 'A-F' 'a-f')
+    OS_FILE=$(basename "${OS_URL}")
+    OS_SUM_KIND=sha256
+    return 0
+}
+
+os::resolve_bazzite(){
+    OS_URL="${OS_ISO_URL}"
+    OS_FILE=$(basename "${OS_URL}")
+    OS_VERSION="${OS_VERSION_HINT:-stable}"
+    os::attach_sum || echo "  * no checksum for ${OS_FILE}; the download will not be verified" >&2
+    return 0
+}
+
+os::resolve_tails(){
+    local _body _flat _url _sha _ver
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+
+    _flat=$(tr '\n' ' ' < "${_body}")
+    rm -f "${_body}"
+
+    _ver=$(printf '%s\n' "${_flat}" | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p')
+    _url=$(printf '%s\n' "${_flat}" | grep -oE 'https://[^" ]+\.iso' | sed -n '1p') || _url=""
+    _sha=$(printf '%s\n' "${_flat}" | sed -n 's/.*"sha256": *"\([0-9a-fA-F]*\)".*"url": *"\([^"]*\.iso\)".*/\1/p')
+
+    if [ -z "${_ver}" ] || [ -z "${_url}" ]; then
+        echo "could not read the Tails release feed ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    OS_VERSION="${_ver}"
+    OS_URL="${_url}"
+    OS_FILE=$(basename "${_url}")
+    OS_SHA=$(printf '%s' "${_sha}" | tr 'A-F' 'a-f')
+    OS_SUM_KIND=sha256
+    return 0
+}
+
+os::resolve_opensuse(){
+    local _ver
+
+    OS_URL="${OS_ISO_URL}"
+    OS_FILE=$(basename "${OS_URL}")
+    os::attach_sum || return 1
+
+    _ver=$(printf '%s\n' "${OS_FILE}" | sed -n 's/.*Snapshot\([0-9][0-9]*\).*/\1/p')
+    if [ -z "${_ver}" ]; then
+        OS_VERSION="${OS_VERSION_HINT:-current}"
+    else
+        OS_VERSION="${_ver}"
+    fi
+    return 0
+}
+
+# Turn a root-relative or page-relative href into an absolute URL.
+#
+os::abs_url(){
+    local _base="$1"
+    local _rel="$2"
+    local _origin
+
+    case "${_rel}" in
+        http://*|https://*)
+            printf '%s\n' "${_rel}"
+            return 0
+            ;;
+    esac
+
+    case "${_rel}" in
+        /*)
+            _origin=$(printf '%s\n' "${_base}" | sed -n 's|^\(https\{0,1\}://[^/]*\).*|\1|p')
+            printf '%s%s\n' "${_origin}" "${_rel}"
+            ;;
+        *)
+            printf '%s\n' "${_base%/}/${_rel}"
+            ;;
+    esac
+}
+
+# First href in a saved page whose text matches the given extended pattern
+# at the end of the URL. Prints nothing when the page has no such link.
+#
+os::href_ending(){
+    local _file="$1"
+    local _pat="$2"
+
+    grep -oE 'href="[^"]+"' "${_file}" 2>/dev/null | sed 's/^href="//; s/"$//' | \
+        grep -E "${_pat}"'$' | sed -n '1p' || true
+}
+
+# Newest leap/X.Y/ directory linked from the Leap index.
+#
+os::leap_release_url(){
+    local _file="$1"
+    local _base="$2"
+    local _list _href _ver _maj _min
+    local _best="" _best_maj=-1 _best_min=-1
+
+    _list=$(mktemp) || return 1
+    grep -oE 'href="[^"]+"' "${_file}" 2>/dev/null | sed 's/^href="//; s/"$//' | \
+        grep -E 'leap/[0-9][0-9]*\.[0-9][0-9]*/' > "${_list}" || true
+
+    while IFS= read -r _href || [ -n "${_href}" ]; do
+        _ver=$(printf '%s\n' "${_href}" | sed -n 's|.*leap/\([0-9][0-9]*\)\.\([0-9][0-9]*\)/.*|\1 \2|p')
+        [ -n "${_ver}" ] || continue
+        _maj="${_ver%% *}"
+        _min="${_ver#* }"
+        if [ "${_maj}" -gt "${_best_maj}" ] || \
+           { [ "${_maj}" -eq "${_best_maj}" ] && [ "${_min}" -gt "${_best_min}" ]; }; then
+            _best_maj="${_maj}"
+            _best_min="${_min}"
+            _best="${_href}"
+        fi
+    done < "${_list}"
+    rm -f "${_list}"
+
+    [ -n "${_best}" ] || return 1
+    os::abs_url "${_base}" "${_best}"
+    return 0
+}
+
+os::resolve_leap(){
+    local _body _url _ver _page
+
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+
+    # The index links to /leap/X.Y/. The ISO href is on that release page.
+    # A mirror that lists the ISO directly is accepted as well.
+    _url=$(os::href_ending "${_body}" 'offline-installer-x86_64\.install\.iso')
+    if [ -z "${_url}" ]; then
+        _page=$(os::leap_release_url "${_body}" "${OS_INDEX_URL}") || _page=""
+        rm -f "${_body}"
+        if [ -z "${_page}" ]; then
+            echo "could not find a Leap release at ${OS_INDEX_URL}" >&2
+            return 1
+        fi
+        _body=$(mktemp) || return 1
+        if ! os::http_get "${_page}" "${_body}"; then
+            rm -f "${_body}"
+            echo "could not read the Leap release page ${_page}" >&2
+            return 1
+        fi
+        _url=$(os::href_ending "${_body}" 'offline-installer-x86_64\.install\.iso')
+    fi
+    rm -f "${_body}"
+
+    if [ -z "${_url}" ]; then
+        echo "could not find a Leap x86_64 offline ISO at ${OS_INDEX_URL}" >&2
+        return 1
+    fi
+
+    OS_URL=$(os::abs_url "${OS_INDEX_URL}" "${_url}")
+    OS_FILE=$(basename "${OS_URL}")
+    _ver=$(printf '%s\n' "${OS_FILE}" | sed -n 's/.*Leap-\([0-9.][0-9.]*\)-.*/\1/p')
+    OS_VERSION="${_ver:-leap}"
+    OS_SUM_URL="${OS_URL}.sha512"
+    OS_SUM_KIND=sha512
+    os::attach_sum || echo "  * no checksum for ${OS_FILE}; the download will not be verified" >&2
+    return 0
+}
+
+os::resolve_static(){
+    [ -n "${OS_ISO_URL}" ] || {
+        echo "${OS_ID} has no iso_url" >&2
+        return 1
+    }
+
+    OS_URL="${OS_ISO_URL}"
+    OS_FILE=$(basename "${OS_URL}")
+    OS_VERSION="${OS_VERSION_HINT:-unspecified}"
+    if [ -n "${OS_SUM_URL}" ]; then
+        os::attach_sum || echo "  * no checksum for ${OS_FILE}; the download will not be verified" >&2
+    fi
+    return 0
+}
+
+os::resolve_windows(){
+    local _have
+
+    OS_MANUAL=1
+    OS_VERSION="${OS_VERSION_HINT:-11}"
+    OS_URL="${OS_PAGE_URL}"
+    _have=$(os::windows_file 2>/dev/null) || _have=""
+    if [ -n "${_have}" ]; then
+        OS_FILE=$(basename "${_have}")
+    fi
+    return 0
+}
+
+# Fill OS_VERSION, OS_URL, OS_FILE, and OS_SHA from the loaded entry.
+#
+os::resolve_loaded(){
+    case "${OS_RESOLVER}" in
+        arch)      os::resolve_arch ;;
+        cachyos)   os::resolve_cachyos ;;
+        fedora)    os::resolve_fedora ;;
+        bazzite)   os::resolve_bazzite ;;
+        tails)     os::resolve_tails ;;
+        opensuse)  os::resolve_opensuse ;;
+        leap)      os::resolve_leap ;;
+        windows11) os::resolve_windows ;;
+        static)    os::resolve_static ;;
+        *)
+            echo "unknown resolver '${OS_RESOLVER}' for ${OS_ID}" >&2
+            return 1
+            ;;
+    esac
+}
+
+os::iso_dir(){
+    if [ -z "${vm_dir}" ]; then
+        echo "vm_dir is not set" >&2
+        return 1
+    fi
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        mkdir -p "${vm_dir}/.iso"
+        printf '%s\n' "${vm_dir}/.iso"
+        return 0
+    fi
+
+    datastore::get_iso default || return 1
+    mkdir -p "${VM_DS_PATH}"
+    printf '%s\n' "${VM_DS_PATH}"
+}
+
+# Newest Windows ISO the user has already saved, if there is one.
+#
+os::windows_file(){
+    local _dir _best
+
+    _dir=$(os::iso_dir) || return 1
+    _best=$(find "${_dir}" -maxdepth 1 -type f \
+        \( -iname 'windows11*.iso' -o -iname 'win11*.iso' \) \
+        -exec ls -1t {} + 2>/dev/null | sed -n '1p')
+    [ -n "${_best}" ] && [ -f "${_best}" ] || return 1
+    printf '%s\n' "${_best}"
+}
+
+os::windows_instructions(){
+    local _dir _have
+
+    _dir=$(os::iso_dir) || _dir="${vm_dir}/.iso"
+    _have=$(os::windows_file 2>/dev/null) || _have=""
+
+    cat << EOF
+Windows 11 ${OS_VERSION} is a multi-edition ISO from Microsoft.
+The download link is created in the browser and expires. This tool does not request one.
+
+  ${OS_URL}
+
+Choose the x64 multi-edition ISO and save it as:
+
+  ${_dir}/windows11.iso
+
+Then run:  vm os install windows11 <guest>
+
+The installer asks for TPM 2.0 and Secure Boot. bhyve does not provide those here, so setup can stop before it copies files. The guest boots the ISO you saved.
+EOF
+
+    if [ -n "${_have}" ]; then
+        echo ""
+        echo "An image is already stored at ${_have}"
+    fi
+}
+
+os::hash_file(){
+    local _kind="$1"
+    local _file="$2"
+
+    case "${_kind}" in
+        sha512)
+            if which sha512 >/dev/null 2>&1; then
+                sha512 -q "${_file}"
+            elif which sha512sum >/dev/null 2>&1; then
+                sha512sum "${_file}" | awk '{print $1}'
+            else
+                echo "sha512 is not available" >&2
+                return 1
+            fi
+            ;;
+        *)
+            if which sha256 >/dev/null 2>&1; then
+                sha256 -q "${_file}"
+            elif which sha256sum >/dev/null 2>&1; then
+                sha256sum "${_file}" | awk '{print $1}'
+            else
+                echo "sha256 is not available" >&2
+                return 1
+            fi
+            ;;
+    esac
+}
+
+# Download the image described by the loaded, resolved entry.
+#
+os::download(){
+    local _dir _dest _got _want
+
+    if [ "${OS_MANUAL}" = "1" ]; then
+        os::windows_instructions
+        if os::windows_file >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
+    fi
+
+    [ -n "${OS_URL}" ] && [ -n "${OS_FILE}" ] || return 1
+    _dir=$(os::iso_dir) || return 1
+    _dest="${_dir}/${OS_FILE}"
+
+    if [ -f "${_dest}" ] && [ -n "${OS_SHA}" ]; then
+        _got=$(os::hash_file "${OS_SUM_KIND:-sha256}" "${_dest}") || return 1
+        _got=$(printf '%s' "${_got}" | tr 'A-F' 'a-f')
+        _want=$(printf '%s' "${OS_SHA}" | tr 'A-F' 'a-f')
+        if [ "${_got}" = "${_want}" ]; then
+            echo "${OS_NAME} ${OS_VERSION} is already stored at ${_dest}"
+            return 0
+        fi
+        echo "Replacing ${_dest}; it does not match the ${OS_VERSION} checksum"
+        rm -f "${_dest}"
+    elif [ -f "${_dest}" ]; then
+        echo "Keeping ${_dest}; no checksum was published for ${OS_VERSION}"
+        return 0
+    fi
+
+    echo "Fetching ${OS_NAME} ${OS_VERSION}"
+    echo "  ${OS_URL}"
+    echo "  -> ${_dest}"
+    os::http_get "${OS_URL}" "${_dest}" || {
+        rm -f "${_dest}"
+        echo "download failed: ${OS_URL}" >&2
+        return 1
+    }
+
+    if [ -z "${OS_SHA}" ]; then
+        echo "Stored ${_dest} without a checksum"
+        return 0
+    fi
+
+    _got=$(os::hash_file "${OS_SUM_KIND:-sha256}" "${_dest}") || {
+        rm -f "${_dest}"
+        return 1
+    }
+    _got=$(printf '%s' "${_got}" | tr 'A-F' 'a-f')
+    _want=$(printf '%s' "${OS_SHA}" | tr 'A-F' 'a-f')
+    if [ "${_got}" != "${_want}" ]; then
+        rm -f "${_dest}"
+        echo "checksum mismatch for ${_dest}" >&2
+        echo "  expected ${_want}" >&2
+        echo "  got      ${_got}" >&2
+        return 1
+    fi
+
+    echo "Verified ${_dest}"
+    return 0
+}
+
+os::guest_exists(){
+    local _name="$1"
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        [ -e "${VM_TEST_ROOT}/guests/${_name}" ]
+        return $?
+    fi
+
+    datastore::get_guest "${_name}" >/dev/null 2>&1
+}
+
+os::create_guest(){
+    local _guest="$1"
+
+    echo "Creating ${_guest} from template ${OS_TEMPLATE} (${OS_DISK}, ${OS_CPU} cpu, ${OS_MEMORY})"
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        mkdir -p "${VM_TEST_ROOT}"
+        echo "create -t ${OS_TEMPLATE} -s ${OS_DISK} -c ${OS_CPU} -m ${OS_MEMORY} ${_guest}" \
+            >> "${VM_TEST_ROOT}/actions.log"
+        mkdir -p "${VM_TEST_ROOT}/guests"
+        touch "${VM_TEST_ROOT}/guests/${_guest}"
+        return 0
+    fi
+
+    # core::create exits the process. A subshell keeps that exit local.
+    (
+        OPTIND=1
+        core::create -t "${OS_TEMPLATE}" -s "${OS_DISK}" -c "${OS_CPU}" -m "${OS_MEMORY}" "${_guest}"
+    )
+}
+
+os::boot_install(){
+    local _guest="$1"
+    local _iso="$2"
+
+    echo "Starting ${_guest} from ${_iso}"
+
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        echo "install ${_guest} ${_iso}" >> "${VM_TEST_ROOT}/actions.log"
+        return 0
+    fi
+
+    OPTIND=1
+    core::install "${_guest}" "${_iso}"
+}
+
+os::list(){
+    local _id
+
+    printf '%-18s %-18s %-8s %s\n' "NAME" "TEMPLATE" "DISK" "DESCRIPTION"
+    for _id in $(os::ids); do
+        os::load "${_id}" || continue
+        printf '%-18s %-18s %-8s %s\n' \
+            "${_id}" "${OS_TEMPLATE}" "${OS_DISK}" "${OS_SUMMARY:--}"
+    done
+    return 0
+}
+
+os::versions(){
+    local _id _ver
+
+    printf '%-18s %s\n' "NAME" "LATEST"
+    for _id in $(os::ids); do
+        if os::load "${_id}" && os::resolve_loaded; then
+            _ver="${OS_VERSION}"
+        else
+            _ver="unavailable"
+        fi
+        printf '%-18s %s\n' "${_id}" "${_ver}"
+    done
+    return 0
+}
+
+os::show(){
+    local _id="$1"
+    local _user
+
+    os::load "${_id}" || util::err "no operating system named ${_id}"
+    if ! os::resolve_loaded; then
+        OS_VERSION="unavailable"
+    fi
+
+    echo "${OS_ID}"
+    echo "  ${OS_NAME}"
+    [ -n "${OS_SUMMARY}" ] && echo "  ${OS_SUMMARY}"
+    echo "  latest:   ${OS_VERSION:-unknown}"
+    [ -n "${OS_FILE}" ] && echo "  file:     ${OS_FILE}"
+    [ -n "${OS_URL}" ] && echo "  url:      ${OS_URL}"
+    if [ -n "${OS_SHA}" ]; then
+        echo "  ${OS_SUM_KIND:-sha256}:  ${OS_SHA}"
+    fi
+    echo "  template: ${OS_TEMPLATE}    disk: ${OS_DISK}    cpu: ${OS_CPU}    memory: ${OS_MEMORY}"
+    [ -n "${OS_NOTES}" ] && echo "  ${OS_NOTES}"
+
+    _user=$(os::user_file "${_id}" 2>/dev/null) || _user=""
+    if [ -n "${_user}" ]; then
+        echo "  override: ${_user}"
+    fi
+    return 0
+}
+
+os::fetch(){
+    local _id="$1"
+
+    [ -n "${_id}" ] || help::show "os" 1
+    os::load "${_id}" || util::err "no operating system named ${_id}"
+    os::resolve_loaded || return 1
+    os::download
+}
+
+os::install(){
+    local _id="$1"
+    local _guest="$2"
+    local _iso
+
+    [ -n "${_id}" ] || help::show "os" 1
+    os::load "${_id}" || util::err "no operating system named ${_id}"
+    : "${_guest:=${_id}}"
+
+    util::check_name "${_guest}" || util::err "invalid virtual machine name - ${_guest}"
+    os::resolve_loaded || return 1
+    os::download || return 1
+
+    if [ "${OS_MANUAL}" = "1" ]; then
+        _iso=$(os::windows_file) || return 1
+        _iso=$(basename "${_iso}")
+    else
+        _iso="${OS_FILE}"
+    fi
+
+    if os::guest_exists "${_guest}"; then
+        echo "Guest ${_guest} already exists"
+    else
+        os::create_guest "${_guest}" || return 1
+    fi
+
+    os::boot_install "${_guest}" "${_iso}"
+}
+
+os::plain(){
+    os::list
+    cat << EOF
+
+  vm os show <name>        print the latest version, checksum, and address
+  vm os fetch <name>       download that image into the ISO store
+  vm os install <name> [guest]
+                           create the guest when it does not exist, then boot the installer
+  vm os versions           ask every upstream for its current version
+  vm os menu               the same choices in a dialog
+
+A file at ${vm_dir}/.config/os/<name>.conf replaces settings for that name.
+A new file there is an extra operating system. Set resolver=static and iso_url
+to add one that is only a direct image address.
+EOF
+}
+
+os::dialog_tool(){
+    if which bsddialog >/dev/null 2>&1; then
+        echo bsddialog
+        return 0
+    fi
+    if which dialog >/dev/null 2>&1; then
+        echo dialog
+        return 0
+    fi
+    return 1
+}
+
+# Dialog programs print the chosen tag when --stdout is set.
+#
+os::ui(){
+    local _tool
+
+    _tool=$(os::dialog_tool) || return 1
+    "${_tool}" --stdout "$@"
+}
+
+os::ui_msg(){
+    local _tool
+
+    _tool=$(os::dialog_tool) || {
+        printf '%s\n' "$1"
+        return 0
+    }
+    "${_tool}" --msgbox "$1" 22 78
+}
+
+os::ui_yes(){
+    local _tool
+
+    _tool=$(os::dialog_tool) || return 1
+    "${_tool}" --yesno "$1" 10 72
+}
+
+os::ui_input(){
+    local _tool _ans
+
+    _tool=$(os::dialog_tool) || return 1
+    _ans=$("${_tool}" --stdout --inputbox "$1" 8 62 "$2") || return 1
+    printf '%s\n' "${_ans}"
+}
+
+os::menu(){
+    local _id _choice _action _guest _text _tool
+
+    _tool=$(os::dialog_tool) || {
+        echo "No bsddialog or dialog on this host. The text list is below." >&2
+        os::plain
+        return 0
+    }
+
+    if [ ! -t 1 ]; then
+        os::plain
+        return 0
+    fi
+
+    set -- --menu "Operating systems" 22 78 12
+    for _id in $(os::ids); do
+        os::load "${_id}" || continue
+        set -- "$@" "${_id}" "${OS_SUMMARY:-${OS_NAME}}"
+    done
+
+    _choice=$(os::ui "$@") || return 0
+    [ -n "${_choice}" ] || return 0
+    os::load "${_choice}" || return 1
+
+    set -- --menu "${OS_NAME}" 16 72 4 \
+        show "Show the latest version and checksum" \
+        fetch "Download the latest image" \
+        install "Create a guest and start the installer"
+    _action=$(os::ui "$@") || return 0
+
+    case "${_action}" in
+        show)
+            _text=$(os::show "${_choice}")
+            os::ui_msg "${_text}"
+            ;;
+        fetch)
+            if ! os::resolve_loaded; then
+                os::ui_msg "Could not find the latest ${OS_NAME}."
+                return 1
+            fi
+            if [ "${OS_MANUAL}" = "1" ]; then
+                _text=$(os::windows_instructions)
+                os::ui_msg "${_text}"
+                os::windows_file >/dev/null 2>&1
+                return $?
+            fi
+            os::ui_yes "Download ${OS_FILE} (${OS_VERSION})?" || return 0
+            os::download
+            ;;
+        install)
+            _guest=$(os::ui_input "Name for the new guest" "${_choice}") || return 0
+            [ -n "${_guest}" ] || return 0
+            os::install "${_choice}" "${_guest}"
+            ;;
+    esac
+}
+
+# 'vm os ...'
+#
+os::dispatch(){
+    local _cmd
+
+    if [ -z "$1" ]; then
+        if os::dialog_tool >/dev/null 2>&1 && [ -t 1 ]; then
+            os::menu
+        else
+            os::plain
+        fi
+        return 0
+    fi
+
+    cmd::find "_cmd" "$1" "list,versions,latest,show,fetch,install,menu,help" || help::show "os" 1
+    shift
+
+    case "${_cmd}" in
+        list)     os::list ;;
+        versions|latest)
+                  os::versions ;;
+        show)     os::show "$@" ;;
+        fetch)    os::fetch "$@" ;;
+        install)  os::install "$@" ;;
+        menu)     os::menu ;;
+        help)     help::show "os" ;;
+    esac
+}

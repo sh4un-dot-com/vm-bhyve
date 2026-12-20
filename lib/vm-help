@@ -431,6 +431,36 @@ Options:
 
 #### Image Management
 
+_hs_os="
+Usage:
+    vm os
+    vm os list
+    vm os versions
+    vm os latest
+    vm os show <name>
+    vm os fetch <name>
+    vm os install <name> [guest]
+    vm os menu
+
+list      names, templates, and disk sizes; no network
+versions  current version from each upstream
+latest    alias of versions
+show      version, checksum, and download address
+fetch     download the image into the ISO store
+install   create the guest when it does not exist, then boot the installer
+menu      the same choices in bsddialog or dialog
+
+Windows 11 is saved by hand from the Microsoft page. This tool does not
+request the short-lived link. Tails in a guest is visible to the host;
+the amnesic path is a USB stick.
+
+Settings in \$vm_dir/.config/os/<name>.conf replace the built-in values.
+A new file there adds an operating system. Use resolver=static and
+iso_url for a direct image address.
+"
+
+#------------------------------------------------------------------------------
+
 _hs_iso="
 Usage:
     vm iso [-46] [-d datastore] [url]
