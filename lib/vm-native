@@ -382,6 +382,19 @@ native::resource_conflict(){
         $2 in seen && ($1 == "w" || seen[$2] == "w") { print $2; exit }'
 }
 
+# Stage outside the scanned guest/resource directories. Lock-free readers
+# and recovery scans see only fully published records, even after a crash.
+native::publish_record(){
+    local _file="$1" _temp
+    shift
+    _temp=$(mktemp "$(device::common_root)/.record.XXXXXX") || return 1
+    if printf '%s\n' "$@" > "${_temp}" && mv -f "${_temp}" "${_file}"; then
+        return 0
+    fi
+    rm -f "${_temp}"
+    return 1
+}
+
 native::reserve_resources_locked(){
     local _resources="$1" _root _record _other _conflict _helper
     _root=$(device::common_root)
@@ -409,7 +422,7 @@ native::reserve_resources_locked(){
         _conflict=$(native::resource_conflict "${_resources}" "${_other}")
         [ -z "${_conflict}" ] || { echo "${_conflict} is reserved by ${_record##*/}" >&2; return 1; }
     done
-    util::write_record "$(native::resource_file "${_name}")" "${_resources}"
+    native::publish_record "$(native::resource_file "${_name}")" "${_resources}"
 }
 
 native::usb_config(){
@@ -543,7 +556,7 @@ native::claim_guest_locked(){
         # vm::confirm_stopped has checked the previous worker and VMM.
         native::release_usb "${_name}" && native::remove_view "${_name}" || return 1
     fi
-    util::write_record "${_file}" "vm=${_name}" "manager=vm-bhyve" "pid=$$" "start=$(util::process_start $$)" "config=${_config}"
+    native::publish_record "${_file}" "vm=${_name}" "manager=vm-bhyve" "pid=$$" "start=$(util::process_start $$)" "config=${_config}"
 }
 
 native::release_guest_locked(){

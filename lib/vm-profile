@@ -230,6 +230,14 @@ profile::jail_start(){
     jail::operate start "${_jail}"
 }
 
+# Check sleep while holding the same registry lock as the sleep hook.
+profile::awake(){
+    [ ! -e "$(device::common_root)/sleep.guard" ] || {
+        echo "  ! host sleep transaction is active" >&2
+        return 1
+    }
+}
+
 # Serialize user-initiated lifecycle operations and profile transitions.
 # Background workers close descriptor 9, and take the separate PCI lock
 # during claims and cleanup.
@@ -241,6 +249,7 @@ profile::guard(){
             echo "  ! another VM lifecycle operation or profile transition is in progress" >&2
             exit 1
         }
+        device::locked profile::awake || exit 1
         "$@"
     ) 9>>"${_dir}/profile.lock"
 }

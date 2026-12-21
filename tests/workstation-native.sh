@@ -153,6 +153,7 @@ printf 'gaming\n' > "${common}/guests/gaming/active/vm"
 if device::locked native::claim_guest_locked gaming 2>/dev/null; then exit 1; fi
 rm -rf "${common}/guests/gaming"
 touch "${common}/sleep.guard"
+if profile::guard true 2>/dev/null; then exit 1; fi
 if device::locked native::claim_guest_locked gaming 2>/dev/null; then exit 1; fi
 rm "${common}/sleep.guard"
 device::locked native::claim_guest_locked gaming
