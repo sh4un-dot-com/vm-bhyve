@@ -27,6 +27,7 @@ native::feature(){
     case "$1" in
         modern-virtio) native::has pci.B.S.F.modern && native::has pci.B.S.F.num_queues && native::has pci.B.S.F.rx_direct ;;
         block-queues) native::has pci.B.S.F.num_queues && native::has pci.B.S.F.io_threads ;;
+        network-queues) native::has pci.B.S.F.modern && native::has pci.B.S.F.queues ;;
         direct-rx) native::has pci.B.S.F.rx_direct ;;
         memory-admission) native::has memory.host_reserve ;;
         balloon) native::pci_device virtio-balloon && native::has pci.B.S.F.balloon_size &&
@@ -54,7 +55,7 @@ native::features(){
     if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then return 1; fi
     native::schema
     util::table_row "${_tsv}" '%-24s %s\n' FEATURE AVAILABLE
-    for _feature in modern-virtio block-queues direct-rx memory-admission balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
+    for _feature in modern-virtio block-queues network-queues direct-rx memory-admission balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
         _available=No
         native::feature "${_feature}" && _available=Yes
         util::table_row "${_tsv}" '%-24s %s\n' "${_feature}" "${_available}"
@@ -181,17 +182,35 @@ native::disk_settings(){
     fi
 }
 
-native::rx_setting(){
-    local _backend
+native::network_settings(){
+    local _backend _cpu
+    config::get _pairs "network$1_queues" "" || true
+    if [ "${_pairs}" = auto ]; then
+        _pairs=""
+        if [ "$2" = virtio-net ] && native::modern && native::feature network-queues; then
+            config::get _cpu cpu 1 || true
+            _pairs=$(util::cpu_count "${_cpu}") || _pairs=1
+            [ "${_pairs}" -le 8 ] || _pairs=8
+        fi
+    fi
+    case "${_pairs}" in
+        ""|1) _pairs="" ;;
+        *)
+            if [ "$2" != virtio-net ] || ! util::positive_integer "${_pairs}" 16; then
+                echo "network${1}_queues requires virtio-net and 1 to 16 queue pairs" >&2
+                return 1
+            fi
+            native::require network-queues || return 1 ;;
+    esac
     config::get _rx "network$1_rx_direct" no || true
     if [ "${_rx}" = auto ]; then
         config::get _backend "network$1_backend" tap || true
-        if [ "${_backend}" = tap ] && native::feature direct-rx; then _rx=yes; else _rx=no; fi
+        if [ -z "${_pairs}" ] && [ "${_backend}" = tap ] && native::feature direct-rx; then _rx=yes; else _rx=no; fi
     fi
 }
 
 native::validate(){
-    local _loader _n=0 _type _queues _threads _rx _backend _bytes _option _bus _address _vendor _product _serial _memory _ppt
+    local _loader _n=0 _type _queues _threads _rx _pairs _backend _bytes _option _bus _address _vendor _product _serial _memory _ppt
     native::settings
     case "${NATIVE_DISPLAY}" in
         off) ;;
@@ -278,7 +297,7 @@ native::validate(){
     done
     _n=0
     while config::get _type "network${_n}_type" && [ -n "${_type}" ]; do
-        native::rx_setting "${_n}"
+        native::network_settings "${_n}" "${_type}" || return 1
         if [ "${_rx}" = yes ]; then
             config::get _backend "network${_n}_backend" tap || true
             [ "${_type}" = virtio-net ] && [ "${_backend}" = tap ] && native::require direct-rx || {
@@ -362,10 +381,13 @@ native::disk_options(){
 }
 
 native::network_options(){
-    local _rx
+    local _rx _pairs
     [ "${_emulation}" = virtio-net ] || return 0
-    native::modern && _devices="${_devices},modern=true"
-    native::rx_setting "${_num}"
+    native::network_settings "${_num}" "${_emulation}" || return 1
+    if native::modern || [ -n "${_pairs}" ]; then
+        _devices="${_devices},modern=true"
+    fi
+    [ -z "${_pairs}" ] || _devices="${_devices},queues=${_pairs}"
     [ "${_rx}" != yes ] || _devices="${_devices},rx_direct=true"
     return 0
 }

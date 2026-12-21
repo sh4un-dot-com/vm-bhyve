@@ -115,7 +115,8 @@ On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/fre
 | --- | --- |
 | `virtio_modern=auto` | Modern VirtIO PCI transport when supported |
 | `disk0_queues=auto`, `disk0_io_threads=auto` | Choose up to eight block queues and workers from the guest vCPU count |
-| `network0_rx_direct=auto` | Direct receive into guest buffers on a supported TAP backend |
+| `network0_queues=auto` | Opt into up to eight VirtIO network queue pairs based on the vCPU count when modern transport and multiqueue are available. A fixed count from 2 to 16 requires a capable host and enables modern transport. |
+| `network0_rx_direct=auto` | Direct receive into guest buffers on a supported single-queue TAP backend. Multiple active queue pairs use buffered TAP reads for receive steering. |
 | `io_affinity=0-1` | Place bhyve I/O workers on reserved host CPUs |
 | `perf_reserve_memory=2G` | Carry the actual guest, shared-region and GPU allocations into host memory admission |
 | `cache_warm=256M` | Opt-in bounded working-set learning and ARC warming before launch |

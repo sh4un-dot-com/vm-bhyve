@@ -37,6 +37,7 @@ schema='config.dump
 config.validate
 pci.B.S.F.modern
 pci.B.S.F.num_queues
+pci.B.S.F.queues
 pci.B.S.F.io_threads
 pci.B.S.F.rx_direct
 memory.host_reserve
@@ -64,10 +65,10 @@ bhyve(){
 sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw.vmm.remote_user_mem') echo "${remote_mapping}" ;; '-n hw.hibernate.required_bytes') echo 17179869184 ;; '-n hw.hibernate.polled_writer') echo "${polled_writer:-1}" ;; '-n hw.vmm.mem_reclaim'|'-n hw.vmm.balloon_ctl') echo 1 ;; *) return 1 ;; esac; }
 config::load "${config}"
 native::validate
-native::features -T | grep -q "$(printf 'venus\tYes')"
-native::features -T | grep -q "$(printf 'venus-remote-map\tYes')"
-native::features -T | grep -q "$(printf 'hibernate-storage\tYes')"
-native::features -T | grep -q "$(printf 'hibernate-polled\tYes')"
+features=$(native::features -T)
+for feature in network-queues venus venus-remote-map hibernate-storage hibernate-polled; do
+    printf '%s\n' "${features}" | grep -Fx "$(printf '%s\tYes' "${feature}")" >/dev/null
+done
 ( polled_writer=0; if native::feature hibernate-polled; then exit 1; fi )
 (
     remote_mapping=0
@@ -85,6 +86,29 @@ case "${_opts}" in *'modern=true,num_queues=4,io_threads=4,cache_profile='*) ;; 
 _emulation=virtio-net _devices=nic
 native::network_options
 [ "${_devices}" = nic,modern=true,rx_direct=true ]
+(
+    VM_CONFIG="${VM_CONFIG}
+network0_queues=auto"
+    native::validate
+    _devices=nic
+    native::network_options
+    [ "${_devices}" = nic,modern=true,queues=4 ]
+    VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed 's/^network0_queues=.*/network0_queues=17/')
+    if native::validate 2>/dev/null; then exit 1; fi
+    VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed 's/^network0_queues=.*/network0_queues=2/')
+    native::validate
+    _devices=nic
+    native::network_options
+    [ "${_devices}" = nic,modern=true,queues=2 ]
+    NATIVE_SCHEMA_LOADED=''
+    schema=$(printf '%s\n' "${schema}" | grep -v -F 'pci.B.S.F.queues')
+    if native::validate 2>/dev/null; then exit 1; fi
+    VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed 's/^network0_queues=.*/network0_queues=auto/')
+    native::validate
+    _devices=nic
+    native::network_options
+    [ "${_devices}" = nic,modern=true,rx_direct=true ]
+)
 _native_view="${fixture}/display"
 native::add_devices
 case "${_devices}" in *'virtio-gpu,'*'renderer=venus'*'host_visible=4G'*'virtio-console,modern=true'*) ;; *) exit 1 ;; esac

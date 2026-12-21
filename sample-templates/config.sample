@@ -120,6 +120,7 @@ wired_memory="no"
 # desktop_rendernode="/dev/dri/renderD128"
 # disk0_queues="auto"
 # disk0_io_threads="auto"
+# network0_queues="auto"  # opt in to modern VirtIO multiqueue, or select 1-16
 # network0_rx_direct="auto"
 # io_affinity="0-1"
 # cache_warm="256M"
