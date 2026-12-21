@@ -30,7 +30,8 @@ native::feature(){
         direct-rx) native::has pci.B.S.F.rx_direct ;;
         memory-admission) native::has memory.host_reserve ;;
         balloon) native::pci_device virtio-balloon && native::has pci.B.S.F.balloon_size &&
-            [ "$(sysctl -n hw.vmm.mem_reclaim 2>/dev/null)" = 1 ] ;;
+            [ "$(sysctl -n hw.vmm.mem_reclaim 2>/dev/null)" = 1 ] &&
+            [ "$(sysctl -n hw.vmm.balloon_ctl 2>/dev/null)" = 1 ] ;;
         io-affinity) native::has io.cpuset ;;
         cache-profile) native::has pci.B.S.F.cache_profile ;;
         local-console) native::has pci.B.S.F.rfb_mode && native::has pci.B.S.F.fps ;;
@@ -866,6 +867,30 @@ native::recover_locked(){
         "${_dir}/stop.request" "$(native::resource_file "${_guest}")" "${_file}"
 }
 
+native::balloon_control(){
+    [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 1
+    if [ "$#" -eq 2 ]; then
+        profile::guard device::locked native::balloon_locked "$@"
+    else
+        device::locked native::balloon_locked "$@"
+    fi
+}
+
+native::balloon_locked(){
+    local _guest="$1" _file _size
+    native::require balloon && util::check_name "${_guest}" &&
+        datastore::get_guest "${_guest}" && vm::local_worker_active "${_guest}" || return 1
+    _file=$(native::registry_file "${_guest}")
+    [ "$(device::file_get "${_file}" config)" = "${VM_DS_PATH}/${_guest}/${_guest}.conf" ] || return 1
+    if [ "$#" -eq 2 ]; then
+        _size="$2"
+        printf '%s\n' "${_size}" | grep -Eq '^(0|[1-9][0-9]*[kKmMgGtT])$' || return 1
+        bhyvectl --vm="${_guest}" --set-balloon="${_size}"
+    else
+        bhyvectl --vm="${_guest}" --get-balloon
+    fi
+}
+
 native::ensure_guest(){
     local _guest="$1"
     [ "$#" -eq 1 ] && util::check_name "${_guest}" && datastore::get_guest "${_guest}" || return 1
@@ -885,6 +910,7 @@ native::dispatch(){
         ensure) native::ensure_guest "$@" ;;
         settings) native::guest_settings "$@" ;;
         agent) native::agent "$@" ;;
+        balloon) native::balloon_control "$@" ;;
         recover) [ "$#" -eq 1 ] && device::locked native::recover_locked "$1" ;;
         power)
             [ "$#" -eq 1 ] || return 1

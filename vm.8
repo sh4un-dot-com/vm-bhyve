@@ -1211,6 +1211,11 @@ The optional balloon size is off, auto, 0 to enable free-page reporting,
 or an amount of unwired guest memory to reclaim, such as 512M.
 .It Cm desktop agent Ar guest ping|info|shutdown|reboot
 Send a restricted command to the native guest-agent socket.
+.It Cm desktop balloon Ar guest Op Ar size
+Report the running guest's balloon target, actual inflation and cumulative
+reclamation counters, or set a live target using a size such as 512M.
+Use zero to request deflation.
+The guest must already have the native balloon enabled.
 .It Cm desktop ensure Ar guest
 Start a stopped guest or succeed when its managed worker is already running.
 .It Cm desktop recover Ar guest

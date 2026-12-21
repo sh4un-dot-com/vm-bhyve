@@ -211,6 +211,7 @@ _hs_desktop="
     vm desktop ensure <guest>
     vm desktop power <sleep|hibernate>
     vm desktop agent <guest> <ping|info|shutdown|reboot>
+    vm desktop balloon <guest> [size]
     vm desktop config <guest>
     vm desktop recover <guest>
 

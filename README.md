@@ -170,7 +170,7 @@ Use the GPU wizard to build a profile for a stopped guest, and edit the shipped 
 
 For example, a host can keep its own GPU and USB controller while a gaming guest receives a second GPU and dedicated USB controller. Return to the desktop profile after the workload. Use the guest's physical GPU outputs or Sunshine/Moonlight for the display path.
 
-On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/freebsd-src), use `vm desktop features -T` to inspect the running kernel and bhyve capabilities. The Plasma manager exposes native display and memory settings, launches the native viewer for local sockets, and coordinates guest-agent shutdown before host sleep. The workstation installer can bundle this source checkout. See [workspace profiles, PCI passthrough and jails](docs/workspaces.md) for native settings, device assignments and recovery.
+On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/freebsd-src), use `vm desktop features -T` to inspect the running kernel and bhyve capabilities. The Plasma manager exposes native display and memory settings, launches the native viewer for local sockets, and coordinates guest-agent shutdown before host sleep. Use the live memory balloon action to inspect reclamation counters and adjust an unwired running guest. The workstation installer can bundle this source checkout. See [workspace profiles, PCI passthrough and jails](docs/workspaces.md) for native settings, device assignments and recovery.
 
 <a id="host-diagnostics-and-profile-previews"></a>
 <a id="gpu-passthrough-wizard"></a>

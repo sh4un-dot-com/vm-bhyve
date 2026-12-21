@@ -60,7 +60,7 @@ bhyve(){
         *) return 1 ;;
     esac
 }
-sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw.vmm.mem_reclaim') echo 1 ;; *) return 1 ;; esac; }
+sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw.vmm.mem_reclaim'|'-n hw.vmm.balloon_ctl') echo 1 ;; *) return 1 ;; esac; }
 config::load "${config}"
 native::validate
 native::features -T | grep -q "$(printf 'venus\tYes')"
@@ -158,6 +158,15 @@ if device::locked native::claim_guest_locked gaming 2>/dev/null; then exit 1; fi
 rm "${common}/sleep.guard"
 device::locked native::claim_guest_locked gaming
 [ "$(device::file_get "$(native::registry_file gaming)" manager)" = vm-bhyve ]
+(
+    vm::local_worker_active(){ return 0; }
+    bhyvectl(){ printf '%s\n' "$*" > "${fixture}/balloon-control"; }
+    native::balloon_control gaming
+    grep -q -- '--get-balloon' "${fixture}/balloon-control"
+    native::balloon_control gaming 512M
+    grep -q -- '--set-balloon=512M' "${fixture}/balloon-control"
+    if native::balloon_control gaming invalid 2>/dev/null; then exit 1; fi
+)
 # Reserve and compare resources using the same access/key format as vmprofile.
 record=$(native::resource_file gaming)
 resources=$(printf 'w\tpath:/shared/disk\nr\tpath:/shared/iso')

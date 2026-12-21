@@ -140,6 +140,7 @@ _GUEST_ACTIONS = (
     "console",
     "display",
     "desktop_config",
+    "balloon_control",
     "agent_info",
     "ssh",
     "rdp",
@@ -172,6 +173,7 @@ def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False, ip=Fa
             "console": running or kind == "bootloader",
             "display": bool(vnc) and running,
             "desktop_config": kind == "stopped",
+            "balloon_control": running,
             "agent_info": running,
             "ssh": (bool(ip) or "ssh" in forwards) and running,
             "rdp": (bool(ip) or "rdp" in forwards) and running,
@@ -270,6 +272,8 @@ def read_command(args):
         return True
     if len(args) < 2:
         return False
+    if tuple(args[:2]) == ("desktop", "balloon"):
+        return len(args) == 3
     if tuple(args[:2]) == ("device", "wizard"):
         return len(args) < 3 or args[2] != "create"
     return args[1] in {

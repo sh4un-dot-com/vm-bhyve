@@ -124,6 +124,16 @@ On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/fre
 
 `balloon_size=0` explicitly enables reporting without requesting inflation, and `off` disables the device. The kernel reclaims guest-reported free RAM, skips temporarily wired or busy pages, excludes device mappings and refuses reclamation while passthrough DMA is active. A 4 KiB host page size is required for the current implementation. Guest support and actual performance need validation. The foreground wired GPU workload continues to use its fully allocated DMA-safe RAM. Native GPU and IVSHMEM buffers count toward the manager's resource estimates and the kernel's launch admission.
 
+For a running guest with a native balloon enabled, inspect the target and cumulative counters or adjust the requested inflation without rebooting.
+
+```sh
+vm desktop balloon devbox
+vm desktop balloon devbox 512M
+vm desktop balloon devbox 0
+```
+
+Use the **Live memory balloon** action in Plasma for the same controls. The requested and actual inflation values are in bytes. `balloon_discarded_bytes` counts accepted guest-memory discard ranges and `balloon_reclaimed_resident_bytes` counts resident RAM pages actually removed, both cumulatively for the running device. A target change is delivered asynchronously to the guest driver and remains effective for the current VM session. On a cold restart the configured `balloon_size` is used. Automatic memory-pressure policies and physical guest acceptance remain under development.
+
 The `auto` feature settings in the Linux templates resolve against the running host, including stock FreeBSD without these extensions. Explicit native requests require the corresponding capability. For cache warming, use the workstation `vmcache` helper and compare ARC pressure and I/O results under realistic concurrent guest loads.
 
 ## Live metrics and saved reports

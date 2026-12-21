@@ -6,6 +6,7 @@ import codecs
 import grp
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -542,6 +543,7 @@ class MainWindow(QMainWindow):
             ("console", "Serial", self.console_guest),
             ("display", "Display", self.display_guest),
             ("desktop_config", "Native display settings", self.configure_native_display),
+            ("balloon_control", "Live memory balloon", self.control_guest_balloon),
             ("agent_info", "Guest agent information", self.guest_agent_info),
             ("ssh", "SSH", lambda: self.connect_guest("ssh")),
             ("rdp", "Remote desktop (RDP)", lambda: self.connect_guest("rdp")),
@@ -564,6 +566,7 @@ class MainWindow(QMainWindow):
             "display": "Open the integrated native display or the configured VNC viewer",
             "desktop_config": "Configure native console, GPU capture, virtual graphics, memory balloon and guest agent",
             "agent_info": "Read the operating system, guest vCPUs and network addresses via the agent",
+            "balloon_control": "Inspect reclaimed guest pages and change a running balloon target",
             "ssh": "Open an SSH session using the guest's discovered address",
             "rdp": "Connect to the guest's remote desktop with KRDC",
             "guest_vnc": "Connect to a VNC server inside the guest",
@@ -601,7 +604,7 @@ class MainWindow(QMainWindow):
         self.more.setText("More")
         self.more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         more_menu = QMenu(self.more)
-        for key in ("desktop_config", "agent_info", "reset", "poweroff", "rollback", "destroy"):
+        for key in ("desktop_config", "balloon_control", "agent_info", "reset", "poweroff", "rollback", "destroy"):
             more_menu.addAction(self._controls[key]["action"])
         self.more.setMenu(more_menu)
         self.connect_menu = QToolButton()
@@ -1346,7 +1349,7 @@ class MainWindow(QMainWindow):
             return
         self.guests.selectRow(index.row())
         menu = QMenu(self)
-        for key in ("start", "stop", "restart", "suspend", "console", "display", "ssh", "rdp", "guest_vnc", "pair", "stream", "info", "agent_info", "desktop_config", "snapshot"):
+        for key in ("start", "stop", "restart", "suspend", "console", "display", "ssh", "rdp", "guest_vnc", "pair", "stream", "info", "agent_info", "desktop_config", "balloon_control", "snapshot"):
             menu.addAction(self._controls[key]["action"])
         menu.addSeparator()
         for key in ("reset", "poweroff", "rollback", "destroy"):
@@ -1548,6 +1551,39 @@ class MainWindow(QMainWindow):
                 "yes" if agent.isChecked() else "no", resolution.text().strip(), str(fps.value()),
                 scanout.text().strip(), resources.text().strip(), aperture.text().strip(), render_node.text().strip(), balloon.text().strip()]
         self._run(command_argv(args, control=True), mutation=True)
+
+    def control_guest_balloon(self):
+        name = selected_text(self.guests, "NAME")
+        if not valid_name(name):
+            return
+
+        def show_state(output):
+            values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+            if values.get("balloon_enabled") != "1":
+                self._show_detail("Live memory balloon", "Enable the native balloon while this guest is stopped.")
+                return
+            try:
+                target, actual, reclaimed = (int(values[key]) for key in
+                    ("balloon_target_bytes", "balloon_actual_bytes", "balloon_reclaimed_resident_bytes"))
+            except (KeyError, ValueError):
+                self._show_detail("Live memory balloon", output)
+                return
+            mib = 1024 * 1024
+            prompt = (f"Current requested inflation: {target / mib:g} MiB\n"
+                      f"Guest-reported inflation: {actual / mib:g} MiB\n"
+                      f"Cumulative resident RAM reclaimed: {reclaimed / mib:g} MiB\n\n"
+                      "Enter a new inflation size (for example 512M). Use 0 to deflate.")
+            default = "0" if target == 0 else (f"{target // mib}M" if target % mib == 0 else f"{target // 1024}K")
+            size, ok = QInputDialog.getText(self, f"Memory balloon — {name}", prompt, text=default)
+            if ok:
+                size = size.strip()
+                if not re.fullmatch(r"0|[1-9][0-9]*[kKmMgGtT]", size):
+                    self._show_detail("Invalid memory size", "Use 0 or a positive size with K, M, G or T units.")
+                    return
+                self._run(command_argv(["desktop", "balloon", name, size], control=True),
+                          lambda out: self._show_detail(f"{name} memory balloon", out), mutation=True)
+
+        self._run(command_argv(["desktop", "balloon", name]), show_state)
 
     def host_power(self, mode):
         if self._confirm("Host power", f"Gracefully stop managed guests and {mode} the FreeBSD host?"):
