@@ -43,6 +43,7 @@ native::feature(){
         venus) native::feature virtio-gpu && native::has pci.B.S.F.host_visible && [ "$(sysctl -n hw.vmm.user_mem_mapping 2>/dev/null)" = 1 ] ;;
         venus-remote-map) native::feature venus && [ "$(sysctl -n hw.vmm.remote_user_mem 2>/dev/null)" = 1 ] ;;
         hibernate-storage) sysctl -n hw.hibernate.required_bytes >/dev/null 2>&1 ;;
+        hibernate-polled) [ "$(sysctl -n hw.hibernate.polled_writer 2>/dev/null)" = 1 ] ;;
         *) return 1 ;;
     esac
 }
@@ -53,7 +54,7 @@ native::features(){
     if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then return 1; fi
     native::schema
     util::table_row "${_tsv}" '%-24s %s\n' FEATURE AVAILABLE
-    for _feature in modern-virtio block-queues direct-rx memory-admission balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage; do
+    for _feature in modern-virtio block-queues direct-rx memory-admission balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
         _available=No
         native::feature "${_feature}" && _available=Yes
         util::table_row "${_tsv}" '%-24s %s\n' "${_feature}" "${_available}"

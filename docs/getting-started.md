@@ -261,6 +261,24 @@ Use the search field to filter the current page, F5 to refresh and Ctrl+F to foc
 
 The application queues commands and streams their output while a separate watcher tracks guest, profile and jail state. It reconciles state periodically and uses a longer interval when inactive or tray-only. Changed rows are updated while preserving selection and scroll position. Guest and jail lifecycle changes, completed downloads and command failures can produce native tray notifications.
 
+### Plasma panel and workspace shortcuts
+
+The installed **Virtual Machines** panel widget uses the per-login
+`org.vm_bhyve.Plasma` D-Bus service, which also owns the tray icon. Add it
+through Plasma's Add Widgets menu. The companion FreeBSD desktop installer
+places the widget once beside the existing system tray. The widget receives state-change signals
+and activates the manager's existing graphical console, guest lifecycle and
+profile-review operations. It uses the same PolicyKit control path as the
+full application.
+
+Use `vm-bhyve-plasma --open cachyos` to open or start a prepared guest,
+`vm-bhyve-plasma --profile gaming` to review a named workspace, or
+`vm-bhyve-plasma --page devices` to open the device-assignment page.
+The manager holds a PowerDevil suspend inhibitor while a VM or workspace
+operation is active. Screen locking remains available. Use the manager's
+coordinated power action to shut down managed guests before host sleep.
+
+
 ## Upgrade an existing installation
 
 1. Review [development changes](../CHANGELOG.md) and any FreeBSD release-specific requirements before changing the host.

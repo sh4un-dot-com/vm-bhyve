@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 vm-bhyve contributors
 """Plasma window, system menu target, and system tray icon."""
 
+import argparse
 import codecs
 import grp
 import json
@@ -27,7 +28,7 @@ from PySide6.QtGui import (
     QShortcut,
     QTextCursor,
 )
-from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtDBus import QDBusConnection
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -85,7 +86,7 @@ from vm_bhyve_plasma import (
     native_view_argv,
 )
 
-SERVER_NAME = f"vm-bhyve-plasma-{os.getuid()}"
+from plasma_integration import HOST_SETTINGS, SERVICE, SessionBridge, send_activation
 
 ABOUT_HTML = """
 <p><b>vm-bhyve</b> manages FreeBSD bhyve guests, workspace profiles, and
@@ -338,6 +339,8 @@ class MainWindow(QMainWindow):
         self._device_mode = "list"
         self._controls = {}
         self._guest_rows = []
+        self._inventory_ready = False
+        self.session_bridge = None
         self._profile_rows = []
         self._limits = {}
         self._catalog_rows = []
@@ -618,6 +621,8 @@ class MainWindow(QMainWindow):
         self.connect_menu.setMenu(connections)
         more_menu.addSeparator()
         more_menu.addAction("Export Ansible inventory", self.export_inventory)
+        if os.access(HOST_SETTINGS, os.X_OK):
+            more_menu.addAction("Workstation Settings", self.open_host_settings)
         if os.access("/usr/local/sbin/desktopctl", os.X_OK):
             more_menu.addAction("Suspend host", lambda: self.host_power("sleep"))
             more_menu.addAction("Hibernate host", lambda: self.host_power("hibernate"))
@@ -1208,32 +1213,115 @@ class MainWindow(QMainWindow):
     def _build_tray(self):
         self.tray = QSystemTrayIcon(app_icon(), self)
         self.tray.setToolTip("vm-bhyve")
-        menu = QMenu()
-        open_action = QAction("Open vm-bhyve", self)
-        open_action.triggered.connect(_ignore_args(self.present))
-        refresh_action = QAction("Refresh", self)
-        refresh_action.triggered.connect(_ignore_args(self.refresh_all))
-        desktop_action = QAction("Apply desktop", self)
-        desktop_action.triggered.connect(
-            lambda _checked=False: self.apply_named("desktop")
-        )
-        gaming_action = QAction("Apply gaming", self)
-        gaming_action.triggered.connect(
-            lambda _checked=False: self.apply_named("gaming")
-        )
-        quit_action = QAction("Quit", self)
-        quit_action.triggered.connect(_ignore_args(self.quit))
-        self._mutation_controls.extend((desktop_action, gaming_action))
-        menu.addAction(open_action)
-        menu.addAction(refresh_action)
+        menu = QMenu(self)
+        menu.addAction("Open Virtual Machines", self.present)
+        if os.access(HOST_SETTINGS, os.X_OK):
+            menu.addAction("Workstation Settings", self.open_host_settings)
+        menu.addAction("Refresh", self.refresh_all)
         menu.addSeparator()
-        menu.addAction(desktop_action)
-        menu.addAction(gaming_action)
+        self.tray_guests = menu.addMenu("Guests")
+        self.tray_profiles = menu.addMenu("Workspaces")
+        self.tray_guests.aboutToShow.connect(self.populate_tray_guests)
+        self.tray_profiles.aboutToShow.connect(self.populate_tray_profiles)
+        if os.access(HOST_SETTINGS, os.X_OK):
+            menu.addSeparator()
+            menu.addAction("Power and storage", lambda: self.open_host_settings("power"))
         menu.addSeparator()
-        menu.addAction(quit_action)
+        menu.addAction("Quit", self.quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
         self.tray.show()
+
+    def populate_tray_guests(self):
+        self.tray_guests.clear()
+        if not self._inventory_ready:
+            self.tray_guests.addAction("Open manager to refresh", self.present)
+            return
+        for row in self._guest_rows:
+            name = row.get("NAME", "")
+            if not valid_name(name):
+                continue
+            kind = state_kind(row.get("STATE"))
+            submenu = self.tray_guests.addMenu(f"{name} — {kind.capitalize()}")
+            open_action = submenu.addAction("Open guest", lambda _checked=False, n=name: self.request_guest(n, "open"))
+            open_action.setEnabled(kind in ("stopped", "suspended", "stale", "running", "starting", "bootloader", "rebooting"))
+            if kind in ("running", "starting", "rebooting"):
+                stop = submenu.addAction("Shut down", lambda _checked=False, n=name: self.request_guest(n, "stop"))
+                stop.setEnabled(not self._mutation_pending())
+        if not self.tray_guests.actions():
+            self.tray_guests.addAction("Create a guest", lambda: self.show_page("guests"))
+
+    def populate_tray_profiles(self):
+        self.tray_profiles.clear()
+        for row in self._profile_rows:
+            name = row.get("PROFILE", "")
+            if valid_identifier(name):
+                action = self.tray_profiles.addAction(name, lambda _checked=False, n=name: self.request_profile(n))
+                action.setEnabled(not self._mutation_pending())
+        if not self.tray_profiles.actions():
+            self.tray_profiles.addAction("Configure workspaces", lambda: self.show_page("profiles"))
+
+    def publish_session(self):
+        if self.session_bridge is not None:
+            self.session_bridge.publish()
+
+    def show_page(self, page):
+        names = {title.lower(): i for i, title in enumerate(PAGE_TITLES)}
+        if page in names:
+            self.nav.setCurrentRow(names[page])
+        self.present()
+
+    def open_host_settings(self, page="system"):
+        if not isinstance(page, str):
+            page = "system"
+        try:
+            subprocess.Popen([HOST_SETTINGS, "--page", page])
+        except OSError as error:
+            self._status.setText(str(error))
+
+    def request_profile(self, name):
+        self.show_page("profiles")
+        self.apply_named(name)
+
+    def request_guest(self, name, action):
+        if not valid_name(name) or action not in ("open", "start", "stop", "restart"):
+            return
+        if not self._inventory_ready:
+            self._run(command_argv(["list", "-J", "-a"]),
+                      lambda out: self._activate_after_refresh(out, name, action), key="guests")
+            return
+        row = next((item for item in self._guest_rows if item.get("NAME") == name), None)
+        if row is None:
+            self.present()
+            self._status.setText(f"Guest {name} is unavailable")
+            return
+        state = state_kind(row.get("STATE"))
+        endpoint = row.get("VNC", "")
+        if action == "open" and state in ("running", "bootloader") and vnc_target(endpoint):
+            self._open_display(name, endpoint)
+            return
+        if action == "open" and state in ("starting", "bootloader", "rebooting"):
+            self._pending_consoles[name] = time.monotonic() + 90
+            self._console_timer.start()
+            return
+        flags = guest_actions(row.get("STATE"))
+        if action == "open" and flags["start"]:
+            self._run(command_argv(["start", name]), lambda _out: self._provisioned(name, True), mutation=True)
+        elif action in ("start", "stop", "restart") and flags[action]:
+            self._run(command_argv([action, name]), self._then_refresh_guests, mutation=True)
+        else:
+            self.show_page("guests")
+            self.search.clear()
+            for index in range(self.guests.rowCount()):
+                if self.guests.item(index, 0).text() == name:
+                    self.guests.selectRow(index)
+                    break
+            self._status.setText("Open a serial console or configure a graphical display for this guest"
+                                 if action == "open" else f"{action.capitalize()} unavailable while {name} is {state}")
+
+    def _activate_after_refresh(self, out, name, action):
+        self._got_guests(out)
+        self.request_guest(name, action)
 
     def _paint_profile_chip(self):
         pal = self.palette()
@@ -1398,6 +1486,7 @@ class MainWindow(QMainWindow):
         for action, button in self.jail_buttons.items():
             allowed = jail_running if action != "start" else not jail_running
             button.setEnabled(valid_identifier(jail) and allowed and (not pending or action in ("console", "info")))
+        self.publish_session()
 
     def _tray_activated(self, reason):
         if reason in (
@@ -1964,6 +2053,8 @@ class MainWindow(QMainWindow):
             self._watch_failed = True
             if code in (126, 127):
                 self._poll_allowed = False
+                self._inventory_ready = False
+                self.publish_session()
 
     def _watch_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
@@ -2603,7 +2694,7 @@ class MainWindow(QMainWindow):
         for name, deadline in list(self._pending_consoles.items()):
             row = next((row for row in self._guest_rows if row.get("NAME") == name), {})
             endpoint = row.get("VNC", "")
-            if state_kind(row.get("STATE", "")) == "running" and vnc_target(endpoint):
+            if state_kind(row.get("STATE", "")) in ("running", "bootloader") and vnc_target(endpoint):
                 self._pending_consoles.pop(name)
                 self._open_display(name, endpoint)
             elif now >= deadline:
@@ -2782,6 +2873,7 @@ class MainWindow(QMainWindow):
         if not success:
             if job.quiet or not refresh:
                 self._poll_allowed = False
+                self._inventory_ready = False
             message = err.strip() or "Command failed"
             self._last_status = message.splitlines()[-1]
             self._show_detail("Command failed", (out + "\n" + err).strip())
@@ -2827,6 +2919,7 @@ class MainWindow(QMainWindow):
     def _got_guests(self, out):
         rows = parse_table(out)
         self._guest_rows = rows
+        self._inventory_ready = True
         self._update_choices(self.perf_guest, ["Host (all)", *[row["NAME"] for row in rows]])
         states = {row.get("NAME", ""): state_kind(row.get("STATE", "")) for row in rows}
         self._notify_changes(self._guest_states, states, "Guest")
@@ -2887,6 +2980,7 @@ class MainWindow(QMainWindow):
         line = text.splitlines()[-1]
         self.profile_label.setText(line)
         self.tray.setToolTip("vm-bhyve — " + line)
+        self.publish_session()
 
     def _got_profiles(self, out):
         rows = parse_table(out)
@@ -2896,6 +2990,7 @@ class MainWindow(QMainWindow):
         self._update_choices(self.perf_profile, [row["PROFILE"] for row in rows])
         self._fill(self.profiles, rows, columns_for(rows, PROFILE_COLUMNS), "PROFILE", selected_text(self.profiles, "PROFILE"))
         self._rebuild_quick(rows)
+        self.publish_session()
 
     def _rebuild_quick(self, rows):
         while self.quick_row.count():
@@ -2971,55 +3066,41 @@ class MainWindow(QMainWindow):
         self.refresh_profiles(quiet=True)
 
 
-def _wake_running(profile=None):
-    sock = QLocalSocket()
-    sock.connectToServer(SERVER_NAME)
-    if not sock.waitForConnected(400):
-        return False
-    sock.write((f"profile {profile}\n" if profile else "show\n").encode())
-    sock.flush()
-    sock.waitForBytesWritten(400)
-    sock.disconnectFromServer()
-    return True
-
-
 def run(argv):
-    app = QApplication(argv)
+    parser = argparse.ArgumentParser(prog=argv[0])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--tray", action="store_true")
+    group.add_argument("--profile")
+    group.add_argument("--open", dest="guest")
+    group.add_argument("--page", choices=("guests", "profiles", "devices", "diagnostics", "performance"))
+    args = parser.parse_args(argv[1:])
+    if args.profile and not valid_identifier(args.profile) or args.guest and not valid_name(args.guest):
+        return 64
+    action, value = (("tray", "") if args.tray else ("profile", args.profile) if args.profile
+                     else ("open", args.guest) if args.guest else ("show", args.page or "guests"))
+    app = QApplication([argv[0]])
     app.setApplicationName("vm-bhyve")
     app.setDesktopFileName("vm-bhyve")
     app.setQuitOnLastWindowClosed(False)
-    profile = argv[argv.index("--profile") + 1] if "--profile" in argv and argv.index("--profile") + 1 < len(argv) else None
-    if profile and not valid_identifier(profile):
-        return 64
-    if _wake_running(profile):
-        return 0
-    server = QLocalServer()
-    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
-    if not server.listen(SERVER_NAME):
-        if _wake_running(profile):
-            return 0
-        QLocalServer.removeServer(SERVER_NAME)
-        if not server.listen(SERVER_NAME):
-            raise RuntimeError(server.errorString())
-    tray_only = "--tray" in argv and QSystemTrayIcon.isSystemTrayAvailable()
-    window = MainWindow(initial_refresh=not tray_only or automatic_reads())
-    server.newConnection.connect(lambda: _accept(server, window))
+    bus = QDBusConnection.sessionBus()
+    if bus.isConnected() and bus.interface().isServiceRegistered(SERVICE).value():
+        return 0 if send_activation(bus, action, value) else 1
+    window = MainWindow(initial_refresh=False)
+    bridge = SessionBridge(window, bus)
+    if bus.isConnected():
+        if not bridge.register():
+            return 0 if send_activation(bus, action, value) else 1
+        window.session_bridge = bridge
+        app.aboutToQuit.connect(bridge.close)
+    tray_only = args.tray and QSystemTrayIcon.isSystemTrayAvailable()
     if tray_only:
-        window.hide()
+        if window._auto_poll:
+            window.refresh_guests(quiet=True)
+            window.refresh_profiles(quiet=True)
+            window._run(command_argv(["profile", "list", "-J"]), window._got_profiles, key="profiles", quiet=True)
+        window._poll()
     else:
-        window.show()
-    if profile:
-        QTimer.singleShot(0, lambda: window.apply_named(profile))
+        window.present()
+        if action != "tray":
+            bridge.activate(action, value)
     return app.exec()
-
-
-def _accept(server, window):
-    sock = server.nextPendingConnection()
-    if sock is None:
-        return
-    sock.waitForReadyRead(200)
-    request = bytes(sock.readAll()).decode("utf-8", "replace").strip()
-    window.present()
-    if request.startswith("profile ") and valid_identifier(request[8:]):
-        window.apply_named(request[8:])
-    sock.disconnectFromServer()

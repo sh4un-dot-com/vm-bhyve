@@ -9,6 +9,7 @@ This file records user-facing changes, platform requirements, configuration migr
 - Share guest, device, disk and CPU reservations with vmprofile. Coordinate NVIDIA link recovery, optional PPT BAR caching and IRQ placement, individual USB plug-generation ownership and exclusive evdev input.
 - Support opt-in VirtIO balloon sizes, Linux free-page reporting, live balloon target adjustment and cumulative reclamation counters on unwired non-DMA guests.
 - Integrate the guest agent, coordinated host sleep and hibernate, on-demand LinuxBox guest starts and explicit stopped-guest recovery.
+- Add a native Plasma panel widget, session D-Bus workspace controls, guest-launch shortcuts and automatic PowerDevil suspend inhibition. Detect the companion host's reserved hibernation writer and report its partition identity.
 
 ## 1.8.0-beta.1 — 2026-12-20
 

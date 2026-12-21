@@ -61,12 +61,14 @@ bhyve(){
         *) return 1 ;;
     esac
 }
-sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw.vmm.remote_user_mem') echo "${remote_mapping}" ;; '-n hw.hibernate.required_bytes') echo 17179869184 ;; '-n hw.vmm.mem_reclaim'|'-n hw.vmm.balloon_ctl') echo 1 ;; *) return 1 ;; esac; }
+sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw.vmm.remote_user_mem') echo "${remote_mapping}" ;; '-n hw.hibernate.required_bytes') echo 17179869184 ;; '-n hw.hibernate.polled_writer') echo "${polled_writer:-1}" ;; '-n hw.vmm.mem_reclaim'|'-n hw.vmm.balloon_ctl') echo 1 ;; *) return 1 ;; esac; }
 config::load "${config}"
 native::validate
 native::features -T | grep -q "$(printf 'venus\tYes')"
 native::features -T | grep -q "$(printf 'venus-remote-map\tYes')"
 native::features -T | grep -q "$(printf 'hibernate-storage\tYes')"
+native::features -T | grep -q "$(printf 'hibernate-polled\tYes')"
+( polled_writer=0; if native::feature hibernate-polled; then exit 1; fi )
 (
     remote_mapping=0
     native::feature venus

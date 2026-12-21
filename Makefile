@@ -17,6 +17,8 @@ AUTOSTARTDIR=$(DESTDIR)$(PREFIX)/etc/xdg/autostart
 ICONDIR=$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
 POLICYDIR=$(DESTDIR)$(PREFIX)/share/polkit-1/actions
 RULESDIR=$(DESTDIR)$(PREFIX)/share/polkit-1/rules.d
+DBUSSERVICES=$(DESTDIR)$(PREFIX)/share/dbus-1/services
+PLASMOIDDIR=$(DESTDIR)$(PREFIX)/share/plasma/plasmoids/org.freebsd.vmbhyve
 
 CP=/bin/cp
 INSTALL=/usr/bin/install
@@ -62,8 +64,13 @@ install-core: vm-lockfd vm-waitchange
 	$(LN) -sf "$(MAN).gz" "$(MANDIR)/vm-bhyve.8.gz"
 
 install-ui:
-	$(MKDIR) -p "$(LIBDIR)" "$(LIBEXECDIR)" "$(APPDIR)" "$(DESKTOPDIR)" "$(AUTOSTARTDIR)" "$(ICONDIR)" "$(POLICYDIR)" "$(RULESDIR)"
-	$(INSTALL) -m 444 ui/plasma_window.py "$(LIBDIR)/"
+	$(MKDIR) -p "$(LIBDIR)" "$(LIBEXECDIR)" "$(APPDIR)" "$(DESKTOPDIR)" "$(AUTOSTARTDIR)" "$(ICONDIR)" "$(POLICYDIR)" "$(RULESDIR)" "$(DBUSSERVICES)" "$(PLASMOIDDIR)/contents/ui"
+	$(INSTALL) -m 444 ui/plasma_window.py ui/plasma_integration.py "$(LIBDIR)/"
+	$(INSTALL) -m 444 ui/plasmoid/metadata.json "$(PLASMOIDDIR)/"
+	$(INSTALL) -m 444 ui/plasmoid/contents/ui/main.qml "$(PLASMOIDDIR)/contents/ui/"
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
+	    sed 's|@PREFIX@|$(PREFIX)|g' ui/org.vm_bhyve.Plasma.service > "$$tmp" && \
+	    $(INSTALL) -m 444 "$$tmp" "$(DBUSSERVICES)/org.vm_bhyve.Plasma.service"
 	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
 	    sed -e 's|/usr/local/sbin/vm|$(PREFIX)/sbin/vm|g' \
 	        -e 's|/usr/local/libexec/vm-bhyve-plasma-helper|$(PREFIX)/libexec/vm-bhyve-plasma-helper|g' \
@@ -118,6 +125,9 @@ test-freebsd:
 
 test-ui:
 	PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offscreen $(PYTHON_TEST) tests/plasma-ui.py
+	@if command -v dbus-run-session >/dev/null 2>&1; then \
+	    dbus-run-session -- env PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offscreen $(PYTHON_TEST) tests/plasma-session.py; \
+	else echo 'plasma-session: skipped (no dbus-run-session)'; fi
 
 test-docs:
 	$(PYTHON_TEST) tests/documentation.py

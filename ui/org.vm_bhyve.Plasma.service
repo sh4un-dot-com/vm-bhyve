@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.vm_bhyve.Plasma
+Exec=@PREFIX@/bin/vm-bhyve-plasma --tray

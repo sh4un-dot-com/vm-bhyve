@@ -100,7 +100,7 @@ doctor::run(){
     doctor::module vmm "check firmware virtualization settings"
     local _feature
     native::schema
-    for _feature in modern-virtio block-queues direct-rx memory-admission balloon local-console virtio-gpu ivshmem venus venus-remote-map hibernate-storage guest-agent host-usb virtio-input; do
+    for _feature in modern-virtio block-queues direct-rx memory-admission balloon local-console virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled guest-agent host-usb virtio-input; do
         if native::feature "${_feature}"; then
             doctor::row "Native ${_feature}" OK supported
         else
@@ -108,10 +108,12 @@ doctor::run(){
         fi
     done
     if native::feature hibernate-storage; then
-        local _hiber_provider _hiber_bytes
+        local _hiber_provider _hiber_bytes _hiber_uuid
         _hiber_provider=$(sysctl -n hw.hibernate.storage 2>/dev/null)
         _hiber_bytes=$(sysctl -n hw.hibernate.required_bytes 2>/dev/null)
         doctor::row "Hibernation partition" INFO "${_hiber_provider:-unconfigured}, required capacity ${_hiber_bytes} bytes"
+        _hiber_uuid=$(sysctl -n hw.hibernate.storage_uuid 2>/dev/null)
+        [ -z "${_hiber_uuid}" ] || doctor::row "Hibernation identity" INFO "${_hiber_uuid}"
     fi
     doctor::module nmdm "needed for serial consoles"
     doctor::module if_bridge "needed for standard virtual switches"

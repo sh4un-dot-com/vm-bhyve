@@ -10,3 +10,17 @@ Categories=System;
 OnlyShowIn=KDE;
 StartupNotify=true
 StartupWMClass=vm-bhyve
+
+Actions=Workspaces;Devices;Performance;
+
+[Desktop Action Workspaces]
+Name=Workspaces
+Exec=vm-bhyve-plasma --page profiles
+
+[Desktop Action Devices]
+Name=Device Assignment
+Exec=vm-bhyve-plasma --page devices
+
+[Desktop Action Performance]
+Name=Performance
+Exec=vm-bhyve-plasma --page performance

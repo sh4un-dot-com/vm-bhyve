@@ -1,0 +1,13 @@
+{
+    "KPlugin": {
+        "Id": "org.freebsd.vmbhyve",
+        "Name": "Virtual Machines",
+        "Description": "Open guests and switch vm-bhyve workspaces",
+        "Icon": "vm-bhyve",
+        "Category": "System Information",
+        "License": "BSD-2-Clause",
+        "Version": "1.0"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

@@ -126,7 +126,7 @@ On arm64, install `u-boot-bhyve-arm64` in place of the amd64 firmware and use th
 
 The optional application provides nine pages for guests, profiles, catalog, devices, snapshots, jails, diagnostics, performance and application information. Install the Qt binding for the system Python, Polkit and the KDE authentication agent before running `make install-ui`.
 
-Launch **vm-bhyve** from the System menu or run `vm-bhyve-plasma` as your desktop user. The **Authorize** button opens the desktop authentication dialog. The tray starts at login on KDE and continues monitoring when the window is closed.
+Launch **vm-bhyve** from the System menu or run `vm-bhyve-plasma` as your desktop user. The **Authorize** button opens the desktop authentication dialog. The tray starts at login on KDE and continues monitoring when the window is closed. Its Guests and Workspaces menus open graphical consoles, start guests and review workspace transitions. Add the **Virtual Machines** widget (org.freebsd.vmbhyve) to any Plasma panel for live guest status and quick controls. The companion FreeBSD desktop installer places it once in the primary panel containing the system tray. A single session-bus service supplies both launchers and keeps idle suspend inhibited while guests or workspace operations are active. Workstation Settings opens the native hardware, power, reserved hibernation storage and recovery controls.
 
 The [Plasma guide](docs/getting-started.md#kde-plasma) describes packages, authentication, page actions, progress, notifications and troubleshooting.
 
