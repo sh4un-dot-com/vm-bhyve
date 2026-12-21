@@ -64,7 +64,7 @@ rctl::set() { return 0; }
 ifconfig() { rm -f "${VM_TEST_ROOT}/tap-${_name}"; }
 vm::loader_pids() { return 1; }
 vm::bhyve_pid() {
-    [ -e "${VM_TEST_ROOT}/vmm/$1" ] && echo "$$"
+    [ -e "${VM_TEST_ROOT}/process-$1" ] && echo "$$"
 }
 vm::tpm_prepare() {
     touch "${VM_TEST_ROOT}/reserved-${_name}"
@@ -75,12 +75,21 @@ vm::tpm_prepare() {
     return 1
 }
 bhyve() {
-    touch "${VM_TEST_ROOT}/vmm/${_name}"
+    touch "${VM_TEST_ROOT}/vmm/${_name}" "${VM_TEST_ROOT}/process-${_name}"
     for ((i=0; i<200; i++)); do
         [ -e "${VM_TEST_ROOT}/stop" ] && break
         sleep 0.05
     done
-    rm -f "${VM_TEST_ROOT}/vmm/${_name}"
+    rm -f "${VM_TEST_ROOT}/process-${_name}"
+    [ "${mode}" = monitor-race ] || rm -f "${VM_TEST_ROOT}/vmm/${_name}"
+    return 1
+}
+bhyvectl() {
+    if [ "${mode}" = monitor-race ]; then
+        touch "${VM_TEST_ROOT}/destroy-raced"
+        rm -f "${VM_TEST_ROOT}/vmm/${_name}"
+        return 1
+    fi
     return 1
 }
 vm::run "$@"
@@ -130,4 +139,10 @@ worker_pid=
 [ ! -e "${ROOT}/run/owners/1-0-0" ] || fail "normal exit leaked owner"
 [ ! -e "${ROOT}/tap-alpha" ] || fail "normal exit leaked tap"
 [ ! -e "${ROOT}/profile-run/vm-bhyve/alpha" ] || fail "normal exit leaked host registry"
+# Monitor mode may retire the VMM between the existence check and destroy.
+bash "${ROOT}/worker" "$repo" "$ROOT" monitor-race alpha >"${ROOT}/monitor-race.log" 2>&1 || true
+[ -f "${ROOT}/destroy-raced" ] || fail "monitor retirement fixture did not exercise destroy"
+[ ! -e "${ROOT}/vm/alpha/run.lock" ] || fail "monitor retirement leaked guest lock"
+[ ! -e "${ROOT}/profile-run/vm-bhyve/alpha" ] || fail "monitor retirement leaked host registry"
+[ ! -e "${ROOT}/run/owners/1-0-0" ] || fail "monitor retirement leaked PCI owner"
 echo "lifecycle: ok"

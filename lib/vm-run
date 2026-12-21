@@ -245,7 +245,7 @@ vm::run(){
         # guest boots from a boot ROM
         if [ -e "/dev/vmm/${_name}" -a -z "${_firmware}" ]; then
             bhyvectl --vm="${_name}" --destroy >/dev/null 2>&1
-            if [ $? -ne 0 ]; then
+            if [ $? -ne 0 ] && vm::vmm_exists "${_name}"; then
                 util::log "guest" "${_name}" "fatal; failed to destroy existing vmm device"
                 _exit=15
                 break
@@ -435,7 +435,8 @@ vm::cleanup(){
         util::log "guest" "${_name}" "guest process remains active; preserving resources and ownership"
         return 1
     fi
-    if vm::vmm_exists "${_name}" && ! bhyvectl --destroy --vm="${_name}" >/dev/null 2>&1; then
+    if vm::vmm_exists "${_name}" && ! bhyvectl --destroy --vm="${_name}" >/dev/null 2>&1 &&
+        vm::vmm_exists "${_name}"; then
         util::log "guest" "${_name}" "unable to destroy VMM; preserving resources and ownership"
         return 1
     fi
