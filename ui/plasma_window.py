@@ -81,6 +81,7 @@ from vm_bhyve_plasma import (
     valid_identifier,
     valid_snap,
     vnc_target,
+    native_view_argv,
 )
 
 SERVER_NAME = f"vm-bhyve-plasma-{os.getuid()}"
@@ -540,6 +541,8 @@ class MainWindow(QMainWindow):
             ("suspend", "Suspend", self.suspend_guest),
             ("console", "Serial", self.console_guest),
             ("display", "Display", self.display_guest),
+            ("desktop_config", "Native display settings", self.configure_native_display),
+            ("agent_info", "Guest agent information", self.guest_agent_info),
             ("ssh", "SSH", lambda: self.connect_guest("ssh")),
             ("rdp", "Remote desktop (RDP)", lambda: self.connect_guest("rdp")),
             ("guest_vnc", "Guest VNC", lambda: self.connect_guest("vnc")),
@@ -554,11 +557,13 @@ class MainWindow(QMainWindow):
         )
         tips = {
             "start": "Start the guest in the background",
-            "stop": "ACPI shutdown. A guest stuck in the bootloader needs Power off",
+            "stop": "Graceful guest shutdown using the guest agent or ACPI",
             "restart": "Stop the guest, then start it",
             "suspend": "Save the guest state",
             "console": "Open the guest serial console in a terminal",
-            "display": "Open the graphical console using KRDC or TigerVNC",
+            "display": "Open the integrated native display or the configured VNC viewer",
+            "desktop_config": "Configure native console, GPU capture, virtual graphics, memory balloon and guest agent",
+            "agent_info": "Read the operating system, guest vCPUs and network addresses via the agent",
             "ssh": "Open an SSH session using the guest's discovered address",
             "rdp": "Connect to the guest's remote desktop with KRDC",
             "guest_vnc": "Connect to a VNC server inside the guest",
@@ -596,7 +601,7 @@ class MainWindow(QMainWindow):
         self.more.setText("More")
         self.more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         more_menu = QMenu(self.more)
-        for key in ("reset", "poweroff", "rollback", "destroy"):
+        for key in ("desktop_config", "agent_info", "reset", "poweroff", "rollback", "destroy"):
             more_menu.addAction(self._controls[key]["action"])
         self.more.setMenu(more_menu)
         self.connect_menu = QToolButton()
@@ -610,6 +615,9 @@ class MainWindow(QMainWindow):
         self.connect_menu.setMenu(connections)
         more_menu.addSeparator()
         more_menu.addAction("Export Ansible inventory", self.export_inventory)
+        if os.access("/usr/local/sbin/desktopctl", os.X_OK):
+            more_menu.addAction("Suspend host", lambda: self.host_power("sleep"))
+            more_menu.addAction("Hibernate host", lambda: self.host_power("hibernate"))
         layout.addLayout(
             self._row(
                 self._button("Refresh", self.refresh_guests),
@@ -1338,7 +1346,7 @@ class MainWindow(QMainWindow):
             return
         self.guests.selectRow(index.row())
         menu = QMenu(self)
-        for key in ("start", "stop", "restart", "suspend", "console", "display", "ssh", "rdp", "guest_vnc", "pair", "stream", "info", "snapshot"):
+        for key in ("start", "stop", "restart", "suspend", "console", "display", "ssh", "rdp", "guest_vnc", "pair", "stream", "info", "agent_info", "desktop_config", "snapshot"):
             menu.addAction(self._controls[key]["action"])
         menu.addSeparator()
         for key in ("reset", "poweroff", "rollback", "destroy"):
@@ -1448,7 +1456,10 @@ class MainWindow(QMainWindow):
             self._status.setText("No graphical console available")
             return
         try:
-            if target.startswith("vnc://") and shutil.which("krdc"):
+            native = native_view_argv(name, endpoint)
+            if native:
+                subprocess.Popen(native)
+            elif target.startswith("vnc://") and shutil.which("krdc"):
                 subprocess.Popen(["krdc", target])
             elif shutil.which("vncviewer"):
                 address = target.removeprefix("vnc://")
@@ -1463,6 +1474,90 @@ class MainWindow(QMainWindow):
             self._status.setText(str(error))
             return
         self._status.setText(f"Opened graphical console for {name}")
+
+    def configure_native_display(self):
+        name = self._need_guest()
+        if not name or not self._controls["desktop_config"]["action"].isEnabled():
+            return
+        def features(out):
+            available = {row["FEATURE"] for row in parse_table(out) if row.get("AVAILABLE") == "Yes"}
+            self._run(command_argv(["desktop", "settings", "-J", name]),
+                      lambda settings: self._native_display_dialog(name, available, parse_table(settings)))
+        self._run(command_argv(["desktop", "features", "-J"]), features)
+
+    def _native_display_dialog(self, name, available, rows):
+        settings = rows[0] if rows else {}
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Native display — {name}")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        renderer = QComboBox()
+        renderer.addItem("Legacy display configuration", "off")
+        if "local-console" in available:
+            renderer.addItem("Native firmware console", "console")
+        if "ivshmem" in available:
+            renderer.addItem("GPU capture (IVSHMEM)", "ivshmem")
+        if "virtio-gpu" in available:
+            renderer.addItem("VirtIO GPU 2D", "2d")
+            renderer.addItem("VirGL OpenGL", "virgl")
+        if "venus" in available:
+            renderer.addItem("Venus Vulkan (experimental)", "venus")
+        renderer.setCurrentIndex(max(0, renderer.findData(settings.get("DISPLAY", "off"))))
+        agent = QCheckBox("Enable native QEMU guest agent")
+        agent.setEnabled("guest-agent" in available)
+        agent.setChecked(agent.isEnabled() and settings.get("AGENT") == "yes")
+        resolution = QLineEdit(settings.get("RESOLUTION", "1920x1080"))
+        fps = QSpinBox()
+        fps.setRange(1, 240)
+        try:
+            fps.setValue(int(settings.get("FPS", 120)))
+        except (TypeError, ValueError):
+            fps.setValue(120)
+        scanout = QLineEdit(settings.get("SCANOUT", "64M"))
+        resources = QLineEdit(settings.get("RESOURCES", "256M"))
+        aperture = QLineEdit(settings.get("APERTURE", "4G"))
+        render_node = QLineEdit(settings.get("RENDER_NODE", "/dev/dri/renderD128"))
+        balloon = QLineEdit(settings.get("BALLOON", "off"))
+        balloon.setEnabled("balloon" in available)
+        balloon.setToolTip("off, auto, 0 for free-page reporting, or an amount to reclaim such as 512M. Requires unwired RAM without PCI passthrough.")
+        for label, widget in (("Display", renderer), ("", agent), ("Resolution", resolution),
+                              ("FPS limit", fps), ("Scanout memory", scanout),
+                              ("GPU resource memory", resources), ("Venus aperture", aperture),
+                              ("DRM render node", render_node), ("Memory balloon", balloon)):
+            form.addRow(label, widget)
+        layout.addLayout(form)
+        def update_fields():
+            mode = renderer.currentData()
+            gpu = mode in ("2d", "virgl", "venus")
+            resolution.setEnabled(mode != "off")
+            fps.setEnabled(mode != "off")
+            scanout.setEnabled(gpu or mode == "ivshmem")
+            resources.setEnabled(gpu)
+            aperture.setEnabled(mode == "venus")
+            render_node.setEnabled(mode in ("virgl", "venus"))
+            if mode == "ivshmem" and scanout.text() == "64M":
+                scanout.setText("128M")
+            if mode == "venus" and resources.text() == "256M":
+                resources.setText("2G")
+        renderer.currentIndexChanged.connect(lambda _: update_fields())
+        update_fields()
+        self._dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        args = ["desktop", "configure", name, renderer.currentData(),
+                "yes" if agent.isChecked() else "no", resolution.text().strip(), str(fps.value()),
+                scanout.text().strip(), resources.text().strip(), aperture.text().strip(), render_node.text().strip(), balloon.text().strip()]
+        self._run(command_argv(args, control=True), mutation=True)
+
+    def host_power(self, mode):
+        if self._confirm("Host power", f"Gracefully stop managed guests and {mode} the FreeBSD host?"):
+            self._run(command_argv(["desktop", "power", mode], control=True), mutation=True)
+
+    def guest_agent_info(self):
+        name = self._need_guest()
+        if name:
+            self._run(command_argv(["desktop", "agent", name, "info"], control=True),
+                      lambda out: self._show_detail(f"{name} guest agent", out))
 
     def stream_settings(self, name):
         raw = self._stream_settings.value(f"stream/{name}", "{}", type=str)
@@ -2836,12 +2931,12 @@ class MainWindow(QMainWindow):
         self.refresh_profiles(quiet=True)
 
 
-def _wake_running():
+def _wake_running(profile=None):
     sock = QLocalSocket()
     sock.connectToServer(SERVER_NAME)
     if not sock.waitForConnected(400):
         return False
-    sock.write(b"show\n")
+    sock.write((f"profile {profile}\n" if profile else "show\n").encode())
     sock.flush()
     sock.waitForBytesWritten(400)
     sock.disconnectFromServer()
@@ -2853,12 +2948,15 @@ def run(argv):
     app.setApplicationName("vm-bhyve")
     app.setDesktopFileName("vm-bhyve")
     app.setQuitOnLastWindowClosed(False)
-    if _wake_running():
+    profile = argv[argv.index("--profile") + 1] if "--profile" in argv and argv.index("--profile") + 1 < len(argv) else None
+    if profile and not valid_identifier(profile):
+        return 64
+    if _wake_running(profile):
         return 0
     server = QLocalServer()
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
     if not server.listen(SERVER_NAME):
-        if _wake_running():
+        if _wake_running(profile):
             return 0
         QLocalServer.removeServer(SERVER_NAME)
         if not server.listen(SERVER_NAME):
@@ -2870,6 +2968,8 @@ def run(argv):
         window.hide()
     else:
         window.show()
+    if profile:
+        QTimer.singleShot(0, lambda: window.apply_named(profile))
     return app.exec()
 
 
@@ -2878,5 +2978,8 @@ def _accept(server, window):
     if sock is None:
         return
     sock.waitForReadyRead(200)
+    request = bytes(sock.readAll()).decode("utf-8", "replace").strip()
     window.present()
+    if request.startswith("profile ") and valid_identifier(request[8:]):
+        window.apply_named(request[8:])
     sock.disconnectFromServer()

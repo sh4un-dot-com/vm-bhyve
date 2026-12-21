@@ -95,6 +95,39 @@ These are illustrative records. The first matching line determines eligibility. 
 
 Manual console GPU handoff requires an explicitly configured `allow_console="yes"` in the profile and `passthru_console="yes"` for the guest's launch checks. The wizard excludes it. Keep a working host display or alternate administrative connection and use a separate guest GPU.
 
+## FreeBSD workstation integration
+
+The [FreeBSD workstation fork](https://github.com/sh4un-dot-com/freebsd-src) includes the native vmprofile runner, local display viewer, guest-agent client, USB ownership helper and coordinated host sleep. Install matching versions of both projects. The desktop installer can bundle the adjacent vm-bhyve checkout or install a selected checkout via `BSDINSTALL_VM_BHYVE_SOURCE`.
+
+```sh
+vm desktop features -T
+vm desktop configure fedora-dev 2d yes
+vm desktop configure gamebox ivshmem yes 3840x2160 120 128M 256M 4G /dev/dri/renderD128 off
+vm desktop settings -J gamebox
+vm desktop agent gamebox info
+vm desktop power sleep
+```
+
+The display options are `off` (retain existing graphics settings), `auto` (use the local firmware console where supported), `console`, `2d`, `virgl`, `venus` and `ivshmem`. The latter supports the workstation's Linux `vmframe` GPU capture producer. Virtual GPU rendering uses a host DRM render node. Venus remains experimental until physical FreeBSD DRM, Vulkan and Linux guest compatibility testing is complete. Install the QEMU guest agent inside the guest and enable its service. The local console socket is accessible to wheel members and the agent socket is root-only. Plasma launches the display-only `vmcenter --view` window for the local endpoint, with accelerated scanout or capture selected automatically.
+
+The two managers share the host registry and exclusive file, PCI and USB reservations. Each reserves its guest before launch and retains ownership while a failed cleanup needs recovery. Use `vm desktop recover <guest>` after the guest has stopped if its device or display journal remains present. `vm desktop ensure <guest>` starts a stopped guest or succeeds if its managed worker is already active. The desktop power hook stops every managed guest with a functioning agent, restores host device ownership, and restarts the recorded guests on wake. Sleep and hibernate must be supported by the running FreeBSD kernel and firmware.
+
+For individual devices, add numbered settings to the stopped guest's configuration. These are distinct physical device selectors for the workstation's native xHCI and evdev implementations. Inspect `usbconfig list`, `usbconfig -d ugen1.5 dump_device_desc` and available `/dev/input/event*` nodes to identify the actual devices.
+
+```ini
+usb0_bus="1"
+usb0_address="5"
+usb0_vendor="0x1234"
+usb0_product="0x5678"
+# Optional USB serial identity
+# usb0_serial="controller-serial"
+input0_path="/dev/input/event4"
+passthru0_wc_bars="auto"
+passthru0_irq_cpu="2"
+```
+
+Use consecutive indices starting at zero. USB uses the physical bus/address, vendor/product and optional serial to verify the device generation before detaching host drivers. The launch records that generation for bhyve and restores the original interface configuration and driver ownership on exit or recovery. A USB device and its host evdev endpoint should be assigned through only one path. Whole-controller PCI passthrough continues to provide the full native guest USB driver path for demanding VR and audio devices. The opt-in PPT settings apply to an existing `passthru0` PCI function and are restored when the devices are released.
+
 ## Configure workspace profiles
 
 `vm init` seeds the example profiles and PCI quirks file. Use `vm profile init` to add missing examples later. Edit profiles under the mounted default datastore's `.config/profiles/` directory. Existing profiles are preserved when examples are installed or initialized.

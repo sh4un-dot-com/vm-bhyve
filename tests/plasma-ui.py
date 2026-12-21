@@ -10,6 +10,7 @@ import sys
 import tempfile
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 from importlib.machinery import SourceFileLoader
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -94,6 +95,11 @@ eq(mod.valid_snap("2026-12-20-12:30:00"), True, "generated snapshot name")
 eq(mod.vnc_target("0.0.0.0:5901"), "vnc://127.0.0.1:5901", "local display")
 eq(mod.vnc_target("[::1]:5902"), "vnc://[::1]:5902", "IPv6 display")
 eq(mod.vnc_target("host:70000"), "", "invalid port")
+with patch.object(mod.os, "access", return_value=True):
+    eq(mod.native_view_argv("myguest", "/var/run/bhyve-view/myguest/console.sock"),
+       [mod.NATIVE_VIEWER, "--view", "myguest"], "integrated local viewer")
+    eq(mod.native_view_argv("myguest", "/var/run/bhyve-view/other/console.sock"), None,
+       "viewer must match guest identity")
 eq(mod.parse_table('[{"NAME":"myguest","IP":"192.0.2.10"}]'), [{"NAME": "myguest", "IP": "192.0.2.10"}], "JSON table")
 eq(mod.guest_addresses("-,192.0.2.10,2001:db8::1,invalid"), ["192.0.2.10", "2001:db8::1"], "address list")
 eq(mod.remote_url("rdp", "2001:db8::1"), "rdp://[2001:db8::1]", "IPv6 RDP")
@@ -192,6 +198,18 @@ eq(helper.validate("control", ["jail", "start", "web"]), True, "jail lifecycle")
 
 eq(helper.validate("read", ["watch", "-q", "-i", "5", "-v", "-j"]), True, "batched watcher")
 eq(helper.validate("read", ["watch", "-i", "5000"]), False, "watch interval bounds")
+eq(helper.validate("read", ["desktop", "features", "-J"]), True, "native capabilities")
+eq(helper.validate("read", ["desktop", "configure", "myguest", "venus", "yes"]), False, "native configuration protected")
+eq(helper.validate("control", ["desktop", "configure", "myguest", "venus", "yes",
+                             "1920x1080", "120", "64M", "2G", "4294967296", "/dev/dri/renderD128"]), True, "Venus settings")
+eq(helper.validate("control", ["desktop", "configure", "myguest", "ivshmem", "yes",
+                             "3840x2160", "120", "128M", "2G", "4G", "/dev/dri/renderD128", "auto"]), True, "native capture and balloon settings")
+eq(helper.validate("control", ["desktop", "configure", "myguest", "2d", "yes",
+                             "1920x1080", "120", "64M", "256M", "4G", "/dev/dri/renderD128", "-1"]), False, "invalid balloon size")
+eq(helper.validate("control", ["desktop", "configure", "myguest", "venus", "yes",
+                             "1920x1080", "120", "64M", "2G", "4G", "/dev/mem"]), False, "invalid render node")
+eq(helper.validate("control", ["desktop", "agent", "myguest", "shutdown"]), True, "guest agent shutdown")
+eq(helper.validate("control", ["desktop", "power", "hibernate"]), True, "workspace hibernate")
 eq(helper.validate("read", ["perf", "plan", "-J", "gaming"]), True, "performance preview")
 eq(helper.validate("read", ["perf", "apply", "gaming"]), False, "performance mutation protected")
 eq(helper.validate("control", ["perf", "benchmark", "-J", "-n", "10", "-s", "baseline", "myguest"]), True, "saved benchmark")

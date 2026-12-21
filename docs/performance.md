@@ -107,6 +107,25 @@ vm perf jail-limit web writeiops 500
 
 Use `off` in place of a limit to remove that resource cap. This changes the live jail RCTL rule. For persistence, arrange jail startup configuration or a trusted profile hook. The Jails page provides current limits and the same controls. See [cpuset(1)](https://man.freebsd.org/cgi/man.cgi?query=cpuset&sektion=1) and [rctl(8)](https://man.freebsd.org/cgi/man.cgi?query=rctl&sektion=8).
 
+## Native VirtIO, memory and ARC controls
+
+On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/freebsd-src), `vm desktop features` detects the installed schema and kernel capabilities. Native settings are carried into the real bhyve configuration and validated before launch.
+
+| Guest key | Effect |
+| --- | --- |
+| `virtio_modern=auto` | Modern VirtIO PCI transport when supported |
+| `disk0_queues=auto`, `disk0_io_threads=auto` | Choose up to eight block queues and workers from the guest vCPU count |
+| `network0_rx_direct=auto` | Direct receive into guest buffers on a supported TAP backend |
+| `io_affinity=0-1` | Place bhyve I/O workers on reserved host CPUs |
+| `perf_reserve_memory=2G` | Carry the actual guest, shared-region and GPU allocations into host memory admission |
+| `cache_warm=256M` | Opt-in bounded working-set learning and ARC warming before launch |
+| `balloon_size=auto` | Enable free-page reporting for compatible unwired guests without PCI passthrough |
+| `balloon_size=512M` | Ask the guest to inflate its balloon by that amount, with free-page reporting |
+
+`balloon_size=0` explicitly enables reporting without requesting inflation, and `off` disables the device. The kernel reclaims guest-reported free RAM, skips temporarily wired or busy pages, excludes device mappings and refuses reclamation while passthrough DMA is active. A 4 KiB host page size is required for the current implementation. Guest support and actual performance need validation. The foreground wired GPU workload continues to use its fully allocated DMA-safe RAM. Native GPU and IVSHMEM buffers count toward the manager's resource estimates and the kernel's launch admission.
+
+The `auto` feature settings in the Linux templates resolve against the running host, including stock FreeBSD without these extensions. Explicit native requests require the corresponding capability. For cache warming, use the workstation `vmcache` helper and compare ARC pressure and I/O results under realistic concurrent guest loads.
+
 ## Live metrics and saved reports
 
 ```sh

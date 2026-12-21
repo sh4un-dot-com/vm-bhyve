@@ -1,0 +1,881 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Integration with the FreeBSD workstation fork. Probe the running bhyve
+# configuration schema instead of assuming support from an OS release number.
+
+native::schema(){
+    if [ -z "${NATIVE_SCHEMA_LOADED}" ]; then
+        NATIVE_SCHEMA=$(bhyve -o help 2>/dev/null) || NATIVE_SCHEMA=""
+        NATIVE_SCHEMA_LOADED=yes
+    fi
+}
+
+native::has(){
+    native::schema
+    printf '%s\n' "${NATIVE_SCHEMA}" | grep -Fxq "$1"
+}
+
+native::pci_device(){
+    if [ -z "${NATIVE_PCI_LOADED}" ]; then
+        NATIVE_PCI=$(bhyve -s help 2>/dev/null) || NATIVE_PCI=""
+        NATIVE_PCI_LOADED=yes
+    fi
+    printf '%s\n' "${NATIVE_PCI}" | grep -Fxq "$1"
+}
+
+native::feature(){
+    case "$1" in
+        modern-virtio) native::has pci.B.S.F.modern && native::has pci.B.S.F.num_queues && native::has pci.B.S.F.rx_direct ;;
+        block-queues) native::has pci.B.S.F.num_queues && native::has pci.B.S.F.io_threads ;;
+        direct-rx) native::has pci.B.S.F.rx_direct ;;
+        memory-admission) native::has memory.host_reserve ;;
+        balloon) native::pci_device virtio-balloon && native::has pci.B.S.F.balloon_size &&
+            [ "$(sysctl -n hw.vmm.mem_reclaim 2>/dev/null)" = 1 ] ;;
+        io-affinity) native::has io.cpuset ;;
+        cache-profile) native::has pci.B.S.F.cache_profile ;;
+        local-console) native::has pci.B.S.F.rfb_mode && native::has pci.B.S.F.fps ;;
+        guest-agent) native::has pci.B.S.F.port.N.mode && native::feature modern-virtio ;;
+        host-usb) native::pci_device xhci && native::has pci.B.S.F.slot.N.plugtime ;;
+        virtio-input) native::pci_device virtio-input && native::has pci.B.S.F.modern ;;
+        virtio-gpu) native::feature local-console && native::pci_device virtio-gpu && native::has pci.B.S.F.renderer && native::has pci.B.S.F.resource_memory && native::has pci.B.S.F.viewer ;;
+        ivshmem) native::feature local-console && native::pci_device ivshmem && native::has pci.B.S.F.viewer ;;
+        venus) native::feature virtio-gpu && native::has pci.B.S.F.host_visible && [ "$(sysctl -n hw.vmm.user_mem_mapping 2>/dev/null)" = 1 ] ;;
+        *) return 1 ;;
+    esac
+}
+
+native::features(){
+    local _tsv _feature _available
+    if [ "$1" = -J ] && [ "$#" -eq 1 ]; then util::json_output native::features -T; return $?; fi
+    if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then return 1; fi
+    native::schema
+    util::table_row "${_tsv}" '%-24s %s\n' FEATURE AVAILABLE
+    for _feature in modern-virtio block-queues direct-rx memory-admission balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus; do
+        _available=No
+        native::feature "${_feature}" && _available=Yes
+        util::table_row "${_tsv}" '%-24s %s\n' "${_feature}" "${_available}"
+    done
+}
+
+native::require(){
+    native::feature "$1" || {
+        echo "The installed bhyve does not support $1; see vm desktop features" >&2
+        return 1
+    }
+}
+
+# All callers use the same normalized settings. Use bytes for memory math and
+# the original validated size strings in the bhyve device configuration.
+native::settings(){
+    local _loader _ppt
+    config::get NATIVE_DISPLAY desktop_display off || true
+    config::get NATIVE_AGENT desktop_agent no || true
+    if [ "${NATIVE_DISPLAY}" = auto ]; then
+        config::get _loader loader "" || true
+        NATIVE_DISPLAY=off
+        case "${VM_HOST_ARCH}:${_loader}" in
+            amd64:uefi*|x86_64:uefi*) native::feature local-console && NATIVE_DISPLAY=console ;;
+        esac
+    fi
+    if [ "${NATIVE_AGENT}" = auto ]; then
+        native::feature guest-agent && NATIVE_AGENT=yes || NATIVE_AGENT=no
+    fi
+    config::get NATIVE_MODERN virtio_modern no || true
+    local _region=64M
+    [ "${NATIVE_DISPLAY}" != ivshmem ] || _region=128M
+    config::get NATIVE_REGION desktop_scanout_memory "${_region}" || true
+    config::get NATIVE_RESOURCES desktop_resource_memory "" || true
+    if [ -z "${NATIVE_RESOURCES}" ]; then
+        [ "${NATIVE_DISPLAY}" = venus ] && NATIVE_RESOURCES=2G || NATIVE_RESOURCES=256M
+    fi
+    config::get NATIVE_APERTURE desktop_host_visible 4G || true
+    config::get NATIVE_RENDER_NODE desktop_rendernode /dev/dri/renderD128 || true
+    config::get NATIVE_RESOLUTION desktop_resolution 1920x1080 || true
+    config::get NATIVE_FPS desktop_fps 120 || true
+    config::get NATIVE_CACHE cache_warm "" || true
+    config::get NATIVE_IO io_affinity "" || true
+    config::get NATIVE_BALLOON_SETTING balloon_size off || true
+    NATIVE_BALLOON=${NATIVE_BALLOON_SETTING}
+    if [ "${NATIVE_BALLOON}" = auto ]; then
+        config::get _ppt passthru0 "" || true
+        if [ -z "${_ppt}" ] && ! config::yesno wired_memory && native::feature balloon; then
+            NATIVE_BALLOON=0
+        else
+            NATIVE_BALLOON=off
+        fi
+    fi
+    config::get NATIVE_RESERVE perf_reserve_memory "" || true
+    if [ -z "${NATIVE_RESERVE}" ] && { [ "${NATIVE_DISPLAY}" != off ] || [ -n "${NATIVE_CACHE}" ] || [ "${NATIVE_BALLOON}" != off ]; }; then
+        NATIVE_RESERVE=2G
+    fi
+}
+
+native::size_range(){
+    local _size
+    _size=$(util::size_bytes "$1" 1) || return 1
+    [ "${_size}" -ge "$2" ] && [ "${_size}" -le "$3" ] && [ "$((_size % 4096))" -eq 0 ] || return 1
+    [ "$4" != power2 ] || [ "$((_size & (_size - 1)))" -eq 0 ] || return 1
+    printf '%s\n' "${_size}"
+}
+
+native::gpu_bytes(){
+    local _region _resources _limit=1073741824 _image _width _height
+    case "${NATIVE_DISPLAY}" in
+        off|console) echo 0; return 0 ;;
+        venus) _limit=17179869184 ;;
+    esac
+    _region=$(native::size_range "${NATIVE_REGION}" 1048576 536870912 power2) || return 1
+    _resources=$(native::size_range "${NATIVE_RESOURCES}" 16777216 "${_limit}") || return 1
+    _width=${NATIVE_RESOLUTION%x*}; _height=${NATIVE_RESOLUTION#*x}
+    [ "${_width}x${_height}" = "${NATIVE_RESOLUTION}" ] &&
+        util::positive_integer "${_width}" 3840 && util::positive_integer "${_height}" 2160 || return 1
+    [ "$((_width * _height * 4))" -le "$(((_region - 4096) / 2 - 64))" ] &&
+        [ "$((_width * _height * 4))" -le "${_resources}" ] || return 1
+    if [ "${NATIVE_DISPLAY}" = 2d ]; then
+        _image=$((_region / 2))
+        [ "${_image}" -le 33177600 ] || _image=33177600
+    else
+        _image=16842752
+    fi
+    printf '%s\n' "$((_region + _resources + _image))"
+}
+
+# IVSHMEM uses the same two-slot frame format as the native GPU viewer.
+native::shared_bytes(){
+    local _region _width _height
+    _region=$(native::size_range "${NATIVE_REGION}" 1048576 536870912 power2) || return 1
+    _width=${NATIVE_RESOLUTION%x*}; _height=${NATIVE_RESOLUTION#*x}
+    [ "${_width}x${_height}" = "${NATIVE_RESOLUTION}" ] &&
+        util::positive_integer "${_width}" 3840 && util::positive_integer "${_height}" 2160 || return 1
+    [ "$((_width * _height * 4))" -le "$(((_region - 4096) / 2 - 64))" ] || return 1
+    printf '%s\n' "${_region}"
+}
+
+# Used by existing performance plans as well as the launch path.
+native::display_bytes(){
+    native::settings
+    case "${NATIVE_DISPLAY}" in
+        ivshmem) native::shared_bytes ;;
+        *) native::gpu_bytes ;;
+    esac
+}
+
+native::disk_settings(){
+    local _cpu
+    config::get _queues "disk$1_queues" "" || true
+    config::get _threads "disk$1_io_threads" "" || true
+    if [ "${_queues}" = auto ] || [ "${_threads}" = auto ]; then
+        if native::feature block-queues; then
+            config::get _cpu cpu 1 || true
+            _cpu=$(util::cpu_count "${_cpu}") || _cpu=1
+            [ "${_cpu}" -le 8 ] || _cpu=8
+        else
+            _cpu=""
+        fi
+        [ "${_queues}" != auto ] || _queues="${_cpu}"
+        [ "${_threads}" != auto ] || _threads="${_cpu}"
+    fi
+}
+
+native::rx_setting(){
+    local _backend
+    config::get _rx "network$1_rx_direct" no || true
+    if [ "${_rx}" = auto ]; then
+        config::get _backend "network$1_backend" tap || true
+        if [ "${_backend}" = tap ] && native::feature direct-rx; then _rx=yes; else _rx=no; fi
+    fi
+}
+
+native::validate(){
+    local _loader _n=0 _type _queues _threads _rx _backend _bytes _option _bus _address _vendor _product _serial _memory _ppt
+    native::settings
+    case "${NATIVE_DISPLAY}" in
+        off) ;;
+        console|2d|virgl|venus|ivshmem)
+            config::get _loader loader "" || true
+            case "${VM_HOST_ARCH}:${_loader}" in amd64:uefi*|x86_64:uefi*) ;; *) echo "Native display requires an amd64 UEFI guest" >&2; return 1 ;; esac
+            native::require local-console || return 1
+            if config::get _option vnc_password && [ -n "${_option}" ]; then
+                echo "Native local displays use wheel-only sockets; remove vnc_password" >&2; return 1
+            fi
+            util::positive_integer "${NATIVE_FPS}" 240 || return 1
+            printf '%s\n' "${NATIVE_RESOLUTION}" | grep -Eq '^[0-9]+x[0-9]+$' &&
+                util::positive_integer "${NATIVE_RESOLUTION%x*}" 3840 &&
+                util::positive_integer "${NATIVE_RESOLUTION#*x}" 2160 || return 1
+            if [ "${NATIVE_DISPLAY}" = ivshmem ]; then
+                native::require ivshmem && native::shared_bytes >/dev/null || return 1
+            elif [ "${NATIVE_DISPLAY}" != console ]; then
+                native::require virtio-gpu || return 1
+                native::gpu_bytes >/dev/null || { echo "Invalid native GPU memory budget or resolution" >&2; return 1; }
+                case "${NATIVE_DISPLAY}" in
+                    virgl|venus)
+                        case "${NATIVE_RENDER_NODE}" in /dev/dri/renderD[0-9]*) ;; *) echo "Invalid DRM render node" >&2; return 1 ;; esac
+                        printf '%s\n' "${NATIVE_RENDER_NODE}" | grep -Eq '^/dev/dri/renderD[0-9]+$' || return 1
+                        if [ -z "${VM_TEST_ROOT}" ] && { [ ! -c "${NATIVE_RENDER_NODE}" ] || [ ! -x /usr/libexec/bhyve-virgl-renderer ]; }; then
+                            echo "The configured DRM render node or bhyve renderer helper is unavailable" >&2; return 1
+                        fi
+                        ;;
+                esac
+                if [ "${NATIVE_DISPLAY}" = venus ]; then
+                    native::require venus || return 1
+                    native::size_range "${NATIVE_APERTURE}" 67108864 17179869184 power2 >/dev/null || return 1
+                fi
+            fi ;;
+        *) echo "desktop_display must be off, console, 2d, virgl, venus or ivshmem" >&2; return 1 ;;
+    esac
+    case "${NATIVE_AGENT}" in
+        yes)
+            native::require guest-agent || return 1
+            if printf '%s\n' "${VM_CONFIG}" | grep -Eq '^virt_console[0-9]+=org\.qemu\.guest_agent\.0$'; then
+                echo "Remove the duplicate legacy guest-agent port before enabling desktop_agent" >&2; return 1
+            fi ;;
+        no) ;;
+        *) echo "desktop_agent must be yes or no" >&2; return 1 ;;
+    esac
+    case "${NATIVE_MODERN}" in
+        yes) native::require modern-virtio || return 1 ;;
+        auto|no) ;;
+        *) echo "virtio_modern must be auto, yes or no" >&2; return 1 ;;
+    esac
+    if [ "${NATIVE_BALLOON}" != off ]; then
+        native::require balloon || return 1
+        config::get _ppt passthru0 "" || true
+        if [ -n "${_ppt}" ] || config::yesno wired_memory; then
+            echo "VirtIO balloon requires unwired memory and no PCI passthrough" >&2; return 1
+        fi
+        printf '%s\n' "${NATIVE_BALLOON}" | grep -Eq '^(0|[1-9][0-9]*[kKmMgGtT])$' || return 1
+        _bytes=$(util::size_bytes "${NATIVE_BALLOON}" 1) || return 1
+        config::get _memory memory "" || true
+        _memory=$(util::size_bytes "${_memory}" 1048576) || return 1
+        [ "${_bytes}" -lt "${_memory}" ] && [ "$((_bytes % 4096))" -eq 0 ] &&
+            [ "$((_bytes / 4096))" -le 4294967295 ] || return 1
+    fi
+    if [ -n "${NATIVE_IO}" ]; then
+        native::require io-affinity || return 1
+        printf '%s\n' "${NATIVE_IO}" | grep -Eq '^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$' || return 1
+    fi
+    if [ -n "${NATIVE_CACHE}" ]; then
+        native::require cache-profile && native::require memory-admission || return 1
+        _bytes=$(util::size_bytes "${NATIVE_CACHE}" 1) || return 1
+        [ "${_bytes}" -gt 0 ] || return 1
+    fi
+    if [ -n "${NATIVE_RESERVE}" ]; then
+        util::size_bytes "${NATIVE_RESERVE}" 1 >/dev/null || return 1
+    fi
+    while config::get _type "disk${_n}_type" && [ -n "${_type}" ]; do
+        native::disk_settings "${_n}"
+        if [ -n "${_queues}${_threads}" ]; then
+            native::require block-queues || return 1
+            [ "${_type}" = virtio-blk ] || { echo "Disk queues and I/O workers require virtio-blk" >&2; return 1; }
+            [ -z "${_queues}" ] || util::positive_integer "${_queues}" 16 || return 1
+            [ -z "${_threads}" ] || util::positive_integer "${_threads}" 32 || return 1
+        fi
+        _n=$((_n + 1))
+    done
+    _n=0
+    while config::get _type "network${_n}_type" && [ -n "${_type}" ]; do
+        native::rx_setting "${_n}"
+        if [ "${_rx}" = yes ]; then
+            config::get _backend "network${_n}_backend" tap || true
+            [ "${_type}" = virtio-net ] && [ "${_backend}" = tap ] && native::require direct-rx || {
+                echo "Direct receive requires a VirtIO TAP interface" >&2; return 1; }
+        elif [ "${_rx}" != no ]; then
+            echo "network${_n}_rx_direct must be yes or no" >&2; return 1
+        fi
+        _n=$((_n + 1))
+    done
+    _n=0
+    while config::get _type "passthru${_n}" && [ -n "${_type}" ]; do
+        config::get _option "passthru${_n}_wc_bars" "" || true
+        if [ -n "${_option}" ]; then
+            case "${_option}" in auto|[0-9]|[1-5][0-9]|6[0-3]|0x[0-3][0-9a-fA-F]|0x[0-9a-fA-F]) ;; *) echo "Invalid PPT write-combining BAR mask" >&2; return 1 ;; esac
+        fi
+        config::get _option "passthru${_n}_irq_cpu" "" || true
+        case "${_option}" in ""|auto|-1|0) ;; *) util::positive_integer "${_option}" 65535 || return 1 ;; esac
+        _n=$((_n + 1))
+    done
+    _n=0
+    while config::get _type "input${_n}_path" && [ -n "${_type}" ]; do
+        native::require virtio-input || return 1
+        printf '%s\n' "${_type}" | grep -Eq '^/dev/input/event[0-9]+$' || return 1
+        [ -n "${VM_TEST_ROOT}" ] || [ -c "${_type}" ] || { echo "Input device ${_type} is unavailable" >&2; return 1; }
+        _n=$((_n + 1))
+    done
+    _n=0
+    while config::get _bus "usb${_n}_bus" && [ -n "${_bus}" ]; do
+        native::require host-usb || return 1
+        config::get _loader loader "" || true
+        case "${_loader}" in uefi*|uboot) ;; *) echo "Managed USB devices require a ROM-booted guest" >&2; return 1 ;; esac
+        config::get _address "usb${_n}_address" && config::get _vendor "usb${_n}_vendor" &&
+            config::get _product "usb${_n}_product" || return 1
+        [ "${_bus}" = 0 ] || util::positive_integer "${_bus}" 255 || return 1
+        util::positive_integer "${_address}" 127 || return 1
+        for _option in "${_vendor}" "${_product}"; do
+            printf '%s\n' "${_option}" | grep -Eq '^0[xX][0-9a-fA-F]{4}$' || return 1
+        done
+        config::get _serial "usb${_n}_serial" "" || true
+        if ! printf '%s\n' "${_serial}" | grep -Eq '^[a-zA-Z0-9_.:+/@-]*$'; then
+            echo "USB serial contains unsupported characters" >&2; return 1
+        fi
+        _n=$((_n + 1))
+    done
+    return 0
+}
+
+native::modern(){
+    [ "${NATIVE_MODERN}" = yes ] || { [ "${NATIVE_MODERN}" = auto ] && native::feature modern-virtio; }
+}
+
+native::run_options(){
+    native::settings
+    if [ -n "${NATIVE_RESERVE}" ] && native::feature memory-admission; then
+        _opts="${_opts} -o memory.host_reserve=${NATIVE_RESERVE}"
+    fi
+    [ -z "${NATIVE_IO}" ] || _opts="${_opts} -o io.cpuset=${NATIVE_IO}"
+    return 0
+}
+
+native::disk_options(){
+    local _queues _threads _hint
+    if [ "${_type}" = virtio-blk ]; then
+        native::disk_settings "${_num}"
+        if native::modern || { [ -n "${_queues}" ] && [ "${_queues}" -gt 1 ]; }; then
+            _opts="${_opts:+${_opts},}modern=true"
+        fi
+        [ -z "${_queues}" ] || _opts="${_opts:+${_opts},}num_queues=${_queues}"
+        [ -z "${_threads}" ] || _opts="${_opts:+${_opts},}io_threads=${_threads}"
+        if [ -n "${NATIVE_CACHE}" ]; then
+            _hint="${VM_DS_PATH}/${_name}/.bhyve-cache/disk${_num}"
+            if printf '%s\n' "${_hint}" | grep -q '[[:space:],]'; then
+                echo "Cache profile path contains unsupported characters" >&2; return 1
+            fi
+            (umask 077; mkdir -p "${_hint%/*}") || return 1
+            [ ! -L "${_hint%/*}" ] && [ ! -L "${_hint}" ] || return 1
+            _opts="${_opts:+${_opts},}cache_profile=${_hint}"
+        fi
+    fi
+    return 0
+}
+
+native::network_options(){
+    local _rx
+    [ "${_emulation}" = virtio-net ] || return 0
+    native::modern && _devices="${_devices},modern=true"
+    native::rx_setting "${_num}"
+    [ "${_rx}" != yes ] || _devices="${_devices},rx_direct=true"
+    return 0
+}
+
+native::resource_helper(){
+    printf '%s\n' /usr/local/sbin/vmprofile
+}
+
+native::resource_file(){
+    printf '%s/vm-bhyve-resources/%s\n' "$(device::common_root)" "$1"
+}
+
+native::resource_conflict(){
+    printf '%s\n---\n%s\n' "$1" "$2" | awk -F '\t' '
+        $0 == "---" { second=1; next }
+        NF != 2 { next }
+        !second { if (seen[$2] != "w") seen[$2]=$1; next }
+        $2 in seen && ($1 == "w" || seen[$2] == "w") { print $2; exit }'
+}
+
+native::reserve_resources_locked(){
+    local _resources="$1" _root _record _other _conflict _helper
+    _root=$(device::common_root)
+    if [ -e "${_root}/sleep.guard" ]; then return 1; fi
+    _record=$(native::registry_file "${_name}")
+    [ "$(device::file_get "${_record}" pid)" = "$$" ] || return 1
+    _conflict=$(printf '%s\n' "${_resources}" | awk -F '\t' 'NF==2 {if ($2 in seen && ($1=="w" || seen[$2]=="w")) {print $2;exit}; seen[$2]=$1}')
+    [ -z "${_conflict}" ] || { echo "Guest repeats exclusive resource ${_conflict}" >&2; return 1; }
+    _helper=$(native::resource_helper)
+    for _record in "${_root}/active" "${_root}"/guests/*/active; do
+        [ -d "${_record}" ] || continue
+        if [ -f "${_record}/resources" ]; then
+            _other=$(cat "${_record}/resources") || return 1
+        elif [ -f "${_record}/config" ]; then
+            _other=$("${_helper}" resources "${_record}/config") || return 1
+        else
+            return 1
+        fi
+        _conflict=$(native::resource_conflict "${_resources}" "${_other}")
+        [ -z "${_conflict}" ] || { echo "${_conflict} is reserved by a FreeBSD profile" >&2; return 1; }
+    done
+    for _record in "${_root}"/vm-bhyve-resources/*; do
+        [ -f "${_record}" ] && [ "${_record##*/}" != "${_name}" ] || continue
+        _other=$(cat "${_record}") || return 1
+        _conflict=$(native::resource_conflict "${_resources}" "${_other}")
+        [ -z "${_conflict}" ] || { echo "${_conflict} is reserved by ${_record##*/}" >&2; return 1; }
+    done
+    util::write_record "$(native::resource_file "${_name}")" "${_resources}"
+}
+
+native::usb_config(){
+    printf '%s/vm-bhyve-usb/%s/overrides\n' "$(device::common_root)" "$1"
+}
+
+native::release_usb(){
+    local _helper
+    [ -d "$(dirname "$(native::usb_config "$1")")" ] || return 0
+    _helper=$(native::resource_helper)
+    [ -x "${_helper}" ] && "${_helper}" usb-release "$1"
+}
+
+native::reserve_launch_locked(){
+    local _resources="$1" _config="$2" _helper="$3"
+    native::reserve_resources_locked "${_resources}" || return 1
+    if [ -f "$(native::usb_config "${_name}")" ] ||
+        grep -Eq '^pci\.[0-9]+\.[0-9]+\.[0-9]+\.slot\.[0-9]+\.device=hostusb$' "${_config}"; then
+        "${_helper}" usb-claim "${_name}" "${_config}" || return 1
+    fi
+}
+
+native::prepare_launch(){
+    local _config _helper _resources _status _validate="" _usb
+    _helper=$(native::resource_helper)
+    if [ ! -x "${_helper}" ] && [ "${NATIVE_DISPLAY}" = off ] && [ "${NATIVE_AGENT}" = no ] &&
+        [ "${NATIVE_MODERN}" = no ] && [ -z "${NATIVE_CACHE}${NATIVE_IO}${NATIVE_RESERVE}" ] &&
+        ! config::get _usb usb0_bus; then
+        return 0
+    fi
+    # Never attempt a dry run on a bhyve without the configuration-dump API.
+    native::has config.dump || return 0
+    native::has config.validate && _validate="-o config.validate=true"
+    _config=$(mktemp "$(device::runtime_path)/config.XXXXXX") || return 1
+    shift # bhyve executable
+    bhyve -o config.dump=true ${_validate} "$@" > "${_config}"
+    _status=$?
+    if { [ "${_status}" -ne 0 ] && [ "${_status}" -ne 1 ]; } || ! grep -Fxq "name=${_name}" "${_config}"; then
+        rm -f "${_config}"
+        echo "bhyve could not validate the generated guest configuration" >&2
+        return 1
+    fi
+    if [ -x "${_helper}" ]; then
+        if ! _resources=$("${_helper}" resources "${_config}") ||
+            ! device::locked native::reserve_launch_locked "${_resources}" "${_config}" "${_helper}"; then
+            rm -f "${_config}"
+            return 1
+        fi
+    elif grep -Eq '^pci\.[0-9]+\.[0-9]+\.[0-9]+\.slot\.[0-9]+\.device=hostusb$' "${_config}"; then
+        rm -f "${_config}"
+        echo "Managed host USB requires the FreeBSD vmprofile helper" >&2
+        return 1
+    fi
+    if [ "${_run}" -eq 1 ] && [ -n "${NATIVE_CACHE}" ]; then
+        if command -v vmcache >/dev/null 2>&1; then
+            vmcache warm "${_config}" --budget "${NATIVE_CACHE}" || true
+        else
+            util::log guest "${_name}" "vmcache helper is unavailable"
+        fi
+    fi
+    rm -f "${_config}"
+}
+
+# Registry shared with the independent FreeBSD profile runner and sleep hook.
+# device::locked holds the shared registry lock before the vm-bhyve device lock.
+native::registry_file(){
+    printf '%s/vm-bhyve/%s\n' "$(device::common_root)" "$1"
+}
+
+native::view_root(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        printf '%s/bhyve-view\n' "${VM_TEST_ROOT}"
+    else
+        printf '%s\n' /var/run/bhyve-view
+    fi
+}
+
+native::profile_owner(){
+    local _bsf="$1" _root _journal _selector
+    _root=$(device::common_root)
+    _selector="pci0:$(printf '%s' "${_bsf}" | tr / :)"
+    for _journal in "${_root}/active" "${_root}"/guests/*/active; do
+        [ -d "${_journal}" ] || continue
+        if awk -v device="${_selector}" '$1==device {found=1} END {exit !found}' "${_journal}/devices" 2>/dev/null; then
+            cat "${_journal}/vm"
+            return 0
+        fi
+    done
+    return 1
+}
+
+native::profile_pins(){
+    local _root _journal
+    _root=$(device::common_root)
+    for _journal in "${_root}/active" "${_root}"/guests/*/active; do
+        [ -f "${_journal}/config" ] || continue
+        awk -F= '/^vcpu\.[0-9]+\.cpuset=/ {
+            n=split($2, ranges, ",");
+            for(i=1;i<=n;i++) {
+                m=split(ranges[i], a, "-");
+                if (a[1]!~/^[0-9]+$/ || (m==2 && (a[2]!~/^[0-9]+$/ || a[2]<a[1])) || m>2) {print "?";continue}
+                end=m==2?a[2]:a[1];
+                if(end>65535) {print "?";continue}
+                for(j=a[1];j<=end;j++) print j;
+            }
+        }' "${_journal}/config"
+    done
+}
+
+native::profile_conflict(){
+    local _root _journal
+    _root=$(device::common_root)
+    for _journal in "${_root}/active" "${_root}"/guests/*/active; do
+        [ -f "${_journal}/vm" ] || continue
+        [ "$(cat "${_journal}/vm")" != "$1" ] || return 0
+    done
+    return 1
+}
+
+native::claim_guest_locked(){
+    local _name="$1" _root _file _config _old
+    _root=$(device::common_root)
+    [ ! -e "${_root}/sleep.guard" ] || { echo "Host sleep transaction is active" >&2; return 1; }
+    ! native::profile_conflict "${_name}" || { echo "${_name} is reserved by vmprofile" >&2; return 1; }
+    _config="${VM_DS_PATH}/${_name}/${_name}.conf"
+    _file=$(native::registry_file "${_name}")
+    if [ -e "${_file}" ]; then
+        [ ! -L "${_file}" ] && [ -f "${_file}" ] || return 1
+        _old=$(device::file_get "${_file}" config)
+        [ "${_old}" = "${_config}" ] || { echo "A previous manager reservation needs recovery: ${_name}" >&2; return 1; }
+        # vm::confirm_stopped has checked the previous worker and VMM.
+        native::release_usb "${_name}" && native::remove_view "${_name}" || return 1
+    fi
+    util::write_record "${_file}" "vm=${_name}" "manager=vm-bhyve" "pid=$$" "start=$(util::process_start $$)" "config=${_config}"
+}
+
+native::release_guest_locked(){
+    local _file
+    _file=$(native::registry_file "$1")
+    [ -f "${_file}" ] || return 0
+    [ "$(device::file_get "${_file}" pid)" = "$$" ] || return 1
+    native::release_usb "$1" && native::remove_view "$1" && rm -f "$(native::resource_file "$1")" "${_file}"
+}
+
+native::view_prepare(){
+    local _root _staging
+    _native_view=""
+    if [ "${NATIVE_DISPLAY}" = off ] && [ "${NATIVE_AGENT}" = no ]; then return 0; fi
+    _root=$(native::view_root)
+    _native_view="${_root}/${_name}"
+    [ "${#_native_view}" -le 89 ] || { echo "Guest name is too long for native sockets" >&2; return 1; }
+    [ ! -L "${_root}" ] && [ ! -e "${_native_view}" ] && [ ! -L "${_native_view}" ] || return 1
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        mkdir -p "${_root}" || return 1
+    else
+        install -d -o root -g wheel -m 0750 "${_root}" || return 1
+    fi
+    _staging=$(mktemp -d "${_root}/.view.XXXXXX") || return 1
+    if [ -z "${VM_TEST_ROOT}" ]; then
+        chgrp wheel "${_staging}" || { rmdir "${_staging}"; return 1; }
+    fi
+    if ! chmod 2750 "${_staging}" || ! native::write_view "${_staging}" starting || ! mv "${_staging}" "${_native_view}"; then
+        rm -f "${_staging}/state"
+        rmdir "${_staging}" || true
+        return 1
+    fi
+}
+
+native::write_view(){
+    local _dir="$1" _phase="$2" _size=0 _console=off _agent=off _shared=off _source=gpu _tmp
+    [ "${NATIVE_DISPLAY}" = off ] || _console=managed
+    [ "${NATIVE_AGENT}" = no ] || _agent=managed
+    case "${NATIVE_DISPLAY}" in
+        2d|virgl|venus) _shared=managed; _size=$(util::size_bytes "${NATIVE_REGION}" 1) || return 1 ;;
+        ivshmem) _shared=managed; _source=ivshmem; _size=$(native::shared_bytes) || return 1 ;;
+    esac
+    _tmp=$(mktemp "${_dir}/state.XXXXXX") || return 1
+    if ! printf '%s\n' "vm=${_name}" "manager=vm-bhyve" "console=${_console}" "agent=${_agent}" \
+        "shared_view=${_shared}" "shared_size=${_size}" "shared_device=${_source}" "phase=${_phase}" > "${_tmp}" ||
+        ! chmod 0640 "${_tmp}" || ! mv -f "${_tmp}" "${_dir}/state"; then
+        rm -f "${_tmp}"
+        return 1
+    fi
+}
+
+native::view_phase(){
+    [ -z "${_native_view}" ] || native::write_view "${_native_view}" "$1"
+}
+
+native::clear_view_sockets(){
+    local _dir="$1" _socket
+    [ -n "${_dir}" ] || return 0
+    for _socket in "${_dir}/console.sock" "${_dir}/agent.sock"; do
+        [ -e "${_socket}" ] || [ -L "${_socket}" ] || continue
+        [ -S "${_socket}" ] && [ ! -L "${_socket}" ] && rm -f "${_socket}" || return 1
+    done
+}
+
+native::remove_view(){
+    local _name="$1" _dir _file
+    _dir="$(native::view_root)/${_name}"
+    [ -e "${_dir}" ] || [ -L "${_dir}" ] || return 0
+    [ -d "${_dir}" ] && [ ! -L "${_dir}" ] && [ -f "${_dir}/state" ] && [ ! -L "${_dir}/state" ] || return 1
+    [ "$(device::file_get "${_dir}/state" manager)" = vm-bhyve ] && [ "$(device::file_get "${_dir}/state" vm)" = "${_name}" ] || return 1
+    native::clear_view_sockets "${_dir}" || return 1
+    # Leave the identity journal available for retry if cleanup is incomplete.
+    for _file in "${_dir}"/* "${_dir}"/.[!.]* "${_dir}"/..?*; do
+        [ -e "${_file}" ] || [ -L "${_file}" ] || continue
+        case "${_file##*/}" in
+            state) ;;
+            agent.lock|state.??????) [ -f "${_file}" ] && [ ! -L "${_file}" ] && rm -f "${_file}" || return 1 ;;
+            *) echo "Unexpected file in native viewer directory: ${_file}" >&2; return 1 ;;
+        esac
+    done
+    rm -f "${_dir}/state" && rmdir "${_dir}"
+}
+
+native::next_slot(){
+    _slot=$((_slot + 1))
+    if [ "${_slot}" -ge "${_maxslots}" ]; then _slot=0; _bus=$((_bus + 1)); _maxslots=32; fi
+}
+
+native::add_devices(){
+    local _prefix _args
+    case "${NATIVE_DISPLAY}" in
+        ivshmem)
+            _devices="${_devices} -s ${_bus}:${_slot}:0,ivshmem,size=${NATIVE_REGION},viewer=true"
+            native::next_slot
+            ;;
+        2d|virgl|venus)
+            _args="size=${NATIVE_REGION},resource_memory=${NATIVE_RESOURCES},viewer=true,renderer=${NATIVE_DISPLAY}"
+            _args="${_args},width=${NATIVE_RESOLUTION%x*},height=${NATIVE_RESOLUTION#*x},fps=${NATIVE_FPS}"
+            [ "${NATIVE_DISPLAY}" = 2d ] || _args="${_args},rendernode=${NATIVE_RENDER_NODE}"
+            [ "${NATIVE_DISPLAY}" != venus ] || _args="${_args},host_visible=${NATIVE_APERTURE}"
+            _devices="${_devices} -s ${_bus}:${_slot}:0,virtio-gpu,${_args}"
+            native::next_slot
+            ;;
+    esac
+    if [ "${NATIVE_AGENT}" = yes ]; then
+        _prefix="pci.${_bus}.${_slot}.0.port.1"
+        _devices="${_devices} -s ${_bus}:${_slot}:0,virtio-console,modern=true"
+        _opts="${_opts} -o ${_prefix}.name=org.qemu.guest_agent.0 -o ${_prefix}.path=${_native_view}/agent.sock -o ${_prefix}.mode=0600"
+        native::next_slot
+    fi
+    if [ "${NATIVE_BALLOON:-off}" != off ]; then
+        _devices="${_devices} -s ${_bus}:${_slot}:0,virtio-balloon,balloon_size=${NATIVE_BALLOON},page_reporting=true"
+        native::next_slot
+    fi
+    native::add_host_devices
+}
+
+native::add_host_devices(){
+    local _n=0 _path _usb_bus _address _vendor _product _serial _prefix _port=0
+    while config::get _path "input${_n}_path" && [ -n "${_path}" ]; do
+        _devices="${_devices} -s ${_bus}:${_slot}:0,virtio-input,${_path}"
+        native::next_slot
+        _n=$((_n + 1))
+    done
+    _n=0
+    while config::get _usb_bus "usb${_n}_bus" && [ -n "${_usb_bus}" ]; do
+        # Four devices per controller also handles four same-speed USB devices.
+        if [ "${_port}" -eq 0 ]; then
+            _devices="${_devices} -s ${_bus}:${_slot}:0,xhci"
+        fi
+        _port=$((_port + 1))
+        _prefix="pci.${_bus}.${_slot}.0.slot.${_port}"
+        config::get _address "usb${_n}_address" && config::get _vendor "usb${_n}_vendor" &&
+            config::get _product "usb${_n}_product" || return 1
+        config::get _serial "usb${_n}_serial" "" || true
+        _opts="${_opts} -o ${_prefix}.device=hostusb -o ${_prefix}.bus=${_usb_bus} -o ${_prefix}.address=${_address}"
+        _opts="${_opts} -o ${_prefix}.vendor=${_vendor} -o ${_prefix}.product=${_product}"
+        [ -z "${_serial}" ] || _opts="${_opts} -o ${_prefix}.serial=${_serial}"
+        _n=$((_n + 1))
+        if [ "${_port}" -eq 4 ]; then
+            native::next_slot
+            _port=0
+        fi
+    done
+    [ "${_port}" -eq 0 ] || native::next_slot
+}
+
+# Reuse the FreeBSD runner's dedicated-link recovery implementation when the
+# kernel reports an unavailable PPT function. Never rebind a failed function.
+native::ppt_recover(){
+    local _guest="$1" _file _bsf _driver _available _helper _pending=""
+    for _file in "$(device::runtime_path)"/owners/*; do
+        [ -f "${_file}" ] && [ "$(head -n 1 "${_file}")" = "${_guest}" ] || continue
+        _bsf=$(printf '%s' "${_file##*/}" | tr '-' '/')
+        _driver=$(device::driver_of "${_bsf}") || continue
+        case "${_driver}" in ppt[0-9]*) ;; *) continue ;; esac
+        _available=$(sysctl -n "dev.ppt.${_driver#ppt}.available" 2>/dev/null) || continue
+        [ "${_available}" = 1 ] || _pending="${_pending} ${_bsf}"
+    done
+    [ -n "${_pending}" ] || return 0
+    _helper=$(native::resource_helper)
+    if [ ! -x "${_helper}" ] || ! "${_helper}" ppt-recover "${_guest}"; then
+        echo "PPT recovery required for${_pending}; ownership retained" >&2
+        return 1
+    fi
+    for _bsf in ${_pending}; do
+        _driver=$(device::driver_of "${_bsf}") || return 1
+        [ "$(sysctl -n "dev.ppt.${_driver#ppt}.available" 2>/dev/null)" = 1 ] || return 1
+    done
+}
+
+native::ppt_policy_file(){
+    printf '%s/ppt-policy/%s\n' "$(device::runtime_path)" "$(device::key_of "$1")"
+}
+
+native::apply_ppt_policy(){
+    local _guest="$1" _index=0 _bsf _driver _wc _irq _old_wc _old_irq _file _owner _id
+    while config::get _bsf "passthru${_index}" && [ -n "${_bsf}" ]; do
+        _bsf=${_bsf%%=*}
+        config::get _wc "passthru${_index}_wc_bars" "" || true
+        config::get _irq "passthru${_index}_irq_cpu" "" || true
+        _index=$((_index + 1))
+        [ -n "${_wc}${_irq}" ] || continue
+        _driver=$(device::driver_of "${_bsf}") || return 1
+        case "${_driver}" in ppt[0-9]*) ;; *) return 1 ;; esac
+        _driver="dev.ppt.${_driver#ppt}"
+        [ "$(sysctl -n "${_driver}.available" 2>/dev/null)" = 1 ] || return 1
+        _owner=$(device::owner_file "${_bsf}") || return 1
+        [ "$(head -n 1 "${_owner}")" = "${_guest}" ] || return 1
+        _id=$(device::file_get "${_owner}" id) || return 1
+        [ -n "${_id}" ] || return 1
+        _file=$(native::ppt_policy_file "${_bsf}")
+        (umask 077; mkdir -p "${_file%/*}") || return 1
+        if [ ! -f "${_file}" ]; then
+            _old_wc=$(sysctl -n "${_driver}.wc_bars") || return 1
+            _old_irq=$(sysctl -n "${_driver}.irq_cpu") || return 1
+            util::write_record "${_file}" "guest=${_guest}" "id=${_id}" "bsf=${_bsf}" "wc=${_old_wc}" "irq=${_old_irq}" || return 1
+        else
+            [ "$(device::file_get "${_file}" guest)" = "${_guest}" ] &&
+                [ "$(device::file_get "${_file}" id)" = "${_id}" ] || return 1
+        fi
+        if [ "${_wc}" = auto ]; then _wc=$(sysctl -n "${_driver}.wc_supported") || return 1; fi
+        [ "${_irq}" != auto ] || _irq=-1
+        [ -z "${_wc}" ] || sysctl "${_driver}.wc_bars=${_wc}" >/dev/null || return 1
+        [ -z "${_irq}" ] || sysctl "${_driver}.irq_cpu=${_irq}" >/dev/null || return 1
+    done
+    return 0
+}
+
+native::restore_ppt_policy(){
+    local _guest="$1" _file _bsf _driver _id _selector _wc _irq
+    for _file in "$(device::runtime_path)"/ppt-policy/*; do
+        [ -f "${_file}" ] && [ "$(device::file_get "${_file}" guest)" = "${_guest}" ] || continue
+        _bsf=$(device::file_get "${_file}" bsf) || return 1
+        _selector=$(device::selector "${_bsf}") || return 1
+        _id=$(device::pci_identity "${_selector}") || return 1
+        [ "${_id}" = "$(device::file_get "${_file}" id)" ] || return 1
+        _driver=$(device::driver_of "${_bsf}") || return 1
+        case "${_driver}" in ppt[0-9]*) ;; *) return 1 ;; esac
+        _driver="dev.ppt.${_driver#ppt}"
+        _wc=$(device::file_get "${_file}" wc) || return 1
+        _irq=$(device::file_get "${_file}" irq) || return 1
+        sysctl "${_driver}.wc_bars=${_wc}" >/dev/null && sysctl "${_driver}.irq_cpu=${_irq}" >/dev/null || return 1
+        rm -f "${_file}" || return 1
+    done
+    return 0
+}
+
+native::config_path(){
+    util::check_name "$1" && datastore::get_guest "$1" || return 1
+    printf '%s/%s/%s.conf\n' "${VM_DS_PATH}" "$1" "$1"
+}
+
+native::guest_settings(){
+    local _tsv _path
+    if [ "$1" = -J ] && [ "$#" -eq 2 ]; then shift; util::json_output native::guest_settings -T "$@"; return $?; fi
+    if [ "$1" = -T ]; then shift; _tsv=1; fi
+    [ "$#" -eq 1 ] || return 1
+    _path=$(native::config_path "$1") || return 1
+    config::load "${_path}"
+    native::settings
+    util::table_row "${_tsv}" '%-12s %s %s %s %s %s %s %s %s %s\n' DISPLAY AGENT MODERN RESOLUTION FPS SCANOUT RESOURCES APERTURE RENDER_NODE BALLOON
+    util::table_row "${_tsv}" '%-12s %s %s %s %s %s %s %s %s %s\n' "${NATIVE_DISPLAY}" "${NATIVE_AGENT}" "${NATIVE_MODERN}" "${NATIVE_RESOLUTION}" "${NATIVE_FPS}" "${NATIVE_REGION}" "${NATIVE_RESOURCES}" "${NATIVE_APERTURE}" "${NATIVE_RENDER_NODE}" "${NATIVE_BALLOON_SETTING}"
+}
+
+native::configure(){
+    local _guest="$1" _display="$2" _agent="$3" _path _old _changes _value
+    [ "$#" -eq 3 ] || [ "$#" -eq 9 ] || [ "$#" -eq 10 ] || return 1
+    case "${_display}" in off|console|2d|virgl|venus|ivshmem|auto) ;; *) return 1 ;; esac
+    case "${_agent}" in yes|no|auto) ;; *) return 1 ;; esac
+    _path=$(native::config_path "${_guest}") || return 1
+    config::load "${_path}"
+    vm::confirm_stopped "${_guest}" && ! vm::has_saved_state "${_guest}" &&
+        ! native::profile_conflict "${_guest}" && [ ! -e "$(native::registry_file "${_guest}")" ] || return 1
+    _changes=$(printf 'desktop_display=%s\ndesktop_agent=%s\n' "${_display}" "${_agent}")
+    if [ "$#" -ge 9 ]; then
+        printf '%s\n' "$4" | grep -Eq '^[0-9]+x[0-9]+$' && util::positive_integer "$5" 240 || return 1
+        for _value in "$6" "$7" "$8"; do
+            printf '%s\n' "${_value}" | grep -Eq '^[1-9][0-9]*[mMgG]?$' || return 1
+        done
+        printf '%s\n' "$9" | grep -Eq '^/dev/dri/renderD[0-9]+$' || return 1
+        _changes="${_changes}
+$(printf 'desktop_resolution=%s\ndesktop_fps=%s\ndesktop_scanout_memory=%s\ndesktop_resource_memory=%s\ndesktop_host_visible=%s\ndesktop_rendernode=%s\n' "$4" "$5" "$6" "$7" "$8" "$9")"
+    fi
+    if [ "$#" -eq 10 ]; then
+        printf '%s\n' "${10}" | grep -Eq '^(off|auto|0|[1-9][0-9]*[kKmMgGtT])$' || return 1
+        _changes="${_changes}
+balloon_size=${10}"
+    fi
+    # Validate before committing the entire configuration change.
+    _old=${VM_CONFIG}
+    VM_CONFIG=$(printf '%s\n%s\n' "${_old}" "${_changes}" | awk -F= '{line[$1]=$0} END {for(k in line) print line[k]}')
+    native::validate || return 1
+    config::apply_settings "${_path}" "${_changes}"
+}
+
+native::agent(){
+    device::locked native::agent_locked "$@"
+}
+
+native::agent_locked(){
+    local _guest="$1" _action="$2" _file _helper=/usr/local/libexec/freebsd-desktop/vmagent.py
+    [ "$#" -eq 2 ] && util::check_name "${_guest}" || return 1
+    case "${_action}" in ping|info|shutdown|reboot) ;; *) return 1 ;; esac
+    datastore::get_guest "${_guest}" && vm::local_worker_active "${_guest}" || return 1
+    _file=$(native::registry_file "${_guest}")
+    [ "$(device::file_get "${_file}" config)" = "${VM_DS_PATH}/${_guest}/${_guest}.conf" ] || return 1
+    [ -x "${_helper}" ] || { echo "Install the FreeBSD desktop guest-agent helper" >&2; return 1; }
+    if [ "${_action}" = shutdown ]; then
+        "${_helper}" "${_guest}" ping >/dev/null || return 1
+        rm -f "${VM_DS_PATH}/${_guest}/restart"
+        touch "${VM_DS_PATH}/${_guest}/stop.request" || return 1
+    fi
+    "${_helper}" "${_guest}" "${_action}"
+}
+
+native::recover_locked(){
+    local _guest="$1" _file _dir
+    datastore::get_guest "${_guest}" || return 1
+    _dir="${VM_DS_PATH}/${_guest}"
+    vm::confirm_stopped "${_guest}" 1 || return 1
+    _file=$(native::registry_file "${_guest}")
+    [ -f "${_file}" ] && [ "$(device::file_get "${_file}" config)" = "${_dir}/${_guest}.conf" ] || return 1
+    config::load "${_dir}/${_guest}.conf"
+    device::release_guest_locked "${_guest}" && native::release_usb "${_guest}" && native::remove_view "${_guest}" || return 1
+    rm -f "$(device::runtime_path)/affinity/${_guest}" "${_dir}/run.lock" "${_dir}/run.state" \
+        "${_dir}/stop.request" "$(native::resource_file "${_guest}")" "${_file}"
+}
+
+native::ensure_guest(){
+    local _guest="$1"
+    [ "$#" -eq 1 ] && util::check_name "${_guest}" && datastore::get_guest "${_guest}" || return 1
+    if vm::local_worker_active "${_guest}" && [ -f "$(native::registry_file "${_guest}")" ]; then
+        return 0
+    fi
+    profile::guard core::start "${_guest}"
+}
+
+native::dispatch(){
+    local _action="$1"
+    shift
+    case "${_action}" in
+        features) native::features "$@" ;;
+        config) [ "$#" -eq 1 ] && native::config_path "$1" ;;
+        configure) profile::guard device::locked native::configure "$@" ;;
+        ensure) native::ensure_guest "$@" ;;
+        settings) native::guest_settings "$@" ;;
+        agent) native::agent "$@" ;;
+        recover) [ "$#" -eq 1 ] && device::locked native::recover_locked "$1" ;;
+        power)
+            [ "$#" -eq 1 ] || return 1
+            case "$1" in sleep|hibernate) exec /usr/local/sbin/desktopctl "$1" --guests ;; *) return 1 ;; esac ;;
+        *) help::show desktop 1 ;;
+    esac
+}

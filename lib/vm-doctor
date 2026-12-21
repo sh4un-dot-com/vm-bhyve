@@ -98,6 +98,15 @@ doctor::run(){
         if command -v "${_tool}" >/dev/null 2>&1; then doctor::row "${_tool}" OK available; else doctor::row "${_tool}" ERROR missing; fi
     done
     doctor::module vmm "check firmware virtualization settings"
+    local _feature
+    native::schema
+    for _feature in modern-virtio block-queues direct-rx memory-admission balloon local-console virtio-gpu ivshmem venus guest-agent host-usb virtio-input; do
+        if native::feature "${_feature}"; then
+            doctor::row "Native ${_feature}" OK supported
+        else
+            doctor::row "Native ${_feature}" INFO "unavailable on the installed host"
+        fi
+    done
     doctor::module nmdm "needed for serial consoles"
     doctor::module if_bridge "needed for standard virtual switches"
     doctor::module "$(util::tap_module)" "needed for tap networking"

@@ -252,6 +252,28 @@ def validate(mode, args):
     args = tuple(args)
     if mode not in ("read", "control"):
         return False
+    if args[:1] == ("desktop",):
+        if len(args) == 3 and args[1] == "features" and args[2] in ("-J", "-T"):
+            return True
+        if len(args) == 4 and args[1] == "settings" and args[2] in ("-J", "-T"):
+            return matches(GUEST, args[3])
+        if mode != "control":
+            return False
+        if len(args) == 4 and args[1] == "agent":
+            return matches(GUEST, args[2]) and args[3] in ("info", "ping", "shutdown", "reboot")
+        if len(args) == 3 and args[1] == "power":
+            return args[2] in ("sleep", "hibernate")
+        if len(args) in (5, 11, 12) and args[1] == "configure":
+            if not matches(GUEST, args[2]) or args[3] not in ("off", "console", "2d", "virgl", "venus", "ivshmem", "auto") or args[4] not in ("yes", "no", "auto"):
+                return False
+            if len(args) == 5:
+                return True
+            return (re.fullmatch(r"[0-9]{1,4}x[0-9]{1,4}", args[5]) is not None and
+                    re.fullmatch(r"[0-9]{1,3}", args[6]) is not None and 1 <= int(args[6]) <= 240 and
+                    all(re.fullmatch(r"[1-9][0-9]*[mMgG]?", value) is not None for value in args[7:10]) and
+                    re.fullmatch(r"/dev/dri/renderD[0-9]+", args[10]) is not None and
+                    (len(args) == 11 or re.fullmatch(r"off|auto|0|[1-9][0-9]*[kKmMgGtT]", args[11]) is not None))
+        return False
     if args[:1] == ("watch",):
         return watch_args(args)
     if args[:1] == ("perf",):

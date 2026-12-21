@@ -91,11 +91,10 @@ core::list(){
                 if vm::running_check "_run" "_pid" "${_name}" resolved "${_our_host}" || \
                     [ -e "${VM_DS_PATH}/${_name}/run.lock" -a "$(head -n1 "${VM_DS_PATH}/${_name}/run.lock" 2>/dev/null)" = "${_our_host}" ]; then
 
-                    # if running and graphics, try to get vnc port
-                    if config::yesno "graphics"; then
-                        _vnc=$(grep ^vnc "${VM_DS_PATH}/${_name}/console" 2>/dev/null |cut -d= -f2)
-                        [ -z "${_vnc}" ] && _vnc="-"
-                    fi
+                    # The worker publishes either a native local console or
+                    # the configured legacy display endpoint.
+                    _vnc=$(sed -n 's/^vnc=//p' "${VM_DS_PATH}/${_name}/console" 2>/dev/null) || _vnc=""
+                    [ -z "${_vnc}" ] && _vnc="-"
                 fi
 
                 if [ -n "${_pid}" -a -n "${VM_OPT_VERBOSE}" ]; then
@@ -1179,6 +1178,14 @@ core::stop_one(){
     done
 
     if [ -n "${_pid}" ]; then
+        if [ "${_mode}" != restart ] && [ -n "${_path}" ] &&
+            [ -f "$(native::view_root)/${_name}/state" ] &&
+            [ "$(device::file_get "$(native::view_root)/${_name}/state" agent)" = managed ] &&
+            native::agent "${_name}" shutdown >/dev/null 2>&1; then
+            echo "Requested guest-agent shutdown of ${_name}"
+            core::discard_state "${_name}" force
+            return $?
+        fi
         _first_pid="${_pid}"
         echo "Sending ACPI shutdown to ${_name}"
         kill ${_pid} >/dev/null 2>&1 || {

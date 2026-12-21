@@ -203,6 +203,21 @@ Examples:
 
 #------------------------------------------------------------------------------
 
+_hs_desktop="
+    vm desktop features [-J|-T]
+    vm desktop configure <guest> <off|console|2d|virgl|venus|ivshmem|auto> <yes|no|auto>
+                         [resolution fps scanout resources aperture render-node [balloon-size]]
+    vm desktop settings [-J|-T] <guest>
+    vm desktop ensure <guest>
+    vm desktop power <sleep|hibernate>
+    vm desktop agent <guest> <ping|info|shutdown|reboot>
+    vm desktop config <guest>
+    vm desktop recover <guest>
+
+    Probe native bhyve capabilities, configure a local display and guest agent,
+    or recover the stopped guest's host-local ownership and socket registry.
+"
+
 _hs_passthru="
 Usage:
     vm passthru

@@ -22,6 +22,7 @@ help::show() { echo "help: $*" >&2; return 1; }
 . ./lib/vm-core
 . ./lib/vm-config
 . ./lib/vm-run
+. ./lib/vm-native
 . ./lib/vm-profile
 . ./lib/vm-slirp
 

@@ -110,7 +110,7 @@ test-shell: vm-lockfd vm-waitchange
 	for script in vm lib/* rc.d/* ui/vm-bhyve-plasma src/vm-bhyve-inventory; do "$$shell" -n "$$script"; done; \
 	export LIB="$$(pwd)"; \
 	for script in tests/*.sh; do \
-	    case "$$script" in tests/freebsd-integration.sh) continue ;; tests/native.sh) "$$shell" "$$script" ;; *) bash "$$script" ;; esac; \
+	    case "$$script" in tests/freebsd-integration.sh) continue ;; tests/native.sh|tests/workstation-native.sh) "$$shell" "$$script" ;; *) bash "$$script" ;; esac; \
 	done
 
 test-freebsd:

@@ -19,6 +19,7 @@ help::show() { echo "help: $*" >&2; return 1; }
 . ./lib/vm-config
 . ./lib/vm-datastore
 . ./lib/vm-run
+. ./lib/vm-native
 # shellcheck disable=SC1091
 . ./lib/vm-device
 # shellcheck disable=SC1091

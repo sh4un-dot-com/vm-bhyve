@@ -19,6 +19,7 @@ help::show() { echo "help: $*" >&2; return 1; }
 . ./lib/vm-config
 # shellcheck disable=SC1091
 . ./lib/vm-run
+. ./lib/vm-native
 
 fail() {
     echo "FAIL: $*" >&2

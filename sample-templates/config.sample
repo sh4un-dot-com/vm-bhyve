@@ -107,6 +107,32 @@ wired_memory="no"
 # perf_background_readbps="40M"  # bytes per second
 # perf_background_writebps="20M"
 
+# Optional FreeBSD workstation extensions. Use vm desktop features to detect
+# the installed implementation and vm desktop configure for local display settings.
+# virtio_modern="auto"
+# desktop_display="auto"   # off, console, 2d, virgl, venus, ivshmem, auto
+# desktop_agent="auto"     # install and enable QEMU guest agent in the guest
+# desktop_resolution="1920x1080"
+# desktop_fps="120"
+# desktop_scanout_memory="128M"
+# desktop_resource_memory="256M"
+# desktop_host_visible="4G"
+# desktop_rendernode="/dev/dri/renderD128"
+# disk0_queues="auto"
+# disk0_io_threads="auto"
+# network0_rx_direct="auto"
+# io_affinity="0-1"
+# cache_warm="256M"
+# balloon_size="auto"     # off, auto, 0 (reporting only), or e.g. 512M
+# input0_path="/dev/input/event4"
+# usb0_bus="1"
+# usb0_address="5"
+# usb0_vendor="0x1234"
+# usb0_product="0x5678"
+# usb0_serial="device-serial"
+# passthru0_wc_bars="auto"
+# passthru0_irq_cpu="2"
+
 # Optional remote access metadata. The guest OS or cloud-init separately
 # configures its interfaces. A reachable configured IP takes precedence
 # over ARP/NDP and dnsmasq lease discovery.

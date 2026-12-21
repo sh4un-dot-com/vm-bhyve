@@ -96,6 +96,10 @@ find "$stage/opt/vm-bhyve" -maxdepth 3 -type d
 
 `DESTDIR` is the package staging root. Executable paths and installed desktop entries refer to the runtime `PREFIX`. A custom prefix also needs to be incorporated into the host's executable search paths, desktop discovery, Polkit configuration and service management. See [packaging validation](development.md#test-matrix).
 
+## FreeBSD workstation installer
+
+The companion [FreeBSD workstation source tree](https://github.com/sh4un-dot-com/freebsd-src) can bundle this manager from an adjacent source checkout. Its desktop installer sets up the core manager, Plasma UI, system integration and a default ZFS-backed or directory datastore. On this host, `vm desktop features -T` reports modern bhyve capabilities, including VirtIO devices, the native viewer, guest-agent control and memory reclaim. See [the integration settings](workspaces.md#freebsd-workstation-integration).
+
 ## Initial configuration
 
 Choose a default datastore. Use a ZFS dataset for recursive snapshots, linked clones and replication, or a directory for file-backed guests.

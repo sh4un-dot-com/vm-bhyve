@@ -42,6 +42,7 @@ setvar() { eval "$1=\"\$2\""; }
 . "${repo}/lib/vm-cmd"
 . "${repo}/lib/vm-device"
 . "${repo}/lib/vm-run"
+. "${repo}/lib/vm-native"
 sysctl(){ case "$*" in *hw.vmm.maxcpu*) echo 64 ;; *) return 1 ;; esac; }
 uuidgen() { echo mock-uuid; }
 config::set() { return 0; }
@@ -102,11 +103,13 @@ if bash "${ROOT}/worker" "$repo" "$ROOT" early-failure alpha >"${ROOT}/early.log
 fi
 [ ! -e "${ROOT}/vm/alpha/run.lock" ] || fail "early failure leaked guest lock"
 [ ! -e "${ROOT}/vm/alpha/run.state" ] || fail "early failure leaked run state"
+[ ! -e "${ROOT}/profile-run/vm-bhyve/alpha" ] || fail "early failure leaked host registry"
 
 # A worker owns its guest and PCI device before creating a VMM.
 bash "${ROOT}/worker" "$repo" "$ROOT" normal alpha >"${ROOT}/alpha.log" 2>&1 &
 worker_pid=$!
 wait_file "${ROOT}/reserved-alpha"
+wait_file "${ROOT}/profile-run/vm-bhyve/alpha"
 [ ! -e "${ROOT}/vmm/alpha" ] || fail "fixture started too soon"
 if bash "${ROOT}/worker" "$repo" "$ROOT" normal alpha >"${ROOT}/same.log" 2>&1; then
     fail "a second instance acquired the same guest"
@@ -126,4 +129,5 @@ worker_pid=
 [ ! -e "${ROOT}/vm/alpha/run.lock" ] || fail "normal exit leaked guest lock"
 [ ! -e "${ROOT}/run/owners/1-0-0" ] || fail "normal exit leaked owner"
 [ ! -e "${ROOT}/tap-alpha" ] || fail "normal exit leaked tap"
+[ ! -e "${ROOT}/profile-run/vm-bhyve/alpha" ] || fail "normal exit leaked host registry"
 echo "lifecycle: ok"

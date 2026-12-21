@@ -20,6 +20,7 @@ help::show() { echo "help: $*" >&2; return 1; }
 # shellcheck disable=SC1091
 . ./lib/vm-core
 . ./lib/vm-run
+. ./lib/vm-native
 . ./lib/vm-device
 
 # Loaded after the libraries so the real confirm cannot block the test.

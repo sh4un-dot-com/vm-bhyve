@@ -48,6 +48,7 @@ setvar() { eval "$1=\"\$2\""; }
 . ./lib/vm-cmd
 . ./lib/vm-datastore
 . ./lib/vm-run
+. ./lib/vm-native
 . ./lib/vm-device
 . ./lib/vm-core
 . ./lib/vm-profile

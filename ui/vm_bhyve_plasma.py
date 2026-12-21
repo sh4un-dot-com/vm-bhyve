@@ -139,6 +139,8 @@ _GUEST_ACTIONS = (
     "poweroff",
     "console",
     "display",
+    "desktop_config",
+    "agent_info",
     "ssh",
     "rdp",
     "guest_vnc",
@@ -169,6 +171,8 @@ def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False, ip=Fa
             "poweroff": running or kind in ("bootloader", "orphaned", "stopping"),
             "console": running or kind == "bootloader",
             "display": bool(vnc) and running,
+            "desktop_config": kind == "stopped",
+            "agent_info": running,
             "ssh": (bool(ip) or "ssh" in forwards) and running,
             "rdp": (bool(ip) or "rdp" in forwards) and running,
             "guest_vnc": (bool(ip) or "vnc" in forwards) and running,
@@ -216,6 +220,16 @@ def remote_url(protocol, address, port=None):
     return f"{protocol}://{host}{':' + str(port) if port else ''}"
 
 
+NATIVE_VIEWER = "/usr/local/bin/vmcenter"
+
+
+def native_view_argv(name, endpoint):
+    if (valid_name(name) and endpoint == f"/var/run/bhyve-view/{name}/console.sock"
+            and os.access(NATIVE_VIEWER, os.X_OK)):
+        return [NATIVE_VIEWER, "--view", name]
+    return None
+
+
 def vnc_target(endpoint):
     """Return a VNC URL or an absolute Unix socket path from vm list."""
     endpoint = (endpoint or "").strip()
@@ -260,6 +274,7 @@ def read_command(args):
         return len(args) < 3 or args[2] != "create"
     return args[1] in {
         "profile": ("status", "list", "show", "check", "plan"),
+        "desktop": ("features", "settings"),
         "device": ("list", "groups", "check"),
         "os": ("list", "show", "versions"),
         "snapshot": ("list", "retain") if "-f" not in args else ("list",),

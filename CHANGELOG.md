@@ -2,6 +2,14 @@
 
 This file records user-facing changes, platform requirements, configuration migrations and validation for releases of the fork.
 
+## Unreleased
+
+- Integrate the companion FreeBSD workstation's live feature schema, modern VirtIO block and console, direct TAP reception, I/O affinity, native memory admission and bounded ZFS ARC warming. Linux templates automatically select supported capabilities.
+- Add native local console, VirtIO GPU 2D, VirGL, experimental Venus and IVSHMEM capture settings in Plasma, with the companion viewer and root-only guest-agent sockets.
+- Share guest, device, disk and CPU reservations with vmprofile. Coordinate NVIDIA link recovery, optional PPT BAR caching and IRQ placement, individual USB plug-generation ownership and exclusive evdev input.
+- Support opt-in VirtIO balloon sizes and Linux free-page reporting on unwired non-DMA guests.
+- Integrate the guest agent, coordinated host sleep and hibernate, on-demand LinuxBox guest starts and explicit stopped-guest recovery.
+
 ## 1.8.0-beta.1 — 2026-12-20
 
 First public beta of the fork, following the upstream 1.7 release series and the 1.8 development line. The release includes the complete core and optional Plasma source distribution. See the [GitHub release](https://github.com/sh4un-dot-com/vm-bhyve/releases/tag/v1.8.0-beta.1) for downloads, SHA-256 verification and beta feedback.

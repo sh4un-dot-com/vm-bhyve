@@ -31,18 +31,47 @@ device::rundir(){
     echo "${_d}"
 }
 
-# Device reservations, driver changes and guest lock acquisition use the
-# same host-local lock. Keep the lock file so waiters share the same inode.
+# Share reservation serialization with the FreeBSD profile runner and
+# desktop sleep hook. Always acquire this lock before the manager lock.
+device::common_root(){
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        printf '%s/profile-run\n' "${VM_TEST_ROOT}"
+    else
+        printf '%s\n' /var/run/bhyve-profile
+    fi
+}
+
+device::trusted_runtime_dir(){
+    local _info _mode
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    [ -z "${VM_TEST_ROOT}" ] || return 0
+    _info=$(stat -f '%u %Lp' "$1") || return 1
+    [ "${_info%% *}" = 0 ] || return 1
+    _mode=${_info#* }
+    case "${_mode}" in ""|*[!0-7]*) return 1 ;; esac
+    [ "$((0${_mode} & 022))" -eq 0 ]
+}
+
 device::locked(){
-    local _lock_dir
+    local _lock_dir _common
     _lock_dir=$(device::rundir) || return 1
+    _common=$(device::common_root) || return 1
+    [ ! -L "${_common}" ] && (umask 077; mkdir -p "${_common}/vm-bhyve" "${_common}/vm-bhyve-resources") || return 1
+    device::trusted_runtime_dir "${_common}" && device::trusted_runtime_dir "${_common}/vm-bhyve" &&
+        device::trusted_runtime_dir "${_common}/vm-bhyve-resources" && [ ! -L "${_common}/lock" ] || return 1
     (
-        util::lock_fd 8 30 || {
-            echo "  ! unable to acquire the PCI and guest lifecycle lock" >&2
+        util::lock_fd 7 30 || {
+            echo "  ! unable to acquire the host VM registry lock" >&2
             exit 1
         }
-        "$@"
-    ) 8>>"${_lock_dir}/devices.lock"
+        (
+            util::lock_fd 8 30 || {
+                echo "  ! unable to acquire the PCI and guest lifecycle lock" >&2
+                exit 1
+            }
+            "$@"
+        ) 8>>"${_lock_dir}/devices.lock"
+    ) 7>>"${_common}/lock"
 }
 
 # pci0:1:0:0 or 1/0/0 -> 1-0-0
@@ -431,8 +460,23 @@ device::guest_is_running(){
 # A managed guest started by an older vm-bhyve may have no owner record.
 # Inspect live configurations before reassigning or restoring its devices.
 device::live_owner(){
-    local _bsf="$1" _except="$2" _guest _guests _file
+    local _bsf="$1" _except="$2" _guest _guests _file _driver _owner
     (
+        if _owner=$(native::profile_owner "${_bsf}"); then
+            printf '%s\n' "${_owner}"
+            exit 0
+        fi
+        _driver=$(device::driver_of "${_bsf}") || _driver=""
+        case "${_driver}" in
+            ppt[0-9]*)
+                if [ -z "${VM_TEST_ROOT}" ]; then
+                    _owner=$(sysctl -n "dev.ppt.${_driver#ppt}.vm" 2>/dev/null) || _owner=""
+                    if [ -n "${_owner}" ] && [ "${_owner}" != "${_except}" ]; then
+                        printf '%s\n' "${_owner}"
+                        exit 0
+                    fi
+                fi ;;
+        esac
         if [ -n "${VM_TEST_ROOT}" ]; then
             _guests=""
             for _file in "${VM_TEST_ROOT}/vmm"/*; do
@@ -496,13 +540,34 @@ device::owner_busy(){
     util::process_matches "${_pid}" "${_start}"
 }
 
+device::pci_identity(){
+    local _selector="$1" _id
+    # pciconf's cached identity is available even when the configuration
+    # space of a crashed GPU no longer responds.
+    if [ -n "${VM_TEST_ROOT}" ]; then
+        _id=$(device::hex_register "$(device::read_cfg "${_selector}" 00)") || _id=""
+    else
+        _id=$(pciconf -l | awk -v device="${_selector}:" '
+            {split($1,a,"@"); if(a[2]!=device) next;
+            for(i=2;i<=NF;i++) {if($i~/^vendor=0x/) v=substr($i,10); if($i~/^device=0x/) d=substr($i,10)}
+            if(length(v)==4 && length(d)==4) print d v}')
+    fi
+    case "${_id}" in ""|ffffffff|00000000|ffff0001|*[!0-9a-fA-F]*) return 1 ;; esac
+    printf '%s\n' "${_id}" | tr 'A-F' 'a-f'
+}
+
 device::write_owner(){
-    local _guest="$1"
-    local _file="$2"
-    local _pid="${3:-$$}" _start
+    local _guest="$1" _file="$2" _pid="${3:-$$}" _bsf="$4" _start _id _old _selector
     _start=$(util::process_start "${_pid}") || return 1
     [ -n "${_start}" ] || return 1
-    util::write_record "${_file}" "${_guest}" "pid=${_pid}" "start=${_start}"
+    _selector=$(device::selector "${_bsf}") || return 1
+    _id=$(device::pci_identity "${_selector}") || _id=""
+    _old=$(device::file_get "${_file}" id 2>/dev/null) || _old=""
+    if [ -n "${_old}" ] && [ "$(head -n 1 "${_file}")" = "${_guest}" ]; then
+        [ -z "${_id}" ] || [ "${_id}" = "${_old}" ] || { echo "PCI identity changed for ${_bsf}" >&2; return 1; }
+        _id="${_old}"
+    fi
+    util::write_record "${_file}" "${_guest}" "pid=${_pid}" "start=${_start}" "id=${_id}"
 }
 
 device::owner_claim(){
@@ -522,7 +587,7 @@ device::claim_owner(){
             return 1
         fi
     fi
-    device::write_owner "${_guest}" "${_file}" "$3"
+    device::write_owner "${_guest}" "${_file}" "$3" "${_bsf}"
 }
 
 device::quirk_file(){
@@ -623,10 +688,18 @@ device::reset_to_ppt(){
 }
 
 device::reset_for_guest(){
+    device::locked device::reset_for_guest_locked "$@"
+}
+
+device::reset_for_guest_locked(){
     local _name="$1"
     local _bsf _allow _reason
 
-    config::yesno "passthru_reset" || return 0
+    native::ppt_recover "${_name}" || return 1
+    if ! config::yesno "passthru_reset"; then
+        native::apply_ppt_policy "${_name}"
+        return $?
+    fi
 
     for _bsf in $(device::guest_bsfs); do
         _allow=$(device::quirk_reset "${_bsf}")
@@ -650,7 +723,7 @@ device::reset_for_guest(){
                 ;;
         esac
     done
-    return 0
+    native::ppt_recover "${_name}" && native::apply_ppt_policy "${_name}"
 }
 
 # pciconf reports device names with unit numbers (vgapci1, xhci0).
@@ -669,6 +742,10 @@ device::driver_ready(){
 device::bind_ppt(){
     local _sel="$1" _bsf="$2" _now
     _now=$(device::driver_of "${_bsf}") || return 1
+    case "${_now}" in
+        ppt[0-9]*)
+            native::ppt_recover "${_guest}" && native::restore_ppt_policy "${_guest}" || return 1 ;;
+    esac
     if ! device::driver_ready "${_sel}" ppt "${_now}"; then
         if [ "$(device::driver_class "${_now}")" = "ppt" ]; then
             device::devctl attach "${_sel}" >/dev/null 2>&1 || return 1
@@ -696,6 +773,7 @@ device::handoff_locked(){
     local _transition="$4" _pid="${5:-$$}"
     local _sel _drv _original _file _owner_file _owner _live _record_guest
 
+    [ ! -e "$(device::common_root)/sleep.guard" ] || { echo "Host sleep transaction is active" >&2; return 1; }
     _sel=$(device::selector "${_bsf}") || return 1
     case "${_sel}" in
         pci0:*) ;;
@@ -780,6 +858,10 @@ device::restore_file(){
     [ -n "${_want}" ] || return 1
 
     _now=$(device::driver_of "${_bsf}") || return 1
+    case "${_now}" in
+        ppt[0-9]*)
+            native::ppt_recover "${_guest}" && native::restore_ppt_policy "${_guest}" || return 1 ;;
+    esac
     if ! device::driver_ready "${_sel}" "${_want}" "${_now}"; then
         case "${_want}" in
             none) device::devctl clear driver -f "${_sel}" >/dev/null 2>&1 || true ;;
@@ -864,7 +946,9 @@ device::release_guest_locked(){
             [ "$(device::file_get "${VM_DS_PATH}/${_guest}/run.lock" pid)" = "$$" ]
         ) || return 1
     fi
-    # Owners remain reserved until the driver has been restored.
+    # Owners remain reserved until the device is usable and its previous
+    # interrupt/cache policy has been restored.
+    native::ppt_recover "${_guest}" && native::restore_ppt_policy "${_guest}" || return 1
     if device::rebind_wanted; then
         device::restore_guest "${_guest}" || _rc=1
     fi
@@ -887,6 +971,7 @@ device::claim_all(){
 device::claim_all_locked(){
     local _guest="$1"
     local _bsf _file _sel _driver _profile _transition
+    [ ! -e "$(device::common_root)/sleep.guard" ] || { echo "Host sleep transaction is active" >&2; return 1; }
     device::preflight "${_guest}" || return 1
 
     for _bsf in $(device::guest_bsfs); do

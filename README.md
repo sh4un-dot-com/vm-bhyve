@@ -28,6 +28,7 @@ vm-bhyve manages bhyve guests through a shell-based command line and an optional
 | **Verified provisioning** | Discover current upstream installation media, verify downloads, and deploy Debian, Ubuntu or FreeBSD cloud guests with SSH keys and NoCloud configuration. |
 | **Larger guests** | Choose editable CPU, memory and disk sizes, including workstation and high-capacity templates. Provision for amd64 or arm64 using host-compatible media. |
 | **Flexible networking** | Use standard bridges, existing bridges, virtual switches, or SLIRP user-mode NAT with DHCP, DNS and explicit port forwards on FreeBSD 15.1+. |
+| **FreeBSD workstation integration** | Detect the modern bhyve configuration schema, use native VirtIO acceleration, reclaim unused guest RAM, configure individual USB/HID devices, and open local VirtIO GPU or IVSHMEM displays in the companion viewer. Share device, storage and sleep reservations with the workstation. |
 | **GPU workspaces** | Discover GPU and USB controller groups, generate a passthrough profile, preview device ownership and resource changes, and apply a serialized transition with recovery on failure. |
 | **Performance management** | Plan CPU affinity, NUMA preferences and host resource reserves, inspect live metrics, compare workload samples, tune virtio networking and test storage or connections. |
 | **ZFS recovery and replication** | Browse snapshots, configure retention, create linked clones, reuse verified cloud-image bases and send full or incremental backups to another ZFS host. |
@@ -169,7 +170,7 @@ Use the GPU wizard to build a profile for a stopped guest, and edit the shipped 
 
 For example, a host can keep its own GPU and USB controller while a gaming guest receives a second GPU and dedicated USB controller. Return to the desktop profile after the workload. Use the guest's physical GPU outputs or Sunshine/Moonlight for the display path.
 
-See [workspace profiles, PCI passthrough and jails](docs/workspaces.md), including hardware limitations and recovery procedures.
+On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/freebsd-src), use `vm desktop features -T` to inspect the running kernel and bhyve capabilities. The Plasma manager exposes native display and memory settings, launches the native viewer for local sockets, and coordinates guest-agent shutdown before host sleep. The workstation installer can bundle this source checkout. See [workspace profiles, PCI passthrough and jails](docs/workspaces.md) for native settings, device assignments and recovery.
 
 <a id="host-diagnostics-and-profile-previews"></a>
 <a id="gpu-passthrough-wizard"></a>

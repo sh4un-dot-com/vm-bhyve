@@ -106,7 +106,7 @@ perf::record(){
 # Snapshot local guest state and allocation facts once per plan. Remote
 # locks are visible, but resources on a different host are not charged.
 perf::facts(){
-    local _future="$1" _ds _file _guest _state _pid _cpu _memory _pins _raw _options _reserve _host _mode _pool _record
+    local _future="$1" _ds _file _guest _state _pid _cpu _memory _pins _raw _options _reserve _host _mode _pool _record _display_bytes
     local VM_RUN_BHYVE VM_RUN_LOAD VM_CONFIG
     _host=$(hostname)
     vm::running_load
@@ -120,6 +120,12 @@ perf::facts(){
             config::get "_cpu" cpu "?" || true
             config::get "_memory" memory "?" || true
             _memory=$(perf::memory_bytes "${_memory}") || _memory="?"
+            _display_bytes=$(native::display_bytes) || _display_bytes="?"
+            if [ "${_memory}" = "?" ] || [ "${_display_bytes}" = "?" ]; then
+                _memory="?"
+            else
+                _memory=$((_memory + _display_bytes))
+            fi
             config::get "_pins" cpu_affinity "" || true
             config::get "_pool" cpu_pool "" || true
             _mode=pin
@@ -155,12 +161,12 @@ perf::facts(){
 # minimum logical CPU demand, then spread across spare physical cores.
 # Reserve the first physical cores for the host, and skip any group in use.
 perf::allocate(){
-    local _groups="$1" _used="$2" _targets="$3" _reserve="$4" _bgcores="${5:-0}" _domains="$6"
+    local _groups="$1" _used="$2" _targets="$3" _reserve="$4" _bgcores="${5:-0}" _domains="$6" _emit_host="$7"
     { printf '%s\n' "${_groups}" | awk 'NF {print "G",$0}';
       printf '%s\n' "${_used}" | awk 'NF {print "U",$0}';
       printf '%s\n' "${_targets}" | awk 'NF {print "T",$0}';
       printf '%s\n' "${_domains}" | awk 'NF==2 {print "D",$0}';
-    } | awk -v reserve="${_reserve}" -v bgcores="${_bgcores}" '
+    } | awk -v reserve="${_reserve}" -v bgcores="${_bgcores}" -v emit_host="${_emit_host}" '
         $1=="G" { group[++ng]=$2; cap[ng]=split($2,a,","); for(i=1;i<=cap[ng];i++) core[a[i]]=ng }
         $1=="U" { n=split($2,a,","); for(i=1;i<=n;i++) {if(a[i]=="?" || !(a[i] in core)) bad=1; else busy[core[a[i]]]=1} }
         $1=="T" { name[++nt]=$2; need[nt]=$3; if($3!~/^[1-9][0-9]*$/) bad=1 }
@@ -173,11 +179,16 @@ perf::allocate(){
                 for(i=1;i<=n;i++) {if(!(a[i] in domain) || (i>1 && domain[a[i]]!=d)) {d=-1;break};d=domain[a[i]]}
                 locality[g]=d
             }
-            for(g=1;g<=reserve;g++) busy[g]=1
+            host=""; remaining=reserve;
+            for(g=1;g<=ng && remaining>0;g++) if(!busy[g]) {
+                busy[g]=1; remaining--; host=host (host==""?"":",") group[g]
+            }
+            if(remaining) exit 1
+            if(emit_host=="yes") print "@host",host
             # A shared pool for explicitly named background guests is
             # distinct from both the host reserve and managed vCPUs.
             background=""; remaining=bgcores
-            for(g=ng;g>reserve && remaining>0;g--) if(!busy[g]) {
+            for(g=ng;g>=1 && remaining>0;g--) if(!busy[g]) {
                 busy[g]=1; remaining--; background=background (background==""?"":",") group[g]
             }
             if(remaining) exit 1
@@ -218,7 +229,7 @@ perf::blocked(){
 
 perf::plan(){
     local _tsv _profile _groups _reserve _memory_reserve _reserve_bytes _phys _facts _targets="" _used="" _mapping _domains _domain
-    local _guest _state _cpu _mem _pins _raw _headroom _total=0 _background _value _bgcpu _bgrbps _bgwbps _mode _bgcores=0 _pool=""
+    local _guest _state _cpu _mem _pins _raw _headroom _total=0 _background _value _bgcpu _bgrbps _bgwbps _mode _bgcores=0 _pool="" _host_io="" _emit_host=no
     if [ "$1" = -J ]; then shift; util::json_output perf::plan -T "$@"; return $?; fi
     if [ "$1" = -T ]; then shift; _tsv=1; fi
     [ "$#" -eq 1 ] || help::show perf 1
@@ -278,7 +289,9 @@ EOF_FACTS
     if [ "${_phys}" -le 0 ] || [ "$((_total + _reserve_bytes))" -gt "${_phys}" ]; then
         perf::blocked Host "projected guest memory plus ${_memory_reserve} host reserve exceeds physical memory"; return 0
     fi
-    _mapping=$(perf::allocate "${_groups}" "${_used}" "${_targets}" "${_reserve}" "${_bgcores}" "${_domains}") || {
+    _used="${_used}$(native::profile_pins)"
+    native::feature io-affinity && _emit_host=yes
+    _mapping=$(perf::allocate "${_groups}" "${_used}" "${_targets}" "${_reserve}" "${_bgcores}" "${_domains}" "${_emit_host}") || {
         perf::blocked Host "insufficient disjoint physical CPU groups or unknown active manual CPU mapping"; return 0;
     }
     perf::plan_row Host reserved_cores "${_reserve}" Ready "physical cores reserved from managed guest affinity"
@@ -286,7 +299,11 @@ EOF_FACTS
     while read -r _guest _pins; do
         [ -n "${_guest}" ] || continue
         if [ "${_guest}" = @background ]; then _pool="${_pins}"; continue; fi
+        if [ "${_guest}" = @host ]; then _host_io="${_pins}"; continue; fi
         perf::plan_row "${_guest}" cpu_affinity "${_pins}" Configure "one host logical CPU per vCPU; takes effect on a fresh start"
+        if [ -n "${_host_io}" ]; then
+            perf::plan_row "${_guest}" io_affinity "${_host_io}" Configure "place bhyve I/O threads on reserved host CPUs"
+        fi
         _domain=$(perf::common_domain "${_pins}" "${_domains}") || _domain=""
         perf::plan_row "${_guest}" cpu_numa_domain "${_domain}" Configure "prefer local host memory when a single NUMA domain fits"
         perf::plan_row "${_guest}" cpu_pool "" Configure "clear a previously generated background CPU pool"
@@ -308,6 +325,9 @@ EOF_MAP
             if util::contains_word "${PROF_STOP}" "${_guest}"; then perf::blocked "${_guest}" "background guest is also in stop"; return 0; fi
             perf::plan_row "${_guest}" cpu_affinity "" Configure "clear previous managed vCPU pins"
             perf::plan_row "${_guest}" cpu_pool "${_pool}" Configure "whole-process affinity for background workloads"
+            if [ -n "${_host_io}" ]; then
+                perf::plan_row "${_guest}" io_affinity "" Configure "clear foreground I/O affinity"
+            fi
             _domain=$(perf::common_domain "${_pool}" "${_domains}") || _domain=""
             perf::plan_row "${_guest}" cpu_numa_domain "${_domain}" Configure "prefer memory local to the CPU pool"
             perf::plan_row "${_guest}" perf_reserve_memory "${_memory_reserve}" Configure "host memory headroom"
@@ -385,6 +405,8 @@ perf::validate_guest(){
     if [ "${_mode}" = pool ]; then _cpu=$(printf '%s\n' "${_pins}" | awk -F , '{print NF}'); fi
     _facts=$(perf::facts "${_future}")
     _total=$(perf::memory_bytes "${_memory}") || { echo "invalid memory size for ${_guest}" >&2; return 1; }
+    _options=$(native::display_bytes) || return 1
+    _total=$((_total + _options))
     while IFS="$(printf '\t')" read -r _other _state _c _mem _otherpins _manual _h _othermode; do
         [ "${_state}" = Active ] && [ "${_other}" != "${_guest}" ] || continue
         util::contains_word "${_stopping}" "${_other}" && continue
@@ -394,6 +416,7 @@ perf::validate_guest(){
     done << EOF_FACTS
 ${_facts}
 EOF_FACTS
+    _peer_pins="${_peer_pins}$(native::profile_pins | paste -sd, -)"
     if [ -n "${_pins}" ]; then
         [ -z "${_raw}" ] || { echo "cpu_affinity conflicts with manual bhyve -p options" >&2; return 1; }
         _groups=$(perf::topology) && perf::pin_options "${_pins}" "${_cpu}" "${_groups}" >/dev/null || { echo "invalid CPU affinity for ${_guest}; run vm perf plan" >&2; return 1; }

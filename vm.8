@@ -1197,6 +1197,28 @@ Report host architecture, logical CPUs, physical RAM, SLIRP availability,
 and the maximum number of vCPUs per VM when available from the VMM.
 The limit is unknown if a modern VMM has not been loaded yet.
 The command can run before normal VM initialization.
+.It Cm desktop features Op Fl TJ
+Report native bhyve schema and running VMM capabilities, including modern
+VirtIO, local displays, USB, input and guest memory reclamation.
+This command can run before normal VM initialization.
+.It Cm desktop settings Op Fl TJ Ar guest
+Report native display, agent and balloon settings.
+.It Cm desktop configure Ar guest display agent Op Ar resolution fps scanout resources aperture render-node Op Ar balloon-size
+Set native settings for a stopped guest.
+Display values are off, auto, console, 2d, virgl, venus and ivshmem.
+Agent values are yes, no and auto.
+The optional balloon size is off, auto, 0 to enable free-page reporting,
+or an amount of unwired guest memory to reclaim, such as 512M.
+.It Cm desktop agent Ar guest ping|info|shutdown|reboot
+Send a restricted command to the native guest-agent socket.
+.It Cm desktop ensure Ar guest
+Start a stopped guest or succeed when its managed worker is already running.
+.It Cm desktop recover Ar guest
+Recover stopped guest PCI, USB and viewer ownership journals.
+.It Cm desktop power Ar sleep|hibernate
+Coordinate guest shutdown and host sleep using the workstation sleep hook.
+.It Cm desktop config Ar guest
+Print the configuration file path for a managed guest.
 .It Cm perf audit Op Fl TJ
 Report the allowed CPU topology, host NUMA domains, memory and optional
 performance tools.

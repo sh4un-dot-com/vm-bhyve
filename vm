@@ -6,7 +6,7 @@
 # CLI must never enter fixture mode from its environment.
 unset VM_TEST_ROOT VM_TEST_QUIRKS VM_TEST_CFG_FAILS VM_OS_DIR VM_EXAMPLES
 unset DEVICE_INVENTORY_CACHE DEVICE_GROUP_CACHE DEVICE_DESCRIPTIONS
-unset VM_CLOUD_BASE VM_STORAGE_PRESET
+unset VM_CLOUD_BASE VM_STORAGE_PRESET NATIVE_SCHEMA NATIVE_SCHEMA_LOADED NATIVE_PCI NATIVE_PCI_LOADED
 
 # get libs
 if [ -e "/usr/local/lib/vm-bhyve" ]; then
@@ -27,6 +27,7 @@ fi
 . "${LIB}/vm-migration"
 . "${LIB}/vm-rctl"
 . "${LIB}/vm-run"
+. "${LIB}/vm-native"
 . "${LIB}/vm-switch"
 . "${LIB}/vm-slirp"
 . "${LIB}/vm-tags"

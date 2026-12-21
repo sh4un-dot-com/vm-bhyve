@@ -338,6 +338,7 @@ Help / Information
   version       Display version information about vm-bhyve
   doctor        Check host readiness, firmware, storage, and guest configuration
   limits        Report host vCPU, RAM and SLIRP capabilities
+  desktop       FreeBSD native display, guest-agent, and host feature integration
   perf          Plan and measure VM performance, resource allocation and storage
   watch         Stream JSON guest and profile state changes
 

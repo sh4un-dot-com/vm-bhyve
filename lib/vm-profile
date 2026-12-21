@@ -712,6 +712,7 @@ profile::apply_locked(){
     local _started="" _stopped="" _jails_started="" _jails_stopped=""
 
     [ -n "${_name}" ] || help::show "profile" 1
+    [ ! -e "$(device::common_root)/sleep.guard" ] || { echo "Host sleep transaction is active" >&2; return 1; }
     profile::load "${_name}" || util::err "no profile named ${_name}"
     profile::read_fields
     echo "Applying profile ${_name}: ${PROF_DESC:--}"

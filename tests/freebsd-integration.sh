@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 . ./lib/vm-cmd
 . ./lib/vm-datastore
 . ./lib/vm-run
+. ./lib/vm-native
 . ./lib/vm-slirp
 . ./lib/vm-device
 . ./lib/vm-zfs

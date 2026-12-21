@@ -17,7 +17,7 @@ vm::run(){
     local _opts _devices _slot _bus=0 _maxslots=31 _install_slot _func=0 _taplist _exit _passdev
     local _com _comports _comstring _logpath="/dev/null" _run=1
     local _bhyve_options _action _tpm_ready _tpm_started _pin_options _tuning _rctl_pid _rctl_start _cpu_pool _cpu_domain
-    local _seed_tmp=""
+    local _seed_tmp="" _native_view=""
 
     cmd::parse_args "$@"
     shift $?
@@ -154,6 +154,7 @@ vm::run(){
     fi
     config::get "_cpu_pool" cpu_pool "" || true
     config::get "_cpu_domain" cpu_numa_domain "" || true
+    native::run_options || exit 15
 
     # if we have passthru, check vt-d or amdvi support now and exit
     config::get "_passdev" "passthru0"
@@ -197,17 +198,21 @@ vm::run(){
     # complete the boot disk path
     [ -n "${_bootdisk}" ] && vm::get_disk_path "_bootdisk" "${_name}" "${_bootdisk}" "${_bootdisk_dev}"
 
+    # Publish a managed display and/or agent before creating the sockets.
+    native::view_prepare || { util::log guest "${_name}" "fatal; native view preparation failed"; exit 15; }
+
     # build bhyve device string
     vm::bhyve_device_comports
     vm::bhyve_device_basic
-    vm::bhyve_device_disks
+    vm::bhyve_device_disks || exit 15
     vm::bhyve_device_networking || exit 15
     vm::bhyve_device_rand
     vm::bhyve_device_passthru
-    vm::bhyve_device_fbuf
+    if ! vm::bhyve_device_fbuf && [ "${NATIVE_DISPLAY}" != off ]; then exit 15; fi
     vm::bhyve_device_mouse
     vm::bhyve_device_sound
     vm::bhyve_device_console
+    native::add_devices || exit 15
 
     local _layout_bus _install_layout=""
     if [ -n "${_iso}" ] || { [ "${_loader}" = uefi ] && config::yesno nulliso_fix; }; then
@@ -336,6 +341,31 @@ vm::run(){
         # A process check supplies Running once bhyve actually starts.
         vm::set_state Starting
 
+        # actually run bhyve!
+        # we're already in the background so we just wait for it to exit.
+        # Devices must come before options due to how bhyve creates devices
+        # internally from the arguments.  -s must come before -o for any one
+        # device.
+        set -- bhyve ${_devices} "$@" ${_iso_dev} ${_comstring}
+        if ! _validation=$(native::prepare_launch "$@" "${_name}" 2>&1); then
+            util::log guest "${_name}" "fatal; ${_validation}"
+            exit 15
+        fi
+        [ -z "${_validation}" ] || util::log guest "${_name}" "${_validation}"
+        if [ -f "${VM_DS_PATH}/${_name}/stop.request" ]; then
+            _exit=0
+            break
+        fi
+        native::view_phase running || exit 15
+        local _usb_config
+        _usb_config=$(native::usb_config "${_name}")
+        [ ! -f "${_usb_config}" ] || set -- "$@" -k "${_usb_config}"
+        set -- "$@" "${_name}"
+        if [ -n "${_cpu_pool}${_cpu_domain}" ]; then
+            [ -z "${_cpu_pool}" ] || set -- -l "${_cpu_pool}" "$@"
+            [ -z "${_cpu_domain}" ] || set -- -n "prefer:${_cpu_domain}" "$@"
+            set -- cpuset "$@"
+        fi
         # call rctl now as next line will block until bhyve exits
         _rctl_pid=""
         _rctl_start=""
@@ -345,17 +375,6 @@ vm::run(){
             _rctl_start=$(util::process_start "${_rctl_pid}") || true
         fi
 
-        # actually run bhyve!
-        # we're already in the background so we just wait for it to exit.
-        # Devices must come before options due to how bhyve creates devices
-        # internally from the arguments.  -s must come before -o for any one
-        # device.
-        set -- bhyve ${_devices} "$@" ${_iso_dev} ${_comstring} "${_name}"
-        if [ -n "${_cpu_pool}${_cpu_domain}" ]; then
-            [ -z "${_cpu_pool}" ] || set -- -l "${_cpu_pool}" "$@"
-            [ -z "${_cpu_domain}" ] || set -- -n "prefer:${_cpu_domain}" "$@"
-            set -- cpuset "$@"
-        fi
         "$@" 2> "${_logpath}"
 
         # get bhyve exit code
@@ -368,6 +387,8 @@ vm::run(){
 
         # remove any console sockets
         rm ${VM_DS_PATH}/${_name}/vtcon.* >/dev/null 2>&1
+        native::view_phase starting || exit 15
+        native::clear_view_sockets "${_native_view}" || exit 15
 
         # suspend
         [ -f "${VM_DS_PATH}/${_name}/suspending.lock" ] && break
@@ -747,6 +768,9 @@ vm::lock(){
 
 vm::lock_locked(){
     local _file="${VM_DS_PATH}/${_name}/run.lock" _tmp _start
+    [ ! -e "$(device::common_root)/sleep.guard" ] && ! native::profile_conflict "${_name}" || {
+        echo "${_name}: another host management transaction prevents startup" >&2; return 1;
+    }
     if [ -e "${_file}" ]; then
         vm::confirm_stopped "${_name}" "1" || return 1
         rm -f "${_file}" || return 1
@@ -763,7 +787,12 @@ vm::lock_locked(){
         return 1
     fi
     rm -f "${_tmp}" "${VM_DS_PATH}/${_name}/stop.request"
+    if ! native::claim_guest_locked "${_name}"; then
+        rm -f "${_file}"
+        return 1
+    fi
     if ! vm::set_state Starting; then
+        native::release_guest_locked "${_name}"
         rm -f "${_file}"
         return 1
     fi
@@ -868,7 +897,8 @@ vm::unlock(){
 vm::unlock_locked(){
     local _dir="${VM_DS_PATH}/${_name}" _vnc_sock _rc=0
     [ "$(device::file_get "${_dir}/run.lock" pid)" = "$$" ] || return 1
-    device::release_guest_locked "${_name}" || _rc=1
+    device::release_guest_locked "${_name}" || return 1
+    native::release_guest_locked "${_name}" || return 1
     rm -f "$(device::rundir)/affinity/${_name}" || _rc=1
 
     _vnc_sock=$(sed -n 's/^vnc=//p' "${_dir}/console" 2>/dev/null)
@@ -1006,6 +1036,7 @@ vm::bhyve_device_disks(){
 
         config::get "_dev" "disk${_num}_dev"
         config::get "_opts" "disk${_num}_opts"
+        native::disk_options || return 1
 
         if [ ${_func} -ge 8 ]; then
             _func=0
@@ -1132,6 +1163,7 @@ vm::bhyve_device_networking(){
             ""|tap) switch::provision || return 1 ;;
             *) return 1 ;;
         esac
+        native::network_options || return 1
         _num=$((_num + 1))
     done
 
@@ -1174,7 +1206,7 @@ vm::bhyve_device_fbuf(){
     [ -z "${_uefi}" ] && return 0
 
     # check graphics enabled
-    ! config::yesno "graphics" && return 0
+    if [ "${NATIVE_DISPLAY:-off}" = off ] && ! config::yesno "graphics"; then return 0; fi
 
     config::get "_port" "graphics_port"
     config::get "_listen" "graphics_listen"
@@ -1188,10 +1220,16 @@ vm::bhyve_device_fbuf(){
     [ "${_wait}" = "auto" -a -z "${_iso}" ] && _wait="no"
 
 
+    if [ "${NATIVE_DISPLAY:-off}" != off ]; then
+        _listen="unix:${_native_view}/console.sock"
+        _res="${NATIVE_RESOLUTION}"
+        _pass=""
+    fi
+
     # configure framebuffer device
     case "${_listen}" in
         unix*)
-            if [ "${VERSION_BSD}" -lt 1501000 ]; then
+            if [ "${NATIVE_DISPLAY:-off}" = off ] && [ "${VERSION_BSD}" -lt 1501000 ]; then
                 util::log "guest" "${_name}" "warning: RFB via unix domain socket requires 15.1-RELEASE or later, ignoring..."
                 return 1
             fi
@@ -1229,6 +1267,14 @@ vm::bhyve_device_fbuf(){
             _console_vnc="vnc=${_listen:-127.0.0.1}:${_port}"
             ;;
     esac
+
+    # The native viewer gets a wheel-only socket and bounded firmware rate.
+    if [ "${NATIVE_DISPLAY:-off}" != off ]; then
+        local _fps="${NATIVE_FPS}"
+        [ "${_fps}" -le 120 ] || _fps=120
+        [ "${_fps}" -ge 10 ] || _fps=10
+        _fbuf_conf="${_fbuf_conf},rfb_mode=0660,fps=${_fps}"
+    fi
 
     # add resolution, vga, password, wait
     [ -n "${_res}" ] && _fbuf_conf="${_fbuf_conf},w=${_res%%x*},h=${_res##*x}"
@@ -1270,7 +1316,7 @@ vm::bhyve_device_fbuf_clear_wait(){
 vm::bhyve_device_mouse(){
 
     # add a tablet device if enabled
-    if config::yesno "xhci_mouse"; then
+    if config::yesno "xhci_mouse" || [ "${NATIVE_DISPLAY:-off}" != off ]; then
         _devices="${_devices} -s ${_bus}:${_slot}:0,xhci,tablet"
         _slot=$((_slot + 1))
     fi
@@ -1326,6 +1372,7 @@ vm::bhyve_device_console(){
          config::get "_console" "virt_console${_curr}"
     done
 
+    native::modern && _dev_str="${_dev_str},modern=true"
     _devices="${_devices} -s ${_bus}:${_slot}:0,virtio-console${_dev_str}"
     _slot=$((_slot + 1))
     if [ ${_slot} -ge ${_maxslots} ]; then
@@ -1753,7 +1800,7 @@ vm::validate_resources(){
             return 1
         fi
     fi
-    return 0
+    native::validate
 }
 
 vm::validate_networks(){

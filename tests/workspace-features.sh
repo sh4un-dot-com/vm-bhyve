@@ -4,7 +4,7 @@
 set -eo pipefail
 cd "$(dirname "$0")/.."
 setvar() { eval "$1=\"\$2\""; }
-for lib in util config cmd datastore core run device profile zfs jail network-info backup doctor slirp; do . "./lib/vm-${lib}"; done
+for lib in util config cmd datastore core run native device profile zfs jail network-info backup doctor slirp; do . "./lib/vm-${lib}"; done
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 VM_TEST_ROOT="${fixture}"
