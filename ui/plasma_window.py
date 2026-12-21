@@ -1505,6 +1505,10 @@ class MainWindow(QMainWindow):
             renderer.addItem("VirGL OpenGL", "virgl")
         if "venus" in available:
             renderer.addItem("Venus Vulkan (experimental)", "venus")
+            if "venus-remote-map" in available:
+                renderer.setItemData(renderer.count() - 1,
+                                     "The host supports renderer-owned Vulkan memory mappings and direct exports.",
+                                     Qt.ItemDataRole.ToolTipRole)
         renderer.setCurrentIndex(max(0, renderer.findData(settings.get("DISPLAY", "off"))))
         agent = QCheckBox("Enable native QEMU guest agent")
         agent.setEnabled("guest-agent" in available)

@@ -52,6 +52,7 @@ pci.B.S.F.host_visible
 pci.B.S.F.slot.N.plugtime
 pci.B.S.F.balloon_size'
 mapping=1
+remote_mapping=1
 bhyve(){
     case "$*" in
         '-o help') printf '%s\n' "${schema}" ;;
@@ -60,10 +61,17 @@ bhyve(){
         *) return 1 ;;
     esac
 }
-sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw.vmm.mem_reclaim'|'-n hw.vmm.balloon_ctl') echo 1 ;; *) return 1 ;; esac; }
+sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw.vmm.remote_user_mem') echo "${remote_mapping}" ;; '-n hw.hibernate.required_bytes') echo 17179869184 ;; '-n hw.vmm.mem_reclaim'|'-n hw.vmm.balloon_ctl') echo 1 ;; *) return 1 ;; esac; }
 config::load "${config}"
 native::validate
 native::features -T | grep -q "$(printf 'venus\tYes')"
+native::features -T | grep -q "$(printf 'venus-remote-map\tYes')"
+native::features -T | grep -q "$(printf 'hibernate-storage\tYes')"
+(
+    remote_mapping=0
+    native::feature venus
+    if native::feature venus-remote-map; then exit 1; fi
+)
 native::modern
 [ "$(native::gpu_bytes)" -gt 2147483648 ]
 _opts="" _devices="" _bus=0 _slot=4 _maxslots=31
