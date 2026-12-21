@@ -266,7 +266,7 @@ The application queues commands and streams their output while a separate watche
 The installed **Virtual Machines** panel widget uses the per-login
 `org.vm_bhyve.Plasma` D-Bus service, which also owns the tray icon. Add it
 through Plasma's Add Widgets menu. The companion FreeBSD desktop installer
-places the widget once beside the existing system tray. The widget receives state-change signals
+places the widget once in the primary panel containing the system tray. The widget receives state-change signals
 and activates the manager's existing graphical console, guest lifecycle and
 profile-review operations. It uses the same PolicyKit control path as the
 full application.
