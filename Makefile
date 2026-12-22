@@ -77,7 +77,8 @@ install-ui:
 	        ui/vm_bhyve_plasma.py > "$$tmp" && \
 	    $(INSTALL) -m 444 "$$tmp" "$(LIBDIR)/vm_bhyve_plasma.py"
 	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
-	    sed -e 's|@LIBDIR@|$(PREFIX)/lib/vm-bhyve|g' ui/vm-bhyve-plasma > "$$tmp" && \
+	    sed -e 's|@LIBDIR@|$(PREFIX)/lib/vm-bhyve|g' \
+	        -e 's|@PYTHON@|$(PYTHON)|g' ui/vm-bhyve-plasma > "$$tmp" && \
 	    $(INSTALL) -m 555 "$$tmp" "$(APPDIR)/vm-bhyve-plasma"
 	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' 0 1 2 15; \
 	    sed -e 's|/usr/local/sbin/vm|$(PREFIX)/sbin/vm|g' \

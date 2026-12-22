@@ -517,7 +517,7 @@ if __name__ == "__main__":
         if exc.name and "PySide6" in exc.name:
             sys.stderr.write(
                 "vm-bhyve-plasma needs PySide6.\n"
-                "On FreeBSD: pkg install py311-pyside6\n"
+                f"On FreeBSD: pkg install py{sys.version_info.major}{sys.version_info.minor}-pyside6\n"
                 "The port is devel/pyside6. Use the package that matches\n"
                 "the system Python.\n"
             )
