@@ -58,7 +58,7 @@ native::features(){
     if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then return 1; fi
     native::schema
     util::table_row "${_tsv}" '%-24s %s\n' FEATURE AVAILABLE
-    for _feature in modern-virtio block-queues network-queues direct-rx memory-admission numa-local balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
+    for _feature in modern-virtio block-queues network-queues direct-rx batch-size adaptive-batch memory-admission numa-local balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
         _available=No
         native::feature "${_feature}" && _available=Yes
         util::table_row "${_tsv}" '%-24s %s\n' "${_feature}" "${_available}"

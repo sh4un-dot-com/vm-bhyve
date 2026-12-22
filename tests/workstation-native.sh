@@ -142,6 +142,10 @@ network0_adaptive_batch=auto"
     schema="${schema}
 pci.B.S.F.adaptive_batch
 pci.B.S.F.batch_size"
+    features=$(native::features -T)
+    for feature in batch-size adaptive-batch; do
+        printf '%s\n' "${features}" | grep -Fxq "$(printf '%s\tYes' "${feature}")"
+    done
     VM_CONFIG="${VM_CONFIG}
 network0_queues=2
 network0_batch_size=32"
