@@ -351,11 +351,14 @@ native::validate(){
         config::get _address "usb${_n}_address" && config::get _vendor "usb${_n}_vendor" &&
             config::get _product "usb${_n}_product" || return 1
         [ "${_bus}" = 0 ] || util::positive_integer "${_bus}" 255 || return 1
-        util::positive_integer "${_address}" 127 || return 1
+        [ "${_address}" = auto ] || util::positive_integer "${_address}" 127 || return 1
         for _option in "${_vendor}" "${_product}"; do
             printf '%s\n' "${_option}" | grep -Eq '^0[xX][0-9a-fA-F]{4}$' || return 1
         done
         config::get _serial "usb${_n}_serial" "" || true
+        if [ "${_address}" = auto ] && [ -z "${_serial}" ]; then
+            echo "Automatic USB addressing requires a unique serial" >&2; return 1
+        fi
         if ! printf '%s\n' "${_serial}" | grep -Eq '^[a-zA-Z0-9_.:+/@-]*$'; then
             echo "USB serial contains unsupported characters" >&2; return 1
         fi
@@ -494,6 +497,9 @@ native::release_usb(){
 
 native::reserve_launch_locked(){
     local _resources="$1" _config="$2" _helper="$3"
+    if [ -e /etc/bhyve/workloads.json ]; then
+        /usr/local/libexec/freebsd-desktop/hostbroker.py guest "${_name}" < "${_config}" || return 1
+    fi
     native::reserve_resources_locked "${_resources}" || return 1
     if [ -f "$(native::usb_config "${_name}")" ] ||
         grep -Eq '^pci\.[0-9]+\.[0-9]+\.[0-9]+\.slot\.[0-9]+\.device=hostusb$' "${_config}"; then
@@ -504,6 +510,11 @@ native::reserve_launch_locked(){
 native::prepare_launch(){
     local _config _helper _resources _status _validate="" _usb
     _helper=$(native::resource_helper)
+    if [ -e /etc/bhyve/workloads.json ] &&
+        { [ ! -x "${_helper}" ] || ! native::has config.dump || ! native::has config.validate; }; then
+        echo "Workload admission requires vmprofile and bhyve configuration validation" >&2
+        return 1
+    fi
     if [ ! -x "${_helper}" ] && [ "${NATIVE_DISPLAY}" = off ] && [ "${NATIVE_AGENT}" = no ] &&
         [ "${NATIVE_MODERN}" = no ] && [ -z "${NATIVE_CACHE}${NATIVE_IO}${NATIVE_RESERVE}" ] &&
         ! config::get _usb usb0_bus; then
@@ -748,6 +759,11 @@ native::add_host_devices(){
         config::get _address "usb${_n}_address" && config::get _vendor "usb${_n}_vendor" &&
             config::get _product "usb${_n}_product" || return 1
         config::get _serial "usb${_n}_serial" "" || true
+        if [ "${_address}" = auto ]; then
+            [ -n "${_serial}" ] || return 1
+            _address=$(vmusb resolve "${_usb_bus}" "${_vendor}" "${_product}" "${_serial}") || return 1
+            util::positive_integer "${_address}" 127 || return 1
+        fi
         _opts="${_opts} -o ${_prefix}.device=hostusb -o ${_prefix}.bus=${_usb_bus} -o ${_prefix}.address=${_address}"
         _opts="${_opts} -o ${_prefix}.vendor=${_vendor} -o ${_prefix}.product=${_product}"
         [ -z "${_serial}" ] || _opts="${_opts} -o ${_prefix}.serial=${_serial}"

@@ -126,7 +126,13 @@ passthru0_wc_bars="auto"
 passthru0_irq_cpu="2"
 ```
 
+Set `usb0_address="auto"` with a nonempty `usb0_serial` to follow a device that moves to a different address on the same bus between launches. The FreeBSD workstation's `vmusb resolve` must find exactly one matching vendor, product and serial. Moving the device during a session still requires restarting the guest.
+
 Use consecutive indices starting at zero. USB uses the physical bus/address, vendor/product and optional serial to verify the device generation before detaching host drivers. The launch records that generation for bhyve and restores the original interface configuration and driver ownership on exit or recovery. A USB device and its host evdev endpoint should be assigned through only one path. Whole-controller PCI passthrough continues to provide the full native guest USB driver path for demanding VR and audio devices. The opt-in PPT settings apply to an existing `passthru0` PCI function and are restored when the devices are released.
+
+### Coordinating desktop and guest resources
+
+When the host administrator enables `/etc/bhyve/workloads.json`, vm-bhyve checks the generated configuration under the same lock as the independent profile runner. Set guest memory, vCPU pins and I/O affinity to match the named guest budget. This requires the workstation's vmprofile helper, hostbroker and bhyve configuration validation. Missing budgets, conflicting physical cores, mismatched I/O pools and insufficient memory block launch. Run `sudo desktopctl workloads` to see reservations. The workstation desktop README includes the policy format and its limits.
 
 ## Configure workspace profiles
 

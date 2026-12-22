@@ -203,6 +203,19 @@ usb0_serial=serial-1"
     native::add_host_devices
     case "${_devices}" in *'0:30:0,virtio-input,/dev/input/event7'*'1:0:0,xhci'*) ;; *) exit 1 ;; esac
     case "${_opts}" in *'pci.1.0.0.slot.1.device=hostusb'*'pci.1.0.0.slot.1.serial=serial-1'*) ;; *) exit 1 ;; esac
+    VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed 's/^usb0_address=.*/usb0_address=auto/')
+    native::validate
+    vmusb(){
+        [ "$*" = "resolve 1 0x1234 0x5678 serial-1" ] || return 1
+        echo 17
+    }
+    _opts="" _slot=4
+    native::add_host_devices
+    case "${_opts}" in *'slot.1.address=17 '*) ;; *) exit 1 ;; esac
+    vmusb(){ return 1; }
+    if native::add_host_devices; then exit 1; fi
+    VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed '/^usb0_serial=/d')
+    if native::validate 2>/dev/null; then exit 1; fi
     VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed 's/^usb0_address=.*/usb0_address=128/')
     if native::validate 2>/dev/null; then exit 1; fi
 )
