@@ -120,7 +120,9 @@ On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/fre
 | `virtio_modern=auto` | Modern VirtIO PCI transport when supported |
 | `disk0_queues=auto`, `disk0_io_threads=auto` | Choose up to eight block queues and workers from the guest vCPU count |
 | `network0_queues=auto` | Opt into up to eight VirtIO network queue pairs based on the vCPU count when modern transport and multiqueue are available. A fixed count from 2 to 16 requires a capable host and enables modern transport. |
-| `network0_rx_direct=auto` | Direct receive into guest buffers on a supported single-queue TAP backend. Multiple active queue pairs use buffered TAP reads for receive steering. |
+| `network0_rx_direct=auto` | Direct receive into guest buffers on a supported single-queue TAP backend. With multiple active queue pairs, request `yes` to use TAP header inspection for steering on newer kernels. Older kernels fall back to buffered steering. |
+| `network0_batch_size=64` | Optional VirtIO packet limit per batch, 1 through 1024. |
+| `network0_adaptive_batch=auto` | Enable adaptive batching only when bhyve advertises it. After idle time the first packet runs alone. Full batches grow toward the limit. The default is `no` and `yes` requires support. |
 | `io_affinity=0-1` | Place bhyve I/O workers on reserved host CPUs |
 | `perf_reserve_memory=2G` | Carry the actual guest, shared-region and GPU allocations into host memory admission |
 | `cache_warm=256M` | Opt-in bounded working-set learning and ARC warming before launch |

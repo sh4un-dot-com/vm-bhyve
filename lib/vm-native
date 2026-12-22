@@ -28,6 +28,8 @@ native::feature(){
         modern-virtio) native::has pci.B.S.F.modern && native::has pci.B.S.F.num_queues && native::has pci.B.S.F.rx_direct ;;
         block-queues) native::has pci.B.S.F.num_queues && native::has pci.B.S.F.io_threads ;;
         network-queues) native::has pci.B.S.F.modern && native::has pci.B.S.F.queues ;;
+        adaptive-batch) native::has pci.B.S.F.adaptive_batch ;;
+        batch-size) native::has pci.B.S.F.batch_size ;;
         direct-rx) native::has pci.B.S.F.rx_direct ;;
         memory-admission) native::has memory.host_reserve ;;
         numa-local) native::has memory.numa_local ;;
@@ -203,6 +205,22 @@ native::network_settings(){
             fi
             native::require network-queues || return 1 ;;
     esac
+    config::get _batch "network$1_batch_size" "" || true
+    config::get _adaptive "network$1_adaptive_batch" no || true
+    if [ -n "${_batch}" ]; then
+        if [ "$2" != virtio-net ] || ! util::positive_integer "${_batch}" 1024; then
+            echo "network${1}_batch_size requires virtio-net and 1 to 1024 packets" >&2
+            return 1
+        fi
+        native::require batch-size || return 1
+    fi
+    case "${_adaptive}" in
+        auto) if [ "$2" = virtio-net ] && native::feature adaptive-batch; then _adaptive=yes; else _adaptive=no; fi ;;
+        yes) [ "$2" = virtio-net ] && native::require adaptive-batch || {
+                echo "network${1}_adaptive_batch requires supported virtio-net" >&2; return 1; } ;;
+        no) ;;
+        *) echo "network${1}_adaptive_batch must be yes, no or auto" >&2; return 1 ;;
+    esac
     config::get _rx "network$1_rx_direct" no || true
     if [ "${_rx}" = auto ]; then
         config::get _backend "network$1_backend" tap || true
@@ -211,7 +229,7 @@ native::network_settings(){
 }
 
 native::validate(){
-    local _loader _n=0 _type _queues _threads _rx _pairs _backend _bytes _option _bus _address _vendor _product _serial _memory _ppt
+    local _loader _n=0 _type _queues _threads _rx _pairs _batch _adaptive _backend _bytes _option _bus _address _vendor _product _serial _memory _ppt
     native::settings
     case "${NATIVE_DISPLAY}" in
         off) ;;
@@ -391,7 +409,7 @@ native::disk_options(){
 }
 
 native::network_options(){
-    local _rx _pairs
+    local _rx _pairs _batch _adaptive
     [ "${_emulation}" = virtio-net ] || return 0
     native::network_settings "${_num}" "${_emulation}" || return 1
     if native::modern || [ -n "${_pairs}" ]; then
@@ -399,6 +417,8 @@ native::network_options(){
     fi
     [ -z "${_pairs}" ] || _devices="${_devices},queues=${_pairs}"
     [ "${_rx}" != yes ] || _devices="${_devices},rx_direct=true"
+    [ -z "${_batch}" ] || _devices="${_devices},batch_size=${_batch}"
+    [ "${_adaptive}" != yes ] || _devices="${_devices},adaptive_batch=true"
     return 0
 }
 

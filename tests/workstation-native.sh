@@ -129,6 +129,32 @@ network0_queues=auto"
     native::network_options
     [ "${_devices}" = nic,modern=true,rx_direct=true ]
 )
+(
+    VM_CONFIG="${VM_CONFIG}
+network0_adaptive_batch=auto"
+    native::validate
+    _devices=nic
+    native::network_options
+    [ "${_devices}" = nic,modern=true,rx_direct=true ]
+    VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed 's/adaptive_batch=auto/adaptive_batch=yes/')
+    if native::validate 2>/dev/null; then exit 1; fi
+    NATIVE_SCHEMA_LOADED=''
+    schema="${schema}
+pci.B.S.F.adaptive_batch
+pci.B.S.F.batch_size"
+    VM_CONFIG="${VM_CONFIG}
+network0_queues=2
+network0_batch_size=32"
+    native::validate
+    _devices=nic
+    native::network_options
+    [ "${_devices}" = nic,modern=true,queues=2,batch_size=32,adaptive_batch=true ]
+    valid="${VM_CONFIG}"
+    for bad in batch_size=1025 batch_size=0 batch_size=x adaptive_batch=bogus type=e1000; do
+        VM_CONFIG=$(printf '%s\n' "${valid}" | sed "s/^network0_${bad%%=*}=.*/network0_${bad}/")
+        if native::validate 2>/dev/null; then exit 1; fi
+    done
+)
 _native_view="${fixture}/display"
 native::add_devices
 case "${_devices}" in *'virtio-gpu,'*'renderer=venus'*'host_visible=4G'*'virtio-console,modern=true'*) ;; *) exit 1 ;; esac
