@@ -32,6 +32,10 @@ Keep the application, graphics settings, display resolution, guest size, data an
 
 The performance planner uses the FreeBSD scheduler's actual physical-core and simultaneous multithreading (SMT) sibling groups within the process's allowed host CPU mask. It reserves separate physical groups for managed vCPUs, avoids overlapping groups with other managed allocations, and prefers a single NUMA memory domain when an assignment fits. It can also allocate a separate shared CPU pool for background guests.
 
+When several domains fit, the planner prefers the most memory headroom and debits the estimated size of each guest before placing the next. `vm perf audit` reports per-domain estimates in bytes using free and inactive pages above the free target. Missing counters retain CPU topology order. The estimates describe current conditions and do not reserve memory.
+
+For managed vCPU pins on a host advertising `numa-local`, bhyve rechecks the placement and applies a preference directly to guest RAM. The kernel can use remote pages under pressure. The launch path keeps explicit domain settings and uses the existing cpuset policy for shared CPU pools and older bhyve versions.
+
 The planner estimates total guest allocation plus a host reserve and saves per-guest settings. The worker checks these allocations again before boot. Host tasks remain eligible to run on the CPUs allowed to them by the operating system. The reserved-core policy excludes them from generated guest allocations and leaves capacity for the desktop, kernel and services.
 
 Configure tuning inputs in the relevant file under `$vm_dir/.config/profiles/`. The following example targets a gaming profile with a local background guest named `buildbox`.

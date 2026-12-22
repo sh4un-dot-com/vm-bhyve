@@ -34,20 +34,27 @@ perf::topology(){
 }
 
 perf::domains(){
-    local _count _domain=0 _mask
+    local _count _domain=0 _mask _available
     _count=$(sysctl -n vm.ndomains 2>/dev/null) || return 0
     case "${_count}" in ""|*[!0-9]*) return 0 ;; esac
-    [ "${_count}" -gt 1 ] || return 0
+    [ "${_count}" -gt 1 ] && [ "${_count}" -le 256 ] || return 0
     while [ "${_domain}" -lt "${_count}" ]; do
         _mask=$(cpuset -g -d "${_domain}" 2>/dev/null | awk '/mask:/ {sub(/^.*mask:[[:space:]]*/, "");gsub(/[[:space:]]/, "");print;exit}')
-        [ -z "${_mask}" ] || printf '%s %s\n' "${_domain}" "${_mask}"
+        # The free target stays with the host. Missing counters leave CPU
+        # locality usable without treating unknown capacity as zero bytes.
+        _available=$(sysctl -n vm.stats.vm.v_page_size "vm.domain.${_domain}.stats.free_count" \
+            "vm.domain.${_domain}.stats.inactive" "vm.domain.${_domain}.stats.free_target" 2>/dev/null |
+            awk '!/^[0-9]+$/ {bad=1} NR==1 {size=$1;next}
+                {pages+=(NR==4 ? -$1 : $1)}
+                END {if(bad || NR!=4 || !size) exit 1;printf "%.0f",(pages>0 ? pages*size : 0)}') || _available=-
+        [ -z "${_mask}" ] || printf '%s %s %s\n' "${_domain}" "${_mask}" "${_available}"
         _domain=$((_domain+1))
     done
 }
 
 perf::common_domain(){
     printf '%s\n' "$2" | awk -v pins="$1" '
-        NF==2 {n=split($2,a,",");for(i=1;i<=n;i++) domain[a[i]]=$1}
+        NF>=2 {n=split($2,a,",");for(i=1;i<=n;i++) domain[a[i]]=$1}
         END {n=split(pins,a,",");for(i=1;i<=n;i++) {
             if(!(a[i] in domain) || (i>1 && domain[a[i]]!=selected)) exit 1
             selected=domain[a[i]]
@@ -165,12 +172,15 @@ perf::allocate(){
     { printf '%s\n' "${_groups}" | awk 'NF {print "G",$0}';
       printf '%s\n' "${_used}" | awk 'NF {print "U",$0}';
       printf '%s\n' "${_targets}" | awk 'NF {print "T",$0}';
-      printf '%s\n' "${_domains}" | awk 'NF==2 {print "D",$0}';
+      printf '%s\n' "${_domains}" | awk 'NF>=2 {print "D",$0}';
     } | awk -v reserve="${_reserve}" -v bgcores="${_bgcores}" -v emit_host="${_emit_host}" '
         $1=="G" { group[++ng]=$2; cap[ng]=split($2,a,","); for(i=1;i<=cap[ng];i++) core[a[i]]=ng }
         $1=="U" { n=split($2,a,","); for(i=1;i<=n;i++) {if(a[i]=="?" || !(a[i] in core)) bad=1; else busy[core[a[i]]]=1} }
-        $1=="T" { name[++nt]=$2; need[nt]=$3; if($3!~/^[1-9][0-9]*$/) bad=1 }
-        $1=="D" {n=split($3,a,",");for(i=1;i<=n;i++) domain[a[i]]=$2}
+        $1=="T" { name[++nt]=$2; need[nt]=$3; bytes[nt]=$4+0; if($3!~/^[1-9][0-9]*$/) bad=1 }
+        $1=="D" {
+            n=split($3,a,",");for(i=1;i<=n;i++) domain[a[i]]=$2
+            if($4~/^[0-9]+$/) available[$2]=$4+0; else incomplete=1
+        }
         function assign(t,g) { owner[g]=t; count[t]++; capacity[t]+=cap[g] }
         END {
             if(bad || reserve<1 || reserve>=ng || !nt) exit 1
@@ -195,12 +205,16 @@ perf::allocate(){
             if(background!="") print "@background",background
             for(t=1;t<=nt;t++) {
                 preferred[t]=-1
-                # Prefer a domain that can contain this guest completely.
-                for(g=1;g<=ng && preferred[t]<0;g++) if(!busy[g] && !owner[g] && locality[g]>=0) {
-                    space=0
-                    for(h=1;h<=ng;h++) if(!busy[h] && !owner[h] && locality[h]==locality[g]) space+=cap[h]
-                    if(space>=need[t]) preferred[t]=locality[g]
+                # Count each free core once and rank complete placements by
+                # remaining page headroom. Retain scheduler order on ties.
+                for(g=1;g<=ng;g++) if(!busy[g] && !owner[g] && locality[g]>=0)
+                    space[t,locality[g]]+=cap[g]
+                for(g=1;g<=ng;g++) if(!busy[g] && !owner[g] && locality[g]>=0) {
+                    d=locality[g]
+                    if(space[t,d]>=need[t] && (preferred[t]<0 ||
+                        (!incomplete && available[d]>available[preferred[t]]))) preferred[t]=d
                 }
+                if(preferred[t]>=0) available[preferred[t]]-=bytes[t]
                 for(g=1;g<=ng && capacity[t]<need[t];g++) if(!busy[g] && !owner[g] && (preferred[t]<0 || locality[g]==preferred[t])) assign(t,g)
                 if(capacity[t]<need[t]) exit 1
             }
@@ -266,7 +280,7 @@ perf::plan(){
                 perf::blocked "${_guest}" "conflicting profile role or remote guest lock"; return 0
             fi
             [ "${_raw}" = - ] || { perf::blocked "${_guest}" "migrate manual bhyve -p options before enabling managed affinity"; return 0; }
-            _targets="${_targets}${_guest} ${_cpu}
+            _targets="${_targets}${_guest} ${_cpu} ${_mem}
 "
         elif util::contains_word "${PROF_STOP}" "${_guest}"; then
             [ "${_state}" != Remote ] || { perf::blocked "${_guest}" "remote guest lock"; return 0; }

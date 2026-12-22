@@ -25,7 +25,7 @@ perf::tap_counters(){
 }
 
 perf::audit(){
-    local _tsv _groups _tool _cpu _g _domain _mask
+    local _tsv _groups _tool _cpu _g _domain _mask _available
     if [ "$1" = -J ]; then shift; util::json_output perf::audit -T "$@"; return $?; fi
     if [ "$1" = -T ]; then _tsv=1; shift; fi
     [ "$#" -eq 0 ] || help::show perf 1
@@ -45,8 +45,9 @@ perf::audit(){
     fi
     perf::metric Physical_memory "$(perf::sysctl hw.physmem)" bytes sysctl
     perf::metric NUMA_domains "$(perf::sysctl vm.ndomains)" count sysctl
-    perf::domains | while read -r _domain _mask; do
+    perf::domains | while read -r _domain _mask _available; do
         perf::metric "NUMA_${_domain}_CPUs" "${_mask}" "logical CPUs" cpuset
+        [ "${_available}" = - ] || perf::metric "NUMA_${_domain}_headroom" "${_available}" bytes sysctl
     done
     if /usr/bin/rctl >/dev/null 2>&1; then
         perf::metric RCTL available - "CPU and background I/O limits"

@@ -30,6 +30,7 @@ native::feature(){
         network-queues) native::has pci.B.S.F.modern && native::has pci.B.S.F.queues ;;
         direct-rx) native::has pci.B.S.F.rx_direct ;;
         memory-admission) native::has memory.host_reserve ;;
+        numa-local) native::has memory.numa_local ;;
         balloon) native::pci_device virtio-balloon && native::has pci.B.S.F.balloon_size &&
             [ "$(sysctl -n hw.vmm.mem_reclaim 2>/dev/null)" = 1 ] &&
             [ "$(sysctl -n hw.vmm.balloon_ctl 2>/dev/null)" = 1 ] ;;
@@ -55,7 +56,7 @@ native::features(){
     if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then return 1; fi
     native::schema
     util::table_row "${_tsv}" '%-24s %s\n' FEATURE AVAILABLE
-    for _feature in modern-virtio block-queues network-queues direct-rx memory-admission balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
+    for _feature in modern-virtio block-queues network-queues direct-rx memory-admission numa-local balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
         _available=No
         native::feature "${_feature}" && _available=Yes
         util::table_row "${_tsv}" '%-24s %s\n' "${_feature}" "${_available}"
@@ -351,6 +352,15 @@ native::modern(){
 
 native::run_options(){
     native::settings
+    # Prefer a policy on the guest RAM object for validated vCPU pins.
+    # CPU pools and older bhyve versions keep the cpuset launcher policy.
+    if [ -n "${_cpu_domain}" ] && [ -z "${_cpu_pool}" ] && [ -n "${_pin_options}" ] &&
+        native::feature numa-local; then
+        case "${_bhyve_options}" in
+            *memory.numa_local=*|*domains.*|*-k*) ;;
+            *) _opts="${_opts} -o memory.numa_local=true"; _cpu_domain="" ;;
+        esac
+    fi
     if [ -n "${NATIVE_RESERVE}" ] && native::feature memory-admission; then
         _opts="${_opts} -o memory.host_reserve=${NATIVE_RESERVE}"
     fi

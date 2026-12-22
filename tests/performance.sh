@@ -47,6 +47,26 @@ eq "$(perf::pin_options 1,2 2 "$(perf::topology)")" '-p 0:1 -p 1:2' 'bhyve affin
 domains=$(printf '0 0,1,2,6,7,8\n1 3,4,5,9,10,11\n')
 numa_plan=$(perf::allocate "$(perf::topology)" "" 'game 4' 1 0 "${domains}")
 eq "$(perf::common_domain "${numa_plan#* }" "${domains}")" 0 'single-domain allocation'
+(
+    groups=$(perf::topology)
+    sysctl(){
+        case "$*" in
+            '-n vm.ndomains') echo 2 ;;
+            *vm.domain.0.stats.free_count*) printf '4096\n1024\n512\n256\n' ;;
+            *vm.domain.1.stats.free_count*) printf '4096\n2048\n512\n256\n' ;;
+            *) return 1 ;;
+        esac
+    }
+    cpuset(){ case "$3" in 0) echo 'domain 0 mask: 0,1,2,6,7,8' ;; 1) echo 'domain 1 mask: 3,4,5,9,10,11' ;; esac; }
+    domains=$(perf::domains)
+    eq "${domains}" "$(printf '0 0,1,2,6,7,8 5242880\n1 3,4,5,9,10,11 9437184')" 'per-domain headroom'
+    plan=$(perf::allocate "${groups}" "" "$(printf 'game 2 6291456\ndev 2 2097152')" 1 0 "${domains}")
+    eq "${plan}" "$(printf 'game 3,4\ndev 1,2')" 'debit memory when planning successive guests'
+    plan=$(perf::allocate "${groups}" "3" "game 5 123" 1 0 "${domains}")
+    if perf::common_domain "${plan#* }" "${domains}"; then fail 'split guest received a domain'; fi
+    plan=$(perf::allocate "${groups}" "" 'game 2 123' 1 0 "$(printf '%s\n' "${domains}" | sed 's/5242880/-/')")
+    eq "${plan}" 'game 1,2' 'missing counters retain topology order'
+)
 if perf::pin_options 1,1 2 "$(perf::topology)" >/dev/null; then fail 'duplicate pins permitted'; fi
 if perf::pin_options 99 1 "$(perf::topology)" >/dev/null; then fail 'unavailable host CPU permitted'; fi
 for guest in game render background legacy; do

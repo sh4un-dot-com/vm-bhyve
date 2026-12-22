@@ -41,6 +41,7 @@ pci.B.S.F.queues
 pci.B.S.F.io_threads
 pci.B.S.F.rx_direct
 memory.host_reserve
+memory.numa_local
 io.cpuset
 pci.B.S.F.cache_profile
 pci.B.S.F.rfb_mode
@@ -66,7 +67,7 @@ sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw
 config::load "${config}"
 native::validate
 features=$(native::features -T)
-for feature in network-queues venus venus-remote-map hibernate-storage hibernate-polled; do
+for feature in network-queues numa-local venus venus-remote-map hibernate-storage hibernate-polled; do
     printf '%s\n' "${features}" | grep -Fx "$(printf '%s\tYes' "${feature}")" >/dev/null
 done
 ( polled_writer=0; if native::feature hibernate-polled; then exit 1; fi )
@@ -80,6 +81,25 @@ native::modern
 _opts="" _devices="" _bus=0 _slot=4 _maxslots=31
 native::run_options
 case "${_opts}" in *'memory.host_reserve=2G'*'io.cpuset=0-1'*) ;; *) exit 1 ;; esac
+(
+    _cpu_domain=1 _pin_options='-p 0:4 -p 1:6' _cpu_pool="" _bhyve_options=""
+    native::run_options
+    [ -z "${_cpu_domain}" ]
+    case "${_opts}" in *'memory.numa_local=true'*) ;; *) exit 1 ;; esac
+)
+for mode in pool legacy explicit; do
+    (
+        _cpu_domain=1 _pin_options='-p 0:4 -p 1:6' _cpu_pool="" _bhyve_options=""
+        case "${mode}" in
+            pool) _cpu_pool=4,6 ;;
+            legacy) NATIVE_SCHEMA_LOADED=yes NATIVE_SCHEMA="" ;;
+            explicit) _bhyve_options='-o domains.0.domain_policy=prefer:0' ;;
+        esac
+        native::run_options
+        [ "${_cpu_domain}" = 1 ]
+        case "${_opts}" in *'memory.numa_local=true'*) exit 1 ;; esac
+    )
+done
 _type=virtio-blk _num=0
 native::disk_options
 case "${_opts}" in *'modern=true,num_queues=4,io_threads=4,cache_profile='*) ;; *) exit 1 ;; esac
