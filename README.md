@@ -13,6 +13,11 @@ vm-bhyve manages bhyve guests through a shell-based command line and an optional
 
 **1.8.0 Beta 1** is the first public beta of this fork, bringing desktop virtualization, GPU workspaces, cloud provisioning, ZFS management and performance tools together for FreeBSD workstations and headless hosts.
 
+The workstation installer has a separate test cycle. If your image already
+includes vm-bhyve, [check the installed manager and datastore](docs/getting-started.md#freebsd-workstation-installer)
+before installing from source. See the [host validation record](https://github.com/sh4un-dot-com/freebsd-src/blob/main/tools/regression/bsdinstall/VALIDATION.md)
+for installer revisions, known issues and hardware coverage.
+
 [Download Beta 1](https://github.com/sh4un-dot-com/vm-bhyve/releases/tag/v1.8.0-beta.1) · [Quick start](#quick-start) · [Documentation](#documentation) · [Beta feedback](https://github.com/sh4un-dot-com/vm-bhyve/issues/new/choose)
 
 ![Plasma guest manager displaying bridged and SLIRP guests, device state and graphical console endpoints](docs/images/plasma-guests.png)

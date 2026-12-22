@@ -6,6 +6,12 @@ Performance management provides host-aware resource planning, passive measuremen
 
 ## Measure before tuning
 
+For the companion workstation, the [measurement protocol](https://github.com/sh4un-dot-com/freebsd-src/blob/main/usr.sbin/bsdinstall/desktop/PERFORMANCE.md#measurement-protocol)
+separates nested VM tests from physical results. Record the kernel and manager
+revisions, the guest driver, the display path and whether WITNESS is enabled.
+Compare the same workload on native Linux and in the guest with the same GPU,
+monitor, refresh rate and input devices. Report tail latency alongside averages.
+
 Start with the host audit and then capture a representative running workload.
 
 ```sh

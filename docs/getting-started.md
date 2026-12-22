@@ -98,7 +98,27 @@ find "$stage/opt/vm-bhyve" -maxdepth 3 -type d
 
 ## FreeBSD workstation installer
 
-The companion [FreeBSD workstation source tree](https://github.com/sh4un-dot-com/freebsd-src) can bundle this manager from an adjacent source checkout. Its desktop installer sets up the core manager, Plasma UI, system integration and a default ZFS-backed or directory datastore. On this host, `vm desktop features -T` reports modern bhyve capabilities, including VirtIO devices, the native viewer, guest-agent control and memory reclaim. See [the integration settings](workspaces.md#freebsd-workstation-integration).
+The [FreeBSD workstation installer](https://github.com/sh4un-dot-com/freebsd-src/tree/main/usr.sbin/bsdinstall/desktop)
+can include this manager, the Plasma application and a ZFS or directory
+datastore. On an installed workstation, start with these checks as root.
+
+```sh
+command -v vm
+sysrc vm_enable vm_dir
+vm doctor
+vm desktop features -T
+vm list
+```
+
+If the datastore is already configured and `vm list` succeeds, keep that
+configuration and skip initialization below. If `vm` is missing, follow
+[Install from source](#install-from-source). For a missing datastore,
+check for existing guest data before creating a new one.
+
+The feature report describes the running kernel, bhyve and installed tools.
+Check [the integration settings](workspaces.md#freebsd-workstation-integration)
+before enabling a new display, USB assignment or memory policy. Verify Plasma
+login, authorization and logout before testing a guest with dedicated hardware.
 
 ## Initial configuration
 

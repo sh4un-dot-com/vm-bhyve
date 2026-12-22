@@ -16,6 +16,12 @@ vm device groups
 
 The device inventory shows the host driver, bus/slot/function (BSF), ppt status, inferred group, current owner and device description. The group identifier comes from PCI bridge windows and enabled Access Control Services (ACS) redirects.
 
+Choosing a host graphics driver in the workstation installer leaves PCI
+assignment to the administrator. Check every function by address, including
+the GPU's audio function, even if both GPUs have the same vendor. Confirm the
+guest devices show `ppt` and that the host still has working video and input
+before the first launch.
+
 | Group prefix | Interpretation |
 | --- | --- |
 | `br:` | Devices behind a bridge without enabled peer-to-peer ACS redirects |
