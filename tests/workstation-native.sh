@@ -36,6 +36,7 @@ CONFIG
 schema='config.dump
 config.validate
 pci.B.S.F.modern
+pci.B.S.F.evdev_serial
 pci.B.S.F.num_queues
 pci.B.S.F.queues
 pci.B.S.F.io_threads
@@ -193,6 +194,7 @@ case "${_opts}" in *'port.1.name=org.qemu.guest_agent.0'*'port.1.mode=0600'*) ;;
 (
     VM_CONFIG="${VM_CONFIG}
 input0_path=/dev/input/event7
+input0_serial=gamepad:01
 usb0_bus=1
 usb0_address=2
 usb0_vendor=0x1234
@@ -203,6 +205,20 @@ usb0_serial=serial-1"
     native::add_host_devices
     case "${_devices}" in *'0:30:0,virtio-input,/dev/input/event7'*'1:0:0,xhci'*) ;; *) exit 1 ;; esac
     case "${_opts}" in *'pci.1.0.0.slot.1.device=hostusb'*'pci.1.0.0.slot.1.serial=serial-1'*) ;; *) exit 1 ;; esac
+    case "${_opts}" in *'pci.0.30.0.evdev_serial=gamepad:01'*) ;; *) exit 1 ;; esac
+    (
+        NATIVE_SCHEMA=$(printf '%s\n' "${NATIVE_SCHEMA}" | grep -v evdev_serial)
+        if native::validate >/dev/null 2>&1; then exit 1; fi
+        VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | grep -v '^input0_serial=')
+        native::validate
+    )
+    for bad in 'pad,ro' 'pad=2' 'two words' "$(printf '%080d' 0)"; do
+        (
+            VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed "s/^input0_serial=.*/input0_serial=$bad/")
+            if native::validate >/dev/null 2>&1; then exit 1; fi
+            exit 0
+        )
+    done
     VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | sed 's/^usb0_address=.*/usb0_address=auto/')
     native::validate
     vmusb(){

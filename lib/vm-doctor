@@ -100,7 +100,7 @@ doctor::run(){
     doctor::module vmm "check firmware virtualization settings"
     local _feature
     native::schema
-    for _feature in modern-virtio block-queues direct-rx memory-admission balloon local-console virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled guest-agent host-usb virtio-input; do
+    for _feature in modern-virtio block-queues direct-rx memory-admission balloon local-console virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled guest-agent host-usb virtio-input evdev-serial; do
         if native::feature "${_feature}"; then
             doctor::row "Native ${_feature}" OK supported
         else

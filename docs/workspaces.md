@@ -122,11 +122,15 @@ usb0_product="0x5678"
 # Optional USB serial identity
 # usb0_serial="controller-serial"
 input0_path="/dev/input/event4"
+# Optional identifier reported by EVIOCGUNIQ
+# input0_serial="controller-serial"
 passthru0_wc_bars="auto"
 passthru0_irq_cpu="2"
 ```
 
 Set `usb0_address="auto"` with a nonempty `usb0_serial` to follow a device that moves to a different address on the same bus between launches. The FreeBSD workstation's `vmusb resolve` must find exactly one matching vendor, product and serial. Moving the device during a session still requires restarting the guest.
+
+For an evdev device with a stable identifier, set `input0_serial` to guard against reuse of its event number. The `evdev-serial` feature must be present. bhyve checks the opened device before grabbing it and rejects an absent or different identifier. If the device has moved, update `input0_path`. A serial cannot distinguish interfaces that report the same identifier.
 
 Use consecutive indices starting at zero. USB uses the physical bus/address, vendor/product and optional serial to verify the device generation before detaching host drivers. The launch records that generation for bhyve and restores the original interface configuration and driver ownership on exit or recovery. A USB device and its host evdev endpoint should be assigned through only one path. Whole-controller PCI passthrough continues to provide the full native guest USB driver path for demanding VR and audio devices. The opt-in PPT settings apply to an existing `passthru0` PCI function and are restored when the devices are released.
 

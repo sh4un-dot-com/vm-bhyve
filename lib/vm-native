@@ -41,6 +41,7 @@ native::feature(){
         local-console) native::has pci.B.S.F.rfb_mode && native::has pci.B.S.F.fps ;;
         guest-agent) native::has pci.B.S.F.port.N.mode && native::feature modern-virtio ;;
         host-usb) native::pci_device xhci && native::has pci.B.S.F.slot.N.plugtime ;;
+        evdev-serial) native::feature virtio-input && native::has pci.B.S.F.evdev_serial ;;
         virtio-input) native::pci_device virtio-input && native::has pci.B.S.F.modern ;;
         virtio-gpu) native::feature local-console && native::pci_device virtio-gpu && native::has pci.B.S.F.renderer && native::has pci.B.S.F.resource_memory && native::has pci.B.S.F.viewer ;;
         ivshmem) native::feature local-console && native::pci_device ivshmem && native::has pci.B.S.F.viewer ;;
@@ -58,7 +59,7 @@ native::features(){
     if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then return 1; fi
     native::schema
     util::table_row "${_tsv}" '%-24s %s\n' FEATURE AVAILABLE
-    for _feature in modern-virtio block-queues network-queues direct-rx batch-size adaptive-batch memory-admission numa-local balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
+    for _feature in modern-virtio block-queues network-queues direct-rx batch-size adaptive-batch memory-admission numa-local balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input evdev-serial virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
         _available=No
         native::feature "${_feature}" && _available=Yes
         util::table_row "${_tsv}" '%-24s %s\n' "${_feature}" "${_available}"
@@ -339,6 +340,14 @@ native::validate(){
     _n=0
     while config::get _type "input${_n}_path" && [ -n "${_type}" ]; do
         native::require virtio-input || return 1
+        config::get _serial "input${_n}_serial" "" || true
+        if [ -n "${_serial}" ]; then
+            native::require evdev-serial || return 1
+            case "${_serial}" in
+                *[!a-zA-Z0-9_.:+/@-]*) echo "Invalid evdev identifier" >&2; return 1 ;;
+            esac
+            [ "${#_serial}" -le 79 ] || { echo "Evdev identifier too long" >&2; return 1; }
+        fi
         printf '%s\n' "${_type}" | grep -Eq '^/dev/input/event[0-9]+$' || return 1
         [ -n "${VM_TEST_ROOT}" ] || [ -c "${_type}" ] || { echo "Input device ${_type} is unavailable" >&2; return 1; }
         _n=$((_n + 1))
@@ -744,6 +753,10 @@ native::add_devices(){
 native::add_host_devices(){
     local _n=0 _path _usb_bus _address _vendor _product _serial _prefix _port=0
     while config::get _path "input${_n}_path" && [ -n "${_path}" ]; do
+        config::get _serial "input${_n}_serial" "" || true
+        if [ -n "${_serial}" ]; then
+            _opts="${_opts} -o pci.${_bus}.${_slot}.0.evdev_serial=${_serial}"
+        fi
         _devices="${_devices} -s ${_bus}:${_slot}:0,virtio-input,${_path}"
         native::next_slot
         _n=$((_n + 1))
