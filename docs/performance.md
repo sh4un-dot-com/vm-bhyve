@@ -127,6 +127,8 @@ On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/fre
 
 For a running guest with a native balloon enabled, inspect the target and cumulative counters or adjust the requested inflation without rebooting.
 
+On FreeBSD hosts with `hw.vmm.balloon_stats`, the Plasma live memory dialog also shows guest-reported available memory, report age, swap activity, allocation stalls and OOM kills when provided by the driver. The optional [workstation memory service](https://github.com/sh4un-dot-com/freebsd-src/blob/main/usr.sbin/bsdinstall/desktop/README.md#automatic-guest-memory-management) manages only explicitly listed guests. A manual target change pauses automatic adjustments for that VM until the service restarts.
+
 ```sh
 vm desktop balloon devbox
 vm desktop balloon devbox 512M

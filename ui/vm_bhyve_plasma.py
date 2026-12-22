@@ -189,6 +189,36 @@ def guest_actions(state, selected=True, zfs=True, suspend=True, vnc=False, ip=Fa
     return flags
 
 
+def balloon_pressure(values):
+    """Format optional driver counters from vm desktop balloon."""
+    if "balloon_sample" not in values:
+        return ""
+    try:
+        age = int(values["balloon_age_ms"])
+        capacity = int(values["balloon_capacity_bytes"])
+        total = int(values["balloon_guest_total"])
+        available = int(values["balloon_guest_available"])
+    except (ValueError, KeyError):
+        return "Guest memory report is incomplete.\n"
+    if age >= 5000:
+        return "Guest memory report is stale.\n"
+    if age < 0 or not 0 <= available <= total <= capacity or not total:
+        return "Guest memory report is inconsistent.\n"
+    mib = 1024 * 1024
+    message = (f"Guest has {available / mib:,.0f} of {total / mib:,.0f} MiB available "
+               f"(sample age {age / 1000:.1f} s)\n")
+    details = []
+    for key, label in (("oom_kills", "OOM kills"), ("alloc_stalls", "allocation stalls"),
+                       ("swap_out", "MiB swapped out")):
+        value = values.get("balloon_guest_" + key, "")
+        if re.fullmatch(r"[0-9]{1,20}", value):
+            amount = int(value) / mib if key == "swap_out" else int(value)
+            if key != "swap_out" and amount == 1:
+                label = label.removesuffix("s")
+            details.append(f"{amount:,.0f} {label}")
+    return message + (" · ".join(details) + "\n" if details else "")
+
+
 def guest_addresses(value):
     addresses = []
     for address in (value or "").split(","):

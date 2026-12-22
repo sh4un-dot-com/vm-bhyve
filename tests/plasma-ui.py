@@ -88,6 +88,16 @@ eq(running["balloon_control"], True, "running balloon action")
 eq(stopped["balloon_control"], False, "stopped guest balloon disabled")
 eq(mod.read_command(["desktop", "balloon", "myguest"]), True, "balloon read command")
 eq(mod.read_command(["desktop", "balloon", "myguest", "512M"]), False, "balloon write command")
+sample = dict(balloon_sample="123", balloon_age_ms="230", balloon_capacity_bytes="1073741824",
+              balloon_guest_total="1006632960", balloon_guest_available="536870912",
+              balloon_guest_oom_kills="1", balloon_guest_alloc_stalls="4", balloon_guest_swap_out="2097152")
+eq(mod.balloon_pressure({}), "", "legacy balloon status")
+eq(mod.balloon_pressure(sample), "Guest has 512 of 960 MiB available (sample age 0.2 s)\n"
+   "1 OOM kill · 4 allocation stalls · 2 MiB swapped out\n", "driver memory report")
+eq(mod.balloon_pressure(dict(sample, balloon_age_ms="5000")), "Guest memory report is stale.\n",
+   "stale balloon report")
+eq(mod.balloon_pressure(dict(sample, balloon_guest_available="2000000000")),
+   "Guest memory report is inconsistent.\n", "invalid balloon totals")
 eq(running["reset"], True, "running can reset")
 eq(running["destroy"], False, "running cannot destroy")
 eq(running["rollback"], False, "running cannot roll back")

@@ -66,6 +66,7 @@ from PySide6.QtWidgets import (
 from vm_bhyve_plasma import (
     STREAM_PRESETS,
     audio_environment,
+    balloon_pressure,
     compare_metrics,
     moonlight_options,
     telemetry_rows,
@@ -569,7 +570,7 @@ class MainWindow(QMainWindow):
             "display": "Open the integrated native display or the configured VNC viewer",
             "desktop_config": "Configure native console, GPU capture, virtual graphics, memory balloon and guest agent",
             "agent_info": "Read the operating system, guest vCPUs and network addresses via the agent",
-            "balloon_control": "Inspect reclaimed guest pages and change a running balloon target",
+            "balloon_control": "Inspect guest memory pressure and reclaimed pages or change the balloon target",
             "ssh": "Open an SSH session using the guest's discovered address",
             "rdp": "Connect to the guest's remote desktop with KRDC",
             "guest_vnc": "Connect to a VNC server inside the guest",
@@ -1662,9 +1663,9 @@ class MainWindow(QMainWindow):
                 self._show_detail("Live memory balloon", output)
                 return
             mib = 1024 * 1024
-            prompt = (f"Current requested inflation: {target / mib:g} MiB\n"
-                      f"Guest-reported inflation: {actual / mib:g} MiB\n"
-                      f"Cumulative resident RAM reclaimed: {reclaimed / mib:g} MiB\n\n"
+            prompt = (f"{balloon_pressure(values)}"
+                      f"Balloon at {actual / mib:g} MiB of {target / mib:g} MiB requested\n"
+                      f"Total resident RAM reclaimed so far is {reclaimed / mib:g} MiB.\n\n"
                       "Enter a new inflation size (for example 512M). Use 0 to deflate.")
             default = "0" if target == 0 else (f"{target // mib}M" if target % mib == 0 else f"{target // 1024}K")
             size, ok = QInputDialog.getText(self, f"Memory balloon — {name}", prompt, text=default)
