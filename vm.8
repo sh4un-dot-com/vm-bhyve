@@ -3029,6 +3029,18 @@ Set this option to
 in order to provide an XHCI mouse device to the guest.
 This tracks much better than the default PS2 mouse in VNC settings, although
 this mouse may not be supported by older guests.
+.It xhci_mouse_serial
+Set a stable USB serial number for the emulated tablet added by
+.Sy xhci_mouse
+or the native display.
+Use 1 to 31 ASCII letters, digits, underscores or hyphens.
+For example, set
+.Sy xhci_mouse_serial=desktop-primary
+to distinguish this tablet from a second controller in the guest.
+Requires a version of
+.Xr bhyve 8
+with tablet serial support.
+Omit this option to keep the default identity.
 .It sound
 Set this option to
 .Sy yes

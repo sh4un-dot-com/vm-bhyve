@@ -65,6 +65,25 @@ bhyve(){
 }
 sysctl(){ case "$*" in '-n hw.vmm.user_mem_mapping') echo "${mapping}" ;; '-n hw.vmm.remote_user_mem') echo "${remote_mapping}" ;; '-n hw.hibernate.required_bytes') echo 17179869184 ;; '-n hw.hibernate.polled_writer') echo "${polled_writer:-1}" ;; '-n hw.vmm.mem_reclaim'|'-n hw.vmm.balloon_ctl') echo 1 ;; *) return 1 ;; esac; }
 config::load "${config}"
+(
+    _bus=0 _slot=4 _maxslots=32 _devices="" NATIVE_DISPLAY=off
+    VM_CONFIG="xhci_mouse=no"
+    vm::bhyve_device_mouse
+    [ -z "${_devices}" ] && [ "${_slot}" = 4 ] || exit 1
+    VM_CONFIG="xhci_mouse=yes"
+    vm::bhyve_device_mouse
+    [ "${_devices}" = " -s 0:4:0,xhci,tablet" ]
+    NATIVE_DISPLAY=venus
+    VM_CONFIG="xhci_mouse_serial=desktop-Primary_01"
+    vm::bhyve_device_mouse
+    [ "${_devices}" = " -s 0:4:0,xhci,tablet -s 0:5:0,xhci,tablet=serial=desktop-Primary_01" ]
+    saved="${_devices}"
+    for serial in "" "a,b" "a=b" "two words" "12345678901234567890123456789012"; do
+        VM_CONFIG="xhci_mouse_serial=${serial}"
+        if vm::bhyve_device_mouse; then exit 1; fi
+        [ "${_devices}" = "${saved}" ] && [ "${_slot}" = 6 ] || exit 1
+    done
+)
 native::validate
 features=$(native::features -T)
 for feature in network-queues numa-local venus venus-remote-map hibernate-storage hibernate-polled; do

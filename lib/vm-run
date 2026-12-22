@@ -209,7 +209,10 @@ vm::run(){
     vm::bhyve_device_rand
     vm::bhyve_device_passthru
     if ! vm::bhyve_device_fbuf && [ "${NATIVE_DISPLAY}" != off ]; then exit 15; fi
-    vm::bhyve_device_mouse
+    vm::bhyve_device_mouse || {
+        util::log guest "${_name}" "fatal; invalid xhci_mouse_serial"
+        exit 15
+    }
     vm::bhyve_device_sound
     vm::bhyve_device_console
     native::add_devices || exit 15
@@ -1315,10 +1318,18 @@ vm::bhyve_device_fbuf_clear_wait(){
 # add a xhci mouse device
 #
 vm::bhyve_device_mouse(){
+    local _serial _tablet=tablet LC_ALL=C
 
     # add a tablet device if enabled
     if config::yesno "xhci_mouse" || [ "${NATIVE_DISPLAY:-off}" != off ]; then
-        _devices="${_devices} -s ${_bus}:${_slot}:0,xhci,tablet"
+        if config::get "_serial" "xhci_mouse_serial"; then
+            case "${_serial}" in
+                ""|*[!A-Za-z0-9_-]*) return 1 ;;
+            esac
+            [ "${#_serial}" -le 31 ] || return 1
+            _tablet="tablet=serial=${_serial}"
+        fi
+        _devices="${_devices} -s ${_bus}:${_slot}:0,xhci,${_tablet}"
         _slot=$((_slot + 1))
     fi
     if [ ${_slot} -ge ${_maxslots} ]; then
