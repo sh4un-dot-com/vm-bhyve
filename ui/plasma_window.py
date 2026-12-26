@@ -5,8 +5,10 @@
 import argparse
 import codecs
 import grp
+import html
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -89,8 +91,16 @@ from vm_bhyve_plasma import (
 
 from plasma_integration import HOST_SETTINGS, SERVICE, SessionBridge, send_activation
 
-ABOUT_HTML = """
-<p><b>vm-bhyve</b> manages FreeBSD bhyve guests, workspace profiles, and
+def host_name():
+    try:
+        return platform.freedesktop_os_release().get("NAME") or platform.system()
+    except (AttributeError, OSError):
+        return platform.system()
+
+
+ABOUT_HTML = f"""
+<h2>vm-bhyve on {html.escape(host_name())}</h2>
+<p>Manage bhyve guests, workspace profiles, and
 service jails from your KDE desktop.</p>
 <p>Use <b>Diagnostics</b> to inspect host readiness and the
 <b>Catalog</b> to install operating systems or deploy verified cloud
@@ -1680,7 +1690,7 @@ class MainWindow(QMainWindow):
         self._run(command_argv(["desktop", "balloon", name]), show_state)
 
     def host_power(self, mode):
-        if self._confirm("Host power", f"Gracefully stop managed guests and {mode} the FreeBSD host?"):
+        if self._confirm("Host power", f"Gracefully stop managed guests and {mode} the host?"):
             self._run(command_argv(["desktop", "power", mode], control=True), mutation=True)
 
     def guest_agent_info(self):
