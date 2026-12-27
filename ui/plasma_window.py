@@ -2040,7 +2040,7 @@ class MainWindow(QMainWindow):
                 data = json.loads(line)
                 guests = data["guests"]
                 profile = data["profile"]
-                self._got_guests(json.dumps(guests))
+                self._got_guest_rows(guests)
                 if profile and isinstance(profile, list):
                     row = profile[0]
                     state, name = row.get("STATE"), row.get("PROFILE", "")
@@ -2929,6 +2929,9 @@ class MainWindow(QMainWindow):
 
     def _got_guests(self, out):
         rows = parse_table(out)
+        self._got_guest_rows(rows)
+
+    def _got_guest_rows(self, rows):
         self._guest_rows = rows
         self._inventory_ready = True
         self._update_choices(self.perf_guest, ["Host (all)", *[row["NAME"] for row in rows]])

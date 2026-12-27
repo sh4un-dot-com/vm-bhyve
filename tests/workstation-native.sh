@@ -54,6 +54,23 @@ pci.B.S.F.viewer
 pci.B.S.F.host_visible
 pci.B.S.F.slot.N.plugtime
 pci.B.S.F.balloon_size'
+(
+    grep_marker="${fixture}/grep-calls"
+    grep(){
+        printf 'x\n' >> "${grep_marker}"
+        command grep "$@"
+    }
+    NATIVE_SCHEMA_LOADED=yes
+    NATIVE_SCHEMA='pci.B.S.F.modern'
+    NATIVE_SCHEMA_AVAILABLE=''
+    NATIVE_SCHEMA_MISSING=''
+    native::has pci.B.S.F.modern
+    native::has pci.B.S.F.modern
+    if native::has pci.B.S.F.missing; then exit 1; fi
+    if native::has pci.B.S.F.missing; then exit 1; fi
+    grep_calls=$(wc -l < "${grep_marker}")
+    [ "${grep_calls}" -eq 2 ]
+)
 mapping=1
 remote_mapping=1
 bhyve(){
@@ -208,6 +225,8 @@ usb0_serial=serial-1"
     case "${_opts}" in *'pci.0.30.0.evdev_serial=gamepad:01'*) ;; *) exit 1 ;; esac
     (
         NATIVE_SCHEMA=$(printf '%s\n' "${NATIVE_SCHEMA}" | grep -v evdev_serial)
+        NATIVE_SCHEMA_AVAILABLE=''
+        NATIVE_SCHEMA_MISSING=''
         if native::validate >/dev/null 2>&1; then exit 1; fi
         VM_CONFIG=$(printf '%s\n' "${VM_CONFIG}" | grep -v '^input0_serial=')
         native::validate

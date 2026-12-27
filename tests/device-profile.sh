@@ -44,7 +44,16 @@ VM_HOST_ARCH=amd64
 mkdir -p "${vm_dir}/.config/profiles" "${vm_dir}/cachyos" "${ROOT}/cfg" "${ROOT}/acs" "${ROOT}/vmm"
 touch "${ROOT}/firmware.fd"
 vm::firmware_path(){ printf '%s\n' "${ROOT}/firmware.fd"; }
-sysctl(){ case "$*" in *hw.vmm.maxcpu*) echo 64 ;; *hw.ncpu*) echo 16 ;; *hw.physmem*) echo 34359738368 ;; *) return 1 ;; esac; }
+sysctl(){
+    case "$*" in
+        *hw.vmm.maxcpu*) echo 64 ;;
+        *hw.ncpu*) echo 16 ;;
+        *hw.physmem*) echo 34359738368 ;;
+        *dev.ppt.0.available*)
+            if [ -f "${ROOT}/ppt-recovered" ]; then echo 1; else echo 0; fi ;;
+        *) return 1 ;;
+    esac
+}
 
 cat > "${ROOT}/pciconf-l" << 'EOF'
 hostb0@pci0:0:0:0: class=0x060000 rev=0x00 hdr=0x00 vendor=0x8086 device=0x0100 subvendor=0x8086 subdevice=0x0100
@@ -394,5 +403,24 @@ case "${_devices}" in
     *"0:4:0,passthru,1/0/0"*"0:5:0,passthru,1/1/0"*) ;;
     *) fail "separate physical slots must map to separate virtual slots" ;;
 esac
+
+# Resetting a device for a guest must pass that guest to PPT recovery and
+# policy restoration instead of an empty name.
+mkdir -p "$(device::runtime_path)/owners" "$(device::runtime_path)/ppt-policy"
+printf 'cachyos\n' > "$(device::owner_file 1/0/0)"
+: > "${ROOT}/devctl.log"
+device::devctl set driver -f pci0:1:0:0 ppt0
+cat > "${ROOT}/ppt-helper" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${ROOT}/ppt-helper.log"
+[ "\$1" = ppt-recover ] && : > "${ROOT}/ppt-recovered"
+exit 0
+EOF
+chmod +x "${ROOT}/ppt-helper"
+native::resource_helper(){ printf '%s\n' "${ROOT}/ppt-helper"; }
+rm -f "${ROOT}/ppt-recovered" "${ROOT}/ppt-helper.log"
+device::reset_to_ppt 1/0/0 cachyos || fail "guest reset did not recover its ppt device"
+grep -q '^ppt-recover cachyos$' "${ROOT}/ppt-helper.log" \
+    || fail "reset lost the guest name in PPT recovery: $(cat "${ROOT}/ppt-helper.log")"
 
 echo "device-profile: ok"

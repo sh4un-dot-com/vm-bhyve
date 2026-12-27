@@ -317,6 +317,20 @@ if window.search is None:
     fail("search")
 if "sh4un" in plasma_window.ABOUT_HTML:
     fail("about names sh4un")
+with patch.object(plasma_window.platform, "freedesktop_os_release",
+                  return_value={"NAME": "Test OS"}):
+    eq(plasma_window.host_name(), "Test OS", "host name")
+
+watch_rows = [{"NAME": "direct", "STATE": "Stopped"}]
+window._watch_buffer = bytearray(json.dumps({
+    "guests": watch_rows,
+    "profile": [],
+}) + "\n", "utf-8")
+window._watch_args = ["watch", "-q", "-i", "5"]
+with patch.object(plasma_window, "parse_table",
+                  side_effect=AssertionError("watch parsed JSON")):
+    window._read_watch()
+eq(window._guest_rows, watch_rows, "watch uses parsed guest rows")
 
 import time
 

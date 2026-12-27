@@ -665,7 +665,7 @@ device::file_get(){
 # has been shown to work on this card.
 #
 device::reset_to_ppt(){
-    local _bsf="$1"
+    local _bsf="$1" _guest="${2:-}"
     local _sel _i _id _drv
 
     _sel=$(device::selector "${_bsf}") || return 1
@@ -684,7 +684,7 @@ device::reset_to_ppt(){
     done
     [ "${_i}" -lt 50 ] || return 1
 
-    device::bind_ppt "${_sel}" "${_bsf}"
+    device::bind_ppt "${_sel}" "${_bsf}" "${_guest}"
 }
 
 device::reset_for_guest(){
@@ -706,7 +706,7 @@ device::reset_for_guest_locked(){
         case "${_allow}" in
             yes)
                 util::log "guest" "${_name}" "resetting pci ${_bsf} before start"
-                if ! device::reset_to_ppt "${_bsf}"; then
+                if ! device::reset_to_ppt "${_bsf}" "${_name}"; then
                     util::log "guest" "${_name}" \
                         "fatal; pci ${_bsf} did not answer after reset"
                     return 1
@@ -740,11 +740,13 @@ device::driver_ready(){
 }
 
 device::bind_ppt(){
-    local _sel="$1" _bsf="$2" _now
+    local _sel="$1" _bsf="$2" _guest="${3:-}" _now
     _now=$(device::driver_of "${_bsf}") || return 1
     case "${_now}" in
         ppt[0-9]*)
-            native::ppt_recover "${_guest}" && native::restore_ppt_policy "${_guest}" || return 1 ;;
+            if [ -n "${_guest}" ]; then
+                native::ppt_recover "${_guest}" && native::restore_ppt_policy "${_guest}" || return 1
+            fi ;;
     esac
     if ! device::driver_ready "${_sel}" ppt "${_now}"; then
         if [ "$(device::driver_class "${_now}")" = "ppt" ]; then
@@ -818,7 +820,7 @@ device::handoff_locked(){
         device::owner_clear "${_bsf}"
         return 1
     fi
-    device::bind_ppt "${_sel}" "${_bsf}"
+    device::bind_ppt "${_sel}" "${_bsf}" "${_guest}"
 }
 
 # Restore only an idle device. The optional guest is the current worker

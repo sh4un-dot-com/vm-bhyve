@@ -7,20 +7,40 @@ native::schema(){
     if [ -z "${NATIVE_SCHEMA_LOADED}" ]; then
         NATIVE_SCHEMA=$(bhyve -o help 2>/dev/null) || NATIVE_SCHEMA=""
         NATIVE_SCHEMA_LOADED=yes
+        NATIVE_SCHEMA_AVAILABLE=""
+        NATIVE_SCHEMA_MISSING=""
     fi
 }
 
 native::has(){
+    local _key="$1"
     native::schema
-    printf '%s\n' "${NATIVE_SCHEMA}" | grep -Fxq "$1"
+    case " ${NATIVE_SCHEMA_AVAILABLE} " in *" ${_key} "*) return 0 ;; esac
+    case " ${NATIVE_SCHEMA_MISSING} " in *" ${_key} "*) return 1 ;; esac
+    if printf '%s\n' "${NATIVE_SCHEMA}" | grep -Fxq "${_key}"; then
+        NATIVE_SCHEMA_AVAILABLE="${NATIVE_SCHEMA_AVAILABLE} ${_key}"
+        return 0
+    fi
+    NATIVE_SCHEMA_MISSING="${NATIVE_SCHEMA_MISSING} ${_key}"
+    return 1
 }
 
 native::pci_device(){
     if [ -z "${NATIVE_PCI_LOADED}" ]; then
         NATIVE_PCI=$(bhyve -s help 2>/dev/null) || NATIVE_PCI=""
         NATIVE_PCI_LOADED=yes
+        NATIVE_PCI_AVAILABLE=""
+        NATIVE_PCI_MISSING=""
     fi
-    printf '%s\n' "${NATIVE_PCI}" | grep -Fxq "$1"
+    local _key="$1"
+    case " ${NATIVE_PCI_AVAILABLE} " in *" ${_key} "*) return 0 ;; esac
+    case " ${NATIVE_PCI_MISSING} " in *" ${_key} "*) return 1 ;; esac
+    if printf '%s\n' "${NATIVE_PCI}" | grep -Fxq "${_key}"; then
+        NATIVE_PCI_AVAILABLE="${NATIVE_PCI_AVAILABLE} ${_key}"
+        return 0
+    fi
+    NATIVE_PCI_MISSING="${NATIVE_PCI_MISSING} ${_key}"
+    return 1
 }
 
 native::feature(){
