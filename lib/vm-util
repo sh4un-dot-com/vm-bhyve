@@ -526,7 +526,11 @@ util::confirm(){
     local _msg="$1"
     local _resp
 
-    while read -p "${_msg} (y/n)? " _resp; do
+    while :; do
+        _resp=
+        if ! read -p "${_msg} (y/n)? " _resp; then
+            [ -n "${_resp}" ] || return 1
+        fi
         case "${_resp}" in
             y*) return 0 ;;
             n*) return 1 ;;

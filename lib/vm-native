@@ -958,6 +958,28 @@ native::agent_locked(){
     "${_helper}" "${_guest}" "${_action}"
 }
 
+native::stop_guest(){
+    local _guest="$1" _mode="$2"
+
+    if [ "${_mode}" = force ] && vm::vmm_exists "${_guest}"; then
+        core::poweroff -f "${_guest}"
+    else
+        core::stop_one "${_guest}" profile
+    fi
+}
+
+native::stop(){
+    local _guest _mode
+
+    [ "$#" -eq 2 ] || return 1
+    _guest="$1"
+    _mode="$2"
+    util::check_name "${_guest}" || return 1
+    case "${_mode}" in graceful|force) ;; *) return 1 ;; esac
+    datastore::get_guest "${_guest}" || return 1
+    profile::guard native::stop_guest "${_guest}" "${_mode}"
+}
+
 native::recover_locked(){
     local _guest="$1" _file _dir
     datastore::get_guest "${_guest}" || return 1
@@ -1014,6 +1036,7 @@ native::dispatch(){
         ensure) native::ensure_guest "$@" ;;
         settings) native::guest_settings "$@" ;;
         agent) native::agent "$@" ;;
+        stop) native::stop "$@" ;;
         balloon) native::balloon_control "$@" ;;
         recover) [ "$#" -eq 1 ] && device::locked native::recover_locked "$1" ;;
         power)
