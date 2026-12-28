@@ -420,6 +420,22 @@ with patch.object(QDialog, "exec", configure_large), patch.object(window, "_run"
     command = run.call_args.args[0][1:]
     eq(command, ["os", "install", "-c", "384", "-m", "8G", "-s", "64G", "-d", "default", "-b", "slirp", "-H", "tcp:127.0.0.1:2222-:22", "debian", "largeguest"], "configured ISO provisioning")
 
+recovery = {"NAME": "steamos", "KIND": "recovery", "CPU": "4", "MEMORY": "8G", "DISK": "128G"}
+with patch.object(window, "_need_os", return_value="steamos"), \
+        patch.object(window, "_catalog_rows", [recovery]), \
+        patch.object(window, "_provision_dialog") as dialog, patch.object(window, "_confirm") as confirm:
+    with patch.object(window, "_run") as query:
+        window.fetch_os()
+        eq(query.call_args.args[0][1:], ["os", "show", "steamos"], "recovery instructions")
+    window.guest_name.setText("myguest")
+    window.install_os()
+    confirm.assert_not_called()
+    dialog.assert_not_called()
+    window.guest_name.setText("newgame")
+    window.install_os()
+    dialog.assert_called_once_with(recovery, "newgame", cloud=False)
+    window.guest_name.clear()
+
 window.search.setText("cachy")
 eq(window.guests.isRowHidden(0), False, "filter keeps cachyos")
 eq(window.guests.isRowHidden(1), True, "filter hides myguest")

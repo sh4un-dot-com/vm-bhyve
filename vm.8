@@ -1907,9 +1907,13 @@ The built-in amd64 installer names are
 .Cm midnightbsd ,
 .Cm debian ,
 .Cm ubuntu ,
+.Cm alpine ,
 .Cm cachyos ,
 .Cm arch ,
 .Cm fedora ,
+.Cm fedora-silverblue ,
+.Cm nobara ,
+.Cm steamos ,
 .Cm bazzite ,
 .Cm bazzite-nvidia ,
 .Cm tails ,
@@ -1964,6 +1968,14 @@ This catalog fetches installer and cloud disk images.
 Physical GPU, reset, VR, and guest-driver compatibility depend on host
 bhyve, firmware, and hardware.
 The GPU template notes describe platform-specific compatibility issues.
+.Pp
+For experimental SteamOS recovery, run
+.Cm vm os fetch steamos
+to print the instructions for placing Valve's uncompressed
+.Pa steamos.img
+in the ISO store.
+Use an unused guest name and verify that the selected target is the new
+virtual NVMe disk before erasing it.
 .Pp
 Windows 11 is listed with the version named on Microsoft's download page.
 The image is saved by hand.

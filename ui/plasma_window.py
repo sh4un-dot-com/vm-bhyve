@@ -2525,6 +2525,9 @@ class MainWindow(QMainWindow):
     def fetch_os(self):
         name = self._need_os()
         if name:
+            if any(row.get("NAME") == name and row.get("KIND") == "recovery" for row in self._catalog_rows):
+                self.show_os()
+                return
             self._run(
                 command_argv(["os", "fetch", name]),
                 lambda out, os_name=name: self._show_detail(os_name + " fetch", out),
@@ -2546,6 +2549,9 @@ class MainWindow(QMainWindow):
             self._status.setText("Guest names must begin and end with a letter or digit (2–231 characters)")
             return
         if any(row.get("NAME") == guest for row in self._guest_rows):
+            if entry.get("KIND") == "recovery":
+                self._status.setText("Recovery requires a new guest with a blank disk. Choose an unused name.")
+                return
             prompt = f"Boot {guest} from the {name} installer? Its existing virtual disks will be present."
             if self._confirm("Install", prompt, danger=True):
                 self._run(command_argv(["os", "install", name, guest]),
@@ -2570,6 +2576,11 @@ class MainWindow(QMainWindow):
         dialog.setMinimumWidth(520)
         layout = QVBoxLayout(dialog)
         form = QFormLayout()
+        if entry.get("KIND") == "recovery":
+            notice = QLabel("Experimental SteamOS recovery. Use Fetch for image instructions. "
+                            "Recovery erases the selected disk. Choose the new virtual NVMe drive.")
+            notice.setWordWrap(True)
+            layout.addWidget(notice)
         guest = QLineEdit(guest_name)
         cpu = QSpinBox()
         limit = self._limits.get("MAX_VCPUS", "")

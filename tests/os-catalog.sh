@@ -57,7 +57,7 @@ list_err=$(os::list 2>&1 >/dev/null || true)
 [ -z "${list_err}" ] || fail "list touched the network: ${list_err}"
 
 names=$(os::list | awk 'NR>1 {print $1}' | tr '\n' ' ')
-eq "${names}" "freebsd openbsd netbsd dragonfly midnightbsd debian ubuntu cachyos arch fedora bazzite bazzite-nvidia tails windows11 opensuse opensuse-leap debian-cloud freebsd-cloud ubuntu-cloud " "catalog order"
+eq "${names}" "freebsd openbsd netbsd dragonfly midnightbsd debian ubuntu alpine cachyos arch fedora fedora-silverblue nobara steamos bazzite bazzite-nvidia tails windows11 opensuse opensuse-leap debian-cloud freebsd-cloud ubuntu-cloud " "catalog order"
 
 disk_of() {
     os::list | awk -v n="$1" '$1==n {print $3}'
@@ -442,6 +442,56 @@ grep -q "already stored" "${ROOT}/win2.out" || fail "windows did not see the sav
 os::install windows11 winbox >"${ROOT}/wininst.out"
 grep -q "create -t windows11 -s 64G -c 4 -m 8G winbox" "${ROOT}/actions.log" || fail "windows create"
 grep -q "install winbox windows11.iso" "${ROOT}/actions.log" || fail "windows install"
+
+os::load alpine
+fix "${OS_INDEX_URL}" <<EOF
+-
+  file: alpine-standard-3.25.1-x86_64.iso
+  sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+-
+  file: alpine-virt-3.25.1-x86_64.iso
+  sha256: ${FED_SHA}
+EOF
+os::resolve_loaded || fail "resolve Alpine"
+eq "${OS_VERSION}:${OS_SHA}" "3.25.1:${FED_SHA}" "Alpine release"
+os::load fedora-silverblue
+fix "${OS_INDEX_URL}" <<EOF
+[{"version": "45", "arch": "x86_64", "variant": "Silverblue", "link": "https://example.org/Fedora-Silverblue.iso", "sha256": "${FED_SHA}"},
+{"version": "46 Beta", "arch": "x86_64", "variant": "Silverblue", "link": "https://example.org/Beta.iso", "sha256": "${FED_SHA}"}]
+EOF
+os::resolve_loaded || fail "resolve Silverblue"
+eq "${OS_VERSION}:${OS_SHA}" "45:${FED_SHA}" "stable Silverblue"
+os::load nobara
+fix "${OS_INDEX_URL}" <<EOF
+<button data-url="https://nobara-images.nobaraproject.org/Nobara-44-Steam-HTPC-2026-12-11.iso" data-sha="${FED_SHA}">
+<button data-sha="${FED_SHA}"
+ data-url="https://nobara-images.nobaraproject.org/Nobara-44-Desktop-2026-12-11.iso">
+EOF
+os::resolve_loaded || fail "resolve Nobara"
+eq "${OS_FILE}:${OS_SHA}" "Nobara-44-Desktop-2026-12-11.iso:${FED_SHA}" "Nobara Desktop"
+fix "${OS_INDEX_URL}" <<EOF
+<button data-sha="${FED_SHA}" data-url="https://example.org/Nobara-44-Desktop-2026-12-11.iso">
+EOF
+if os::resolve_loaded 2>/dev/null; then fail "untrusted Nobara URL"; fi
+for name in alpine fedora-silverblue nobara steamos; do
+    os::load "${name}"
+    grep -qx 'loader="uefi"' "${VM_EXAMPLES}/${OS_TEMPLATE}.conf" || fail "missing UEFI template"
+done
+if os::fetch steamos >"${ROOT}/steam"; then fail "missing SteamOS image"; fi
+grep -q 'steamos.img' "${ROOT}/steam" || fail "no recovery instructions"
+echo compressed >"${vm_dir}/.iso/steamos.img"
+if os::fetch steamos >/dev/null; then fail "accepted malformed SteamOS image"; fi
+dd if=/dev/zero bs=512 count=1 of="${vm_dir}/.iso/steamos.img" 2>/dev/null
+printf 'EFI PART' >>"${vm_dir}/.iso/steamos.img"
+mkdir -p "${ROOT}/guests/existing"
+if (os::install steamos existing) >/dev/null 2>&1; then fail "exposed existing guest to recovery"; fi
+mkdir -p "${vm_dir}/.templates"
+echo 'disk1_name="extra.img"' >"${vm_dir}/.templates/steamos.conf"
+if (os::install steamos extra) >/dev/null 2>&1; then fail "exposed extra disk to recovery"; fi
+cp "${VM_EXAMPLES}/steamos.conf" "${vm_dir}/.templates/steamos.conf"
+os::install steamos play >"${ROOT}/steam-install"
+grep -q 'install play steamos.img' "${ROOT}/actions.log" || fail "no recovery boot"
+
 
 # A user file replaces one key and leaves the checksum source in place.
 printf 'iso_url=https://mirror.example/archlinux.iso\n' > "${vm_dir}/.config/os/arch.conf"

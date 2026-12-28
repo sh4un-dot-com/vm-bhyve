@@ -165,7 +165,7 @@ os::ids(){
     _udir=$(os::user_dir 2>/dev/null) || _udir=""
 
     for _id in freebsd openbsd netbsd dragonfly midnightbsd debian ubuntu \
-        cachyos arch fedora bazzite bazzite-nvidia tails windows11 \
+        alpine cachyos arch fedora fedora-silverblue nobara steamos bazzite bazzite-nvidia tails windows11 \
         opensuse opensuse-leap; do
         if [ -f "${_dir}/${_id}.conf" ] || { [ -n "${_udir}" ] && [ -f "${_udir}/${_id}.conf" ]; }; then
             printf '%s\n' "${_id}"
@@ -743,6 +743,86 @@ os::resolve_cachyos(){
     return 0
 }
 
+os::resolve_alpine(){
+    local _body _picked
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+    # Keep the checksum in the same release record as the virt image.
+    _picked=$(awk '
+        /^-$/ {file=""}
+        $1 == "file:" && $2 ~ /^alpine-virt-[0-9]+\.[0-9]+\.[0-9]+-x86_64\.iso$/ {file=$2}
+        $1 == "sha256:" && file {print file, $2; exit}
+    ' "${_body}")
+    rm -f "${_body}"
+    [ -n "${_picked}" ] || { echo "Alpine virtual ISO not found" >&2; return 1; }
+    OS_FILE=${_picked% *}
+    OS_SHA=${_picked##* }
+    OS_VERSION=${OS_FILE#alpine-virt-}
+    OS_VERSION=${OS_VERSION%-x86_64.iso}
+    OS_URL="${OS_INDEX_URL%/*}/${OS_FILE}"
+}
+
+os::resolve_nobara(){
+    local _body _picked
+    _body=$(mktemp) || return 1
+    if ! os::http_get "${OS_INDEX_URL}" "${_body}"; then
+        rm -f "${_body}"
+        return 1
+    fi
+    # The release page publishes URL and digest together on each download
+    # button. Ignore handheld editions and reject unexpected hosts.
+    _picked=$(awk -v RS=">" -F '"' '
+        {
+            url=sha=""
+            for (i=1; i<NF; i+=2) {
+                if ($i ~ /data-url=$/) url=$(i+1)
+                if ($i ~ /data-sha=$/) sha=$(i+1)
+            }
+            if (url ~ /^https:\/\/nobara-images\.nobaraproject\.org\/Nobara-[0-9]+-Desktop-[0-9-]+\.iso$/ && sha ~ /^[[:xdigit:]]+$/) {
+                print url, sha
+                exit
+            }
+        }
+    ' "${_body}")
+    rm -f "${_body}"
+    [ -n "${_picked}" ] || { echo "Nobara Desktop ISO not found" >&2; return 1; }
+    OS_URL=${_picked% *}
+    OS_SHA=${_picked##* }
+    OS_FILE=${OS_URL##*/}
+    OS_VERSION=${OS_FILE#Nobara-}
+    OS_VERSION=${OS_VERSION%.iso}
+}
+
+# Valve supplies a disk image, not a bootable optical disc. Use the
+# existing read-only installer drive and never expose an existing guest.
+os::resolve_steamos(){
+    OS_MANUAL=1
+    OS_VERSION=recovery
+    OS_URL=${OS_PAGE_URL}
+    OS_FILE=steamos.img
+}
+
+os::manual_file(){
+    local _file
+    if [ "${OS_RESOLVER}" != steamos ]; then os::windows_file; return $?; fi
+    _file=$(os::iso_dir) || return 1
+    _file="${_file}/steamos.img"
+    [ -f "${_file}" ] && [ ! -L "${_file}" ] &&
+        [ "$(dd if="${_file}" bs=8 skip=64 count=1 2>/dev/null)" = "EFI PART" ] || return 1
+    printf '%s\n' "${_file}"
+}
+
+os::manual_instructions(){
+    if [ "${OS_RESOLVER}" != steamos ]; then os::windows_instructions; return $?; fi
+    echo "SteamOS recovery is experimental on bhyve. Use a new VM with a blank NVMe target."
+    echo "Obtain the image from Valve at ${OS_URL}"
+    echo "Verify and decompress it into ${vm_dir:-<vm_dir>}/.iso/steamos.img (raw GPT disk image)."
+    echo "Run vm os install steamos NEW_GUEST. Recovery erases the selected guest disk."
+}
+
 os::resolve_fedora(){
     local _body _picked
 
@@ -776,6 +856,7 @@ os::resolve_fedora(){
             if (variant != wantvar) next
             if (link !~ /\.iso$/) next
             if (link ~ /\/test\//) next
+            if (wantvar == "Silverblue" && ver !~ /^[0-9]+$/) next
             n = ver
             sub(/[^0-9].*/, "", n)
             n = n + 0
@@ -1068,6 +1149,9 @@ os::resolve_loaded(){
         ubuntu)    os::resolve_ubuntu ;;
         arch)      os::resolve_arch ;;
         cachyos)   os::resolve_cachyos ;;
+        alpine)    os::resolve_alpine ;;
+        nobara)    os::resolve_nobara ;;
+        steamos)   os::resolve_steamos ;;
         fedora)    os::resolve_fedora ;;
         bazzite)   os::resolve_bazzite ;;
         tails)     os::resolve_tails ;;
@@ -1210,8 +1294,8 @@ os::download(){
     local _dir _dest
 
     if [ "${OS_MANUAL}" = "1" ]; then
-        os::windows_instructions
-        os::windows_file >/dev/null 2>&1
+        os::manual_instructions
+        os::manual_file >/dev/null 2>&1
         return $?
     fi
 
@@ -1288,9 +1372,26 @@ os::guest_exists(){
     datastore::get_guest "${_name}" >/dev/null 2>&1
 }
 
+os::stock_recovery_template(){
+    local _path="$1" _examples
+    [ "${OS_TEMPLATE}" = steamos ] && [ ! -L "${_path}" ] || return 1
+    _examples=$(profile::examples_dir) || return 1
+    [ -f "${_examples}/steamos.conf" ] || return 1
+    [ -e "${_path}" ] || return 0
+    [ -f "${_path}" ] && cmp -s "${_path}" "${_examples}/steamos.conf"
+}
+
 os::create_guest(){
     local _guest="$1" _image="$2" _key="$3"
     local _template_path _examples
+
+    # Recovery can erase any attached disk. Don't inherit extra disks or
+    # physical storage from a locally customized template.
+    _template_path="${vm_dir}/.templates/${OS_TEMPLATE}.conf"
+    if [ "${OS_RESOLVER}" = steamos ] && ! os::stock_recovery_template "${_template_path}"; then
+        echo "SteamOS recovery requires the unmodified steamos template with one virtual NVMe disk" >&2
+        return 1
+    fi
 
     echo "Creating ${_guest} from template ${OS_TEMPLATE} (${OS_DISK}, ${OS_CPU} cpu, ${OS_MEMORY})"
 
@@ -1308,7 +1409,6 @@ os::create_guest(){
     fi
 
     # Populate a missing built-in template without replacing user edits.
-    _template_path="${vm_dir}/.templates/${OS_TEMPLATE}.conf"
     if [ ! -f "${_template_path}" ]; then
         _examples=$(profile::examples_dir) || return 1
         cp -n "${_examples}/${OS_TEMPLATE}.conf" "${_template_path}" || return 1
@@ -1444,6 +1544,7 @@ os::show(){
     fi
     echo "  template: ${OS_TEMPLATE}    disk: ${OS_DISK}    cpu: ${OS_CPU}    memory: ${OS_MEMORY}"
     [ -n "${OS_NOTES}" ] && echo "  ${OS_NOTES}"
+    if [ "${OS_RESOLVER}" = steamos ]; then os::manual_instructions; fi
 
     _user=$(os::user_file "${_id}" 2>/dev/null) || _user=""
     if [ -n "${_user}" ]; then
@@ -1582,7 +1683,7 @@ os::provision(){
     os::download || return 1
 
     if [ "${OS_MANUAL}" = "1" ]; then
-        _iso=$(os::windows_file) || return 1
+        _iso=$(os::manual_file) || return 1
     else
         _iso=$(os::image_dir) || return 1
         _iso="${_iso}/${OS_FILE}"
@@ -1616,6 +1717,10 @@ os::install_guest(){
         return $?
     fi
     if os::guest_exists "${_guest}"; then
+        if [ "${OS_RESOLVER}" = steamos ]; then
+            echo "SteamOS recovery requires a new guest with a blank disk" >&2
+            return 1
+        fi
         [ -z "${OS_CREATE_CUSTOMIZED}" ] || util::err "resource and network options apply to new guests; choose an unused name"
         echo "Guest ${_guest} already exists"
     else
@@ -1817,9 +1922,9 @@ os::menu(){
                 return 1
             fi
             if [ "${OS_MANUAL}" = "1" ]; then
-                _text=$(os::windows_instructions)
+                _text=$(os::manual_instructions)
                 os::ui_msg "${_text}"
-                os::windows_file >/dev/null 2>&1
+                os::manual_file >/dev/null 2>&1
                 return $?
             fi
             os::ui_yes "Download ${OS_FILE} (${OS_VERSION})?" || return 0

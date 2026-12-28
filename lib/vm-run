@@ -279,7 +279,7 @@ vm::run(){
             if echo "${_iso}" | grep -iqs '.iso$'; then
                 _iso_dev="-s ${_install_slot}:0,ahci-cd,${_iso},ro,bootindex=1"
             else
-                _iso_dev="-s ${_install_slot}:0,ahci-hd,${_iso},ro"
+                _iso_dev="-s ${_install_slot}:0,ahci-hd,${_iso},ro,bootindex=1"
             fi
         fi
 

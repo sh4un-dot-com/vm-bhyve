@@ -35,15 +35,40 @@ The table follows the installed [catalog definitions](../os/). CPU, memory and d
 | `midnightbsd` | Newest numbered bootonly ISO, UEFI | 2 | 2G | 32G |
 | `debian` | Current stable amd64 netinst | 2 | 2G | 32G |
 | `ubuntu` | Current LTS live-server ISO, newest available point release | 2 | 2G | 32G |
+| `alpine` | Alpine Linux virtual edition from the stable x86_64 feed | 2 | 2G | 12G |
 | `arch` | Current Arch installation ISO | 2 | 2G | 20G |
 | `cachyos` | Current desktop ISO | 4 | 8G | 64G |
 | `fedora` | Current Fedora Workstation live ISO | 2 | 4G | 40G |
+| `fedora-silverblue` | Fedora Silverblue stable installer | 4 | 8G | 64G |
+| `nobara` | Nobara Desktop ISO | 4 | 8G | 80G |
+| `steamos` | Local SteamOS recovery disk, experimental | 4 | 8G | 128G |
 | `bazzite` | Stable desktop ISO for AMD and Intel | 4 | 8G | 64G |
 | `bazzite-nvidia` | Stable nvidia-open desktop ISO | 4 | 8G | 64G |
 | `tails` | Stable image from the official Tails feed | 2 | 4G | 16G |
 | `windows11` | Microsoft x64 ISO supplied manually | 4 | 8G | 64G |
 | `opensuse` | Current Tumbleweed DVD snapshot | 2 | 4G | 40G |
 | `opensuse-leap` | Current Leap offline x86_64 installer | 2 | 4G | 40G |
+
+Use **Catalog → Install** with a new guest name or run one of these commands.
+
+```sh
+vm os install alpine alpine-lab
+vm os install fedora-silverblue silverblue-dev
+vm os install nobara nobara-desktop
+```
+
+The catalog checks the published SHA-256 for these three installers. Read the
+[Nobara license and hardware notes](https://nobaraproject.org/download.html)
+before fetching its installer. For Alpine, run `setup-alpine` inside the guest.
+
+For SteamOS, run `vm os fetch steamos` to see the local image path. Follow
+[Valve’s recovery instructions](https://store.steampowered.com/steamos/download/)
+to obtain the image, verify it and decompress it to `steamos.img` in the ISO store.
+The catalog checks for a GPT header and attaches the image read-only. Use
+`vm os install steamos play` with an unused name and the stock SteamOS
+template. Recovery erases its target.
+Confirm the target is the new virtual NVMe disk and keep physical storage
+disconnected. Boot, graphics support and recovery are experimental in bhyve.
 
 The shipped NetBSD and DragonFly resolvers use their published MD5 checksums, which provide limited integrity checking. Review each distribution's own verification guidance for stronger authenticity checks. Prefer upstream SHA-256 or SHA-512 checksums when available. FreeBSD CURRENT snapshots are separate from the numbered RELEASE media selected by the catalog.
 
