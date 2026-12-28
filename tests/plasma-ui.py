@@ -81,6 +81,7 @@ stopped = mod.guest_actions("Stopped", True)
 eq(stopped["start"], True, "stopped can start")
 eq(stopped["stop"], False, "stopped cannot stop")
 eq(stopped["poweroff"], False, "stopped cannot power off")
+eq(stopped["tor"], True, "stopped guest can change Tor routing")
 running = mod.guest_actions("Running", True)
 eq(running["start"], False, "running stays up")
 eq(running["stop"], True, "running can stop")
@@ -99,6 +100,7 @@ eq(mod.balloon_pressure(dict(sample, balloon_age_ms="5000")), "Guest memory repo
 eq(mod.balloon_pressure(dict(sample, balloon_guest_available="2000000000")),
    "Guest memory report is inconsistent.\n", "invalid balloon totals")
 eq(running["reset"], True, "running can reset")
+eq(running["tor"], False, "running guest cannot change Tor routing")
 eq(running["destroy"], False, "running cannot destroy")
 eq(running["rollback"], False, "running cannot roll back")
 eq(mod.guest_actions("Bootloader (42)")["poweroff"], True, "bootloader poweroff")
@@ -179,6 +181,8 @@ eq(mod.command_argv(["list", "-T"]),
    ["pkexec", "--disable-internal-agent", mod.HELPER_PATH, "read", "list", "-T"], "Polkit read")
 eq(mod.command_argv(["destroy", "-f", "myguest"]),
    ["pkexec", "--disable-internal-agent", mod.HELPER_PATH, "control", "destroy", "-f", "myguest"], "Polkit control")
+eq(mod.command_argv(["tor-vm", "cachyos", "enable"]),
+   ["pkexec", "--disable-internal-agent", mod.HELPER_PATH, "control", "tor-vm", "cachyos", "enable"], "Polkit per-VM Tor")
 loader = SourceFileLoader("plasma_helper", os.path.join(UI, "vm-bhyve-plasma-helper"))
 helper_spec = importlib.util.spec_from_loader(loader.name, loader)
 helper = importlib.util.module_from_spec(helper_spec)
@@ -241,6 +245,21 @@ eq(helper.validate("control", ["backup", "send", "-c", "-l", "40M", "-i", "base"
 eq(helper.validate("read", ["perf", "jail-limits", "-J", "web"]), True, "jail RCTL read")
 eq(helper.validate("read", ["perf", "jail-limit", "web", "cpu", "100"]), False, "jail RCTL mutation protected")
 eq(helper.validate("control", ["perf", "jail-limit", "web", "writebps", "40M"]), True, "jail I/O cap")
+eq(helper.validate("control", ["tor-vm", "cachyos", "enable"]), True, "per-VM Tor enable")
+eq(helper.validate("control", ["tor-vm", "cachyos", "disable"]), True, "per-VM Tor disable")
+eq(helper.validate("read", ["tor-vm", "cachyos", "enable"]), False, "per-VM Tor requires control")
+eq(helper.validate("control", ["tor-vm", "cachyos", "toggle"]), False, "per-VM Tor action allowlist")
+eq(helper.validate("control", ["tor-vm", "../escape", "enable"]), False, "per-VM Tor guest validation")
+eq(helper.validate("control", ["tor-vm", "cachyos", "enable", "extra"]), False, "per-VM Tor exact arguments")
+with patch.object(helper.os, "geteuid", return_value=0), \
+        patch.object(helper.os, "chdir"), \
+        patch.object(helper.os, "execve") as execute:
+    helper.main(["control", "tor-vm", "cachyos", "enable"])
+    eq(execute.call_args.args[0], helper.TOR_PYTHON, "Tor helper interpreter")
+    eq(execute.call_args.args[1],
+       [helper.TOR_PYTHON, "-I", helper.TOR_SETTINGS, "vm", "cachyos", "enable"], "Tor helper command")
+    env = execute.call_args.args[2]
+    eq(set(env), {"PATH", "HOME", "USER", "LOGNAME", "TERM", "LC_ALL"}, "Tor helper fixed environment")
 
 menu = open(os.path.join(UI, "vm-bhyve.desktop"), encoding="utf-8").read()
 tray = open(os.path.join(UI, "vm-bhyve-tray.desktop"), encoding="utf-8").read()
@@ -366,10 +385,12 @@ window.guests.selectRow(0)
 app.processEvents()
 eq(window._controls["start"]["button"].isEnabled(), True, "stopped start")
 eq(window._controls["stop"]["button"].isEnabled(), False, "stopped stop")
+eq(window._controls["tor"]["action"].isEnabled(), True, "stopped guest Tor routing available")
 window.guests.selectRow(1)
 app.processEvents()
 eq(window._controls["start"]["button"].isEnabled(), False, "running start")
 eq(window._controls["stop"]["button"].isEnabled(), True, "running stop")
+eq(window._controls["tor"]["action"].isEnabled(), False, "running guest Tor routing protected")
 eq(window._controls["destroy"]["action"].isEnabled(), False, "running guest protected")
 eq(window._controls["display"]["action"].isEnabled(), True, "running guest display")
 eq(window._controls["ssh"]["action"].isEnabled(), True, "guest SSH available")
@@ -403,6 +424,37 @@ with patch.object(plasma_window.shutil, "which", return_value="/usr/local/bin/kr
     window._await_consoles(refresh=False)
     launch.assert_called_once_with(["krdc", "vnc://127.0.0.1:5901"])
 window._got_guests(json.dumps(original_rows))
+window.guests.selectRow(1)
+
+window.guests.selectRow(0)
+with patch.object(plasma_window.QInputDialog, "getItem", return_value=("Route through Tor", True)), \
+        patch.object(window, "_confirm", return_value=True) as confirm, \
+        patch.object(window, "_run") as run:
+    window.configure_tor()
+    eq(run.call_args.args[0][-3:], ["tor-vm", "cachyos", "enable"], "enable per-VM Tor command")
+    eq(run.call_args.kwargs.get("mutation"), True, "per-VM Tor is a mutation")
+    guidance = confirm.call_args.args[1]
+    eq("172.31.253.0/24" in guidance and "172.31.253.1" in guidance, True, "Tor static addressing guidance")
+    eq("no DHCP" in guidance, True, "Tor no-DHCP guidance")
+with patch.object(plasma_window.QInputDialog, "getItem", return_value=("Remove Tor routing", True)), \
+        patch.object(window, "_confirm", return_value=True), patch.object(window, "_run") as run:
+    window.configure_tor()
+    eq(run.call_args.args[0][-3:], ["tor-vm", "cachyos", "disable"], "disable per-VM Tor command")
+with patch.object(plasma_window.QInputDialog, "getItem", return_value=("Route through Tor", True)), \
+        patch.object(window, "_confirm", return_value=False), patch.object(window, "_run") as run:
+    window.configure_tor()
+    run.assert_not_called()
+window.guests.selectRow(1)
+with patch.object(window, "_run") as run:
+    window.configure_tor()
+    run.assert_not_called()
+    eq("Power off" in window._status.text(), True, "running guest Tor routing guidance")
+window.guests.selectRow(0)
+with patch.object(window, "_performance_command") as perf:
+    window.perf_guest.setCurrentText("cachyos")
+    window.configure_nic()
+    perf.call_args.args[1]('[{"INDEX":"0","MODEL":"virtio-net","BACKEND":"tap","SWITCH":"torvms","MTU":"1500","HOSTFWD":"-"}]')
+eq("Remove Tor routing" in window._status.text(), True, "generic NIC editor protects torvms")
 window.guests.selectRow(1)
 
 def configure_large(dialog):

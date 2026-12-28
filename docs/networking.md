@@ -79,6 +79,10 @@ vm switch create -a 192.0.2.1/24 private-lan
 
 Assign guest addresses in the chosen subnet. Configure DHCP and forwarding/firewall rules on the host if you require routed access. The legacy `vm switch nat` command reports that internal switch NAT is disabled and points to manual firewall configuration. User-mode NAT is available through SLIRP.
 
+When the Adamantium Workstation Plasma tools are installed, VM Manager can enable **Tor routing** for a stopped guest. It creates and owns a private isolated standard switch named `torvms` on bridge `vm-torvms` with gateway `172.31.253.1/24`, moves every guest NIC to it, forwards guest DNS and TCP traffic to local Tor and blocks IPv6 on the bridge. There is no DHCP: configure a unique static IPv4 address in `172.31.253.0/24` with gateway and DNS server `172.31.253.1` in the guest. On the host, `adam --json network tor status` reports the recorded address and gateway for each routed guest.
+
+Enabling requires a stopped guest with at least one supported `virtio-net` or `e1000` adapter. Missing NICs, SLIRP networking, subnet or bridge conflicts, an administrator-created `torvms` switch and more than 16 routed guests are refused. Disabling restores the guest's previous switch membership and MTUs. Removing the last routed guest destroys `torvms`, restores host IPv4 forwarding and stops Tor unless system routing or other routed guests remain. Per-VM routing does not redirect host traffic unless system Tor routing is also enabled. Manage `torvms` through VM Manager rather than `vm switch`; see the Workstation Settings guide for host Tor and Mullvad conflict rules.
+
 Use the following switch types and settings for additional network configurations.
 
 | Type / operation | Usage |

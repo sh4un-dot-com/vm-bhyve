@@ -11,6 +11,8 @@ import sys
 import tempfile
 
 VM_PATH = "/usr/local/sbin/vm"
+TOR_PYTHON = "/usr/local/bin/python3"
+TOR_SETTINGS = "/usr/local/libexec/freebsd-desktop/torsettings.py"
 GUEST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,229}[A-Za-z0-9]")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 SNAPSHOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,254}")
@@ -312,6 +314,8 @@ def validate(mode, args):
             return matches(IDENTIFIER, args[2])
     if mode != "control":
         return False
+    if len(args) == 3 and args[0] == "tor-vm":
+        return matches(GUEST, args[1]) and args[2] in ("enable", "disable")
     if len(args) == 5 and args[:4] == ("switch", "create", "-t", "vale"):
         return bool(re.fullmatch(r"[A-Za-z](?:[A-Za-z0-9_]{0,10}[A-Za-z0-9])?", args[4]))
     if len(args) == 2:
@@ -391,6 +395,9 @@ def main(argv):
         "LC_ALL": "C",
     }
     os.chdir("/")
+    if args[0] == "tor-vm":
+        command = [TOR_PYTHON, "-I", TOR_SETTINGS, "vm", args[1], args[2]]
+        return os.execve(TOR_PYTHON, command, environment)
     if args[:2] in (["os", "install"], ["os", "deploy"]) and "-k" in args:
         try:
             key_index = args.index("-k") + 1

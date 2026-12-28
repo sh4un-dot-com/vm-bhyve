@@ -565,6 +565,7 @@ class MainWindow(QMainWindow):
             ("stream", "Stream with Moonlight", lambda: self.connect_guest("stream")),
             ("pair", "Pair Moonlight", lambda: self.connect_guest("pair")),
             ("info", "Info", self.info_guest),
+            ("tor", "Tor routing", self.configure_tor),
             ("snapshot", "Snapshot", self.snapshot_guest),
             ("reset", "Reset", self.reset_guest),
             ("poweroff", "Power off", self.poweroff_guest),
@@ -587,6 +588,7 @@ class MainWindow(QMainWindow):
             "stream": "Stream a Sunshine application with Moonlight",
             "pair": "Pair Moonlight with the guest's Sunshine server",
             "info": "Show vm info for the guest",
+            "tor": "Route the stopped guest through the host Tor transparent proxy",
             "snapshot": "ZFS snapshot. A running guest is snapshotted with -f",
             "reset": "Force reset the guest",
             "poweroff": "Force power off, including a guest stuck in the bootloader",
@@ -618,7 +620,7 @@ class MainWindow(QMainWindow):
         self.more.setText("More")
         self.more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         more_menu = QMenu(self.more)
-        for key in ("desktop_config", "balloon_control", "agent_info", "reset", "poweroff", "rollback", "destroy"):
+        for key in ("desktop_config", "tor", "balloon_control", "agent_info", "reset", "poweroff", "rollback", "destroy"):
             more_menu.addAction(self._controls[key]["action"])
         self.more.setMenu(more_menu)
         self.connect_menu = QToolButton()
@@ -961,6 +963,36 @@ class MainWindow(QMainWindow):
         else:
             self._performance_command([*args, name])
 
+    def configure_tor(self):
+        name = self._need_guest()
+        if not name:
+            return
+        if self._guest_state(name) != "stopped":
+            self._status.setText("Power off the guest before changing Tor routing")
+            return
+        choices = ("Route through Tor", "Remove Tor routing")
+        choice, ok = QInputDialog.getItem(self, f"Tor routing — {name}", "Action", list(choices), 0, False)
+        if not ok:
+            return
+        enable = choice == choices[0]
+        if enable:
+            message = (
+                f"Route guest {name} through Tor?\n\n"
+                "All of the guest's NICs will be moved to the isolated torvms switch with gateway 172.31.253.1. "
+                "There is no DHCP on this switch: configure a static address in 172.31.253.0/24, "
+                "gateway 172.31.253.1 and DNS 172.31.253.1 inside the guest. "
+                "The guest loses direct LAN and internet access and must stay powered off while routing is changed."
+            )
+        else:
+            message = (
+                f"Remove Tor routing from guest {name}?\n\n"
+                "All NICs will be restored to their previous switches and the guest will regain direct network access. "
+                "The guest must be powered off while routing is changed; remove any static torvms addressing from it before starting."
+            )
+        if not self._confirm("Tor routing", message):
+            return
+        self._run(command_argv(["tor-vm", name, "enable" if enable else "disable"]), mutation=True)
+
     def configure_nic(self):
         name = self._require_performance_guest()
         if not name:
@@ -972,6 +1004,9 @@ class MainWindow(QMainWindow):
         def choose(out):
             rows = parse_table(out)
             self._performance_rows(rows)
+            if any(row.get("SWITCH") == "torvms" for row in rows):
+                self._status.setText("This guest is routed through Tor. Remove Tor routing before editing its network hardware")
+                return
             dialog = QDialog(self)
             dialog.setWindowTitle(f"Virtual network — {name}")
             layout = QVBoxLayout(dialog)
@@ -990,7 +1025,8 @@ class MainWindow(QMainWindow):
                 backend.setToolTip(self._limits.get("SLIRP_DETAILS", "SLIRP unavailable"))
             switch = QComboBox()
             switch.setEditable(True)
-            switch.addItems(list(dict.fromkeys(["public", *[row["NAME"] for row in self._switch_rows]])))
+            switches = [row["NAME"] for row in self._switch_rows if row["NAME"] != "torvms"]
+            switch.addItems(list(dict.fromkeys(["public", *switches])))
             forwards = QLineEdit()
             forwards.setPlaceholderText("tcp:127.0.0.1:2222-:22")
             forwards.setEnabled(False)
@@ -1037,6 +1073,9 @@ class MainWindow(QMainWindow):
                 switch_name = switch.currentText().strip()
                 if not valid_identifier(switch_name):
                     self._status.setText("Enter an existing switch name")
+                    return
+                if switch_name == "torvms":
+                    self._status.setText("Use Tor routing from the guest menu to manage torvms")
                     return
                 args = ["nic", name, str(nic.currentData()), model.currentText(), switch_name]
             if mtu.text().strip():
@@ -1448,7 +1487,7 @@ class MainWindow(QMainWindow):
             return
         self.guests.selectRow(index.row())
         menu = QMenu(self)
-        for key in ("start", "stop", "restart", "suspend", "console", "display", "ssh", "rdp", "guest_vnc", "pair", "stream", "info", "agent_info", "desktop_config", "balloon_control", "snapshot"):
+        for key in ("start", "stop", "restart", "suspend", "console", "display", "ssh", "rdp", "guest_vnc", "pair", "stream", "info", "agent_info", "desktop_config", "tor", "balloon_control", "snapshot"):
             menu.addAction(self._controls[key]["action"])
         menu.addSeparator()
         for key in ("reset", "poweroff", "rollback", "destroy"):
