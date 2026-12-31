@@ -203,6 +203,14 @@ eq(helper.validate("control", ["os", "install", "-k", "/tmp/key.pub", "debian-ar
 eq(helper.validate("control", ["profile", "apply", "../escape"]), False, "profile path escape")
 eq(helper.validate("control", ["rollback", "-r", "myguest@2026-12-20-12:30:00"]), True, "snapshot timestamp")
 eq(helper.validate("read", ["profile", "plan", "-J", "gaming"]), True, "profile preview")
+edit = ["profile", "configure", "work", "321-10", "-", "web,dev", "cache", "-", "yes", "no"]
+eq(helper.validate("control", edit), True, "authorized workspace edit")
+eq(helper.validate("read", edit), False, "workspace edits require authorization")
+for position, value in ((2, "../work"), (3, "old"), (4, "a,,b"), (5, "web;other"), (6, "bad name"), (8, "maybe")):
+    invalid = edit.copy()
+    invalid[position] = value
+    eq(helper.validate("control", invalid), False, "reject malformed workspace edit")
+eq(helper.validate("control", ["profile", "apply", "work", "321-10"]), True, "revision check")
 eq(helper.validate("read", ["device", "wizard", "create", "gaming", "myguest", "1/0/0"]), False, "wizard mutation protected")
 eq(helper.validate("control", ["device", "wizard", "create", "gaming", "myguest", "1/0/0", "2/0/0"]), True, "wizard apply")
 eq(helper.validate("control", ["os", "deploy", "-c", "4", "-m", "8G", "-k", "/tmp/key.pub", "-n", "ip=192.0.2.10/24", "debian", "devbox"]), True, "cloud deploy options")
@@ -378,6 +386,69 @@ else:
 
 eq(window._summary.text(), "1 running · 2 guests", "summary")
 eq(window.profile_label.text(), "desktop", "active profile")
+profile_menu = window.profile_label.menu()
+profile_menu.aboutToShow.emit()
+items = {action.text(): action for action in profile_menu.actions()}
+eq(items["desktop"].isChecked(), True, "current workspace marked")
+with patch.object(window, "request_profile") as request:
+    items["gaming"].trigger()
+    request.assert_called_once_with("gaming")
+window._got_profile_status('[{"PROFILE":"-","STATE":"Inactive"}]')
+eq(window.profile_label.text(), "Choose profile…", "idle workspace chooser")
+with patch.object(plasma_window, "parse_table", side_effect=AssertionError("watch reparsed JSON")):
+    window._got_profile_status([{"PROFILE": "work", "STATE": "Degraded"}])
+    eq(window.profile_label.text(), "work (degraded)", "degraded workspace")
+    window._got_profile_status([{"PROFILE": "desktop", "STATE": "Active"}])
+eq(window.profile_label.text(), "desktop", "watch and refresh use the same label")
+with patch.object(window, "_run") as run, patch.object(window, "_review") as review:
+    window._profile_plan("gaming", apply=True)
+    preview = run.call_args.args[1]
+    result = {"ACTION": "Validation", "TARGET": "gaming", "STATE": "Blocked",
+              "DETAILS": "  ! guest cachyos does not exist"}
+    preview(json.dumps([result]))
+    eq("cachyos" in window.profile_feedback.text(), True, "blocked guest explained")
+    review.assert_not_called()
+    eq(run.call_count, 1, "blocked workspace cannot apply")
+    result.update(STATE="Ready", DETAILS="profile checks passed")
+    review.return_value = False
+    preview(json.dumps([result]))
+    eq(run.call_count, 1, "cancelled switch")
+    review.return_value = True
+    preview(json.dumps([result]))
+    eq(run.call_args.args[0][-3:], ["profile", "apply", "gaming"], "confirmed switch")
+    eq(run.call_args.kwargs.get("mutation"), True, "switch uses mutation queue")
+    eq(window.profile_label.text(), "desktop", "preview does not claim success")
+    window.profile_feedback.hide()
+policy = {"PROFILE": "work", "REVISION": "42-123", "START": "", "STOP": "absent",
+          "JAIL_START": "", "JAIL_STOP": "", "SNAPSHOT": "yes", "QUIET": "yes"}
+old_rows = window._profile_rows
+window._watch_buffer = bytearray(json.dumps({
+    "guests": window._guest_rows, "profiles": [*old_rows, policy],
+    "profile": [{"PROFILE": "work", "STATE": "Active"}],
+}) + "\n", "utf-8")
+window._read_watch()
+window.populate_tray_profiles()
+eq([a.text() for a in window.tray_profiles.actions() if a.isChecked()], ["work"], "live tray selection")
+eq(window.perf_profile.currentText(), "work", "tuning follows the current workspace")
+def edit_workspace(dialog):
+    table = dialog.findChild(plasma_window.QTableWidget)
+    eq(table.item(0, 2).text(), "Not configured", "unavailable guest rule retained")
+    eq(table.cellWidget(0, 3).currentText(), "Stop", "unavailable guest retained its action")
+    eq(table.item(1, 2).text(), "Running", "editor reads live jail state")
+    table.cellWidget(1, 3).setCurrentIndex(2)
+    return QDialog.DialogCode.Accepted
+with patch.object(window, "_run") as run, patch.object(QDialog, "exec", edit_workspace):
+    window._edit_policy(policy, [], [{"NAME": "web", "STATE": "Running"}])
+    eq(run.call_args.args[0][-10:], ["profile", "configure", "work", "42-123", "-", "absent",
+                                     "-", "web", "yes", "yes"], "save only the selected settings")
+    eq(run.call_args.kwargs.get("mutation"), True, "save uses mutation queue")
+with patch.object(window, "_run") as run, patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+    window._edit_policy(policy, [], [])
+    run.assert_not_called()
+window._got_profile_status("desktop")
+window._got_profiles(old_rows)
+window.populate_tray_profiles()
+eq(any(a.text() == "work" for a in window.tray_profiles.actions()), False, "removed profiles disappear")
 labels = [button.text() for button in window.findChildren(QPushButton)]
 if "Desktop" not in labels or "Gaming" not in labels:
     fail("quick profiles missing: " + " ".join(labels))

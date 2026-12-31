@@ -4,9 +4,9 @@
 import json
 import os
 
-from PySide6.QtCore import ClassInfo, QObject, QTimer, Signal, Slot
+from PySide6.QtCore import ClassInfo, QObject, QTimer, Signal, Slot, QMetaObject, Qt, Q_ARG
 from PySide6.QtDBus import (QDBus, QDBusAbstractAdaptor, QDBusConnection, QDBusMessage,
-                          QDBusPendingCallWatcher, QDBusServiceWatcher)
+                          QDBusInterface, QDBusPendingCallWatcher, QDBusServiceWatcher)
 
 from vm_bhyve_plasma import state_kind, valid_identifier, valid_name, vnc_target
 
@@ -14,6 +14,8 @@ SERVICE = "org.vm_bhyve.Plasma"
 OBJECT = "/org/vm_bhyve/Plasma"
 POWER = "org.freedesktop.PowerManagement.Inhibit"
 POWER_PATH = "/org/freedesktop/PowerManagement/Inhibit"
+NOTIFICATIONS = "org.freedesktop.Notifications"
+NOTIFICATIONS_PATH = "/org/freedesktop/Notifications"
 ACTIVE_GUESTS = {"running", "starting", "bootloader", "rebooting", "stopping", "orphaned", "locked"}
 HOST_SETTINGS = "/usr/local/bin/desktop-settings"
 
@@ -29,9 +31,12 @@ class PowerInhibitor(QObject):
 
     changed = Signal()
 
-    def __init__(self, bus, parent=None):
+    def __init__(self, bus, parent=None, *, notifications=False):
         super().__init__(parent)
         self.bus = bus
+        self.service = NOTIFICATIONS if notifications else POWER
+        self.path = NOTIFICATIONS_PATH if notifications else POWER_PATH
+        self.unsigned = False
         self.desired = False
         self.cookie = None
         self.pending = None
@@ -40,9 +45,9 @@ class PowerInhibitor(QObject):
         self.failed = False
         self.watcher = None
         if bus.isConnected():
-            self.watcher = QDBusServiceWatcher(POWER, bus, parent=self)
+            self.watcher = QDBusServiceWatcher(self.service, bus, parent=self)
             self.watcher.serviceOwnerChanged.connect(self.owner_changed)
-            reply = bus.interface().serviceOwner(POWER)
+            reply = bus.interface().serviceOwner(self.service)
             if reply.isValid():
                 self.owner = reply.value()
 
@@ -68,9 +73,27 @@ class PowerInhibitor(QObject):
             return
         acquiring = self.desired
         owner, generation = self.owner, self.generation
-        request = (message(owner, POWER_PATH, POWER, "Inhibit", "vm-bhyve",
-                           "Virtual machines or workspace operations are active")
-                   if acquiring else message(owner, POWER_PATH, POWER, "UnInhibit", self.cookie))
+        if not acquiring and self.unsigned:
+            # Python int marshals as signed. Plasma requires a uint cookie.
+            # Use the service's typed method and only release our own hold.
+            proxy = QDBusInterface(owner, self.path, self.service, self.bus)
+            proxy.setTimeout(1500)
+            sent = proxy.isValid() and QMetaObject.invokeMethod(
+                proxy, "UnInhibit", Qt.ConnectionType.DirectConnection, Q_ARG("uint", self.cookie))
+            if generation == self.generation:
+                self.failed = not sent or proxy.lastError().isValid()
+                if not self.failed:
+                    self.cookie = None
+                self.changed.emit()
+            return
+        if not acquiring:
+            request = message(owner, self.path, self.service, "UnInhibit", self.cookie)
+        elif self.service == NOTIFICATIONS:
+            request = message(owner, self.path, self.service, "Inhibit",
+                              "vm-bhyve", "Quiet workspace notifications", {})
+        else:
+            request = message(owner, self.path, self.service, "Inhibit", "vm-bhyve",
+                              "Virtual machines or workspace operations are active")
         pending = QDBusPendingCallWatcher(self.bus.asyncCall(request, 2500), self)
         self.pending = pending
         pending.finished.connect(lambda *_: self.finished(pending, generation, acquiring))
@@ -84,6 +107,7 @@ class PowerInhibitor(QObject):
                 args = pending.reply().arguments()
                 if len(args) == 1 and isinstance(args[0], int) and args[0] >= 0:
                     self.cookie = args[0]
+                    self.unsigned = pending.reply().signature() == "u"
                 else:
                     self.failed = True
             else:
@@ -141,11 +165,14 @@ class SessionBridge(QObject):
         self.window = window
         self.bus = bus
         self.inhibitor = PowerInhibitor(bus, self)
+        self.notifications = PowerInhibitor(bus, self, notifications=True)
         self.adaptor = WorkspaceAdaptor(self)
         self.snapshot = ""
         self.previous = None
         self.revision = 0
+        self.closed = False
         self.inhibitor.changed.connect(self.publish)
+        self.notifications.changed.connect(self.publish)
         self.publish()
 
     def register(self):
@@ -163,7 +190,9 @@ class SessionBridge(QObject):
             QTimer.singleShot(0, lambda: self.window.show_page(value or "guests"))
         elif action == "host" and value in ("", "system", "network", "sound", "power") and os.access(HOST_SETTINGS, os.X_OK):
             QTimer.singleShot(0, lambda: self.window.open_host_settings(value or "system"))
-        elif action == "profile" and valid_identifier(value):
+        elif (action == "profile" and valid_identifier(value) and self.window._inventory_ready
+              and not self.window._mutation_pending()
+              and any(row.get("PROFILE") == value for row in self.window._profile_rows)):
             QTimer.singleShot(0, lambda: self.window.request_profile(value))
         elif action in ("open", "start", "stop", "restart") and valid_name(value):
             QTimer.singleShot(0, lambda: self.window.request_guest(value, action))
@@ -172,7 +201,22 @@ class SessionBridge(QObject):
         return True
 
     def publish(self):
+        if self.closed:
+            return
         state = workspace_state(self.window, self.inhibitor)
+        active_name = getattr(self.window, "_active_profile", "")
+        quiet = any(row.get("PROFILE") == active_name and row.get("QUIET") == "yes"
+                    for row in self.window._profile_rows)
+        self.notifications.set_desired(quiet)
+        state["active_profile"] = active_name
+        state["quiet"] = self.notifications.cookie is not None
+        state["quiet_unavailable"] = quiet and (not self.notifications.owner or self.notifications.failed)
+        if hasattr(self.window, "profile_effect"):
+            self.window.profile_effect.setText(
+                "Quiet mode unavailable. Check Plasma notifications." if state["quiet_unavailable"] else
+                "Noncritical notifications are quiet." if state["quiet"] else
+                "Requesting quiet notifications…" if quiet else "")
+            self.window.profile_effect.setVisible(quiet or state["quiet"])
         active = any(guest["state"] in ACTIVE_GUESTS for guest in state["guests"])
         if state["ready"] or active or state["busy"]:
             self.inhibitor.set_desired(active or state["busy"])
@@ -184,6 +228,8 @@ class SessionBridge(QObject):
         self.adaptor.StateChanged.emit(self.snapshot)
 
     def close(self):
+        self.closed = True
+        self.notifications.close()
         self.inhibitor.close()
         self.bus.unregisterService(SERVICE)
         self.bus.unregisterObject(OBJECT)

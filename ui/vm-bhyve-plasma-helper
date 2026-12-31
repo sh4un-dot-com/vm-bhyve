@@ -314,6 +314,18 @@ def validate(mode, args):
             return matches(IDENTIFIER, args[2])
     if mode != "control":
         return False
+    if args[:2] == ("profile", "configure"):
+        if (len(args) != 10 or not matches(IDENTIFIER, args[2])
+                or not re.fullmatch(r"[0-9]+-[0-9]+", args[3])
+                or any(value not in ("yes", "no") for value in args[8:])):
+            return False
+        for value, pattern in zip(args[4:8], (GUEST, GUEST, IDENTIFIER, IDENTIFIER)):
+            if value != "-" and (len(value) > 8192 or
+                                  not all(matches(pattern, name) for name in value.split(","))):
+                return False
+        return True
+    if len(args) == 4 and args[:2] == ("profile", "apply"):
+        return matches(IDENTIFIER, args[2]) and bool(re.fullmatch(r"[0-9]+-[0-9]+", args[3]))
     if len(args) == 3 and args[0] == "tor-vm":
         return matches(GUEST, args[1]) and args[2] in ("enable", "disable")
     if len(args) == 5 and args[:4] == ("switch", "create", "-t", "vale"):

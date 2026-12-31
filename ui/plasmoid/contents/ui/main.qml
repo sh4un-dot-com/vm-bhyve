@@ -17,7 +17,7 @@ PlasmoidItem {
     property int generation: 0
     readonly property bool ready: workspace.ready && watcher.registered
     toolTipMainText: i18n("Virtual Machines")
-    toolTipSubText: ready ? i18np("%1 running guest", "%1 running guests", workspace.running)
+    toolTipSubText: ready ? workspace.profile + " · " + i18np("%1 running guest", "%1 running guests", workspace.running)
                           : i18n("Open vm-bhyve")
     preferredRepresentation: compactRepresentation
 
@@ -111,7 +111,9 @@ PlasmoidItem {
         }
         PlasmaComponents.Label {
             Layout.fillWidth: true
-            text: root.errorText || (root.ready ? root.workspace.profile : i18n("Waiting for guest inventory"))
+            text: root.errorText || (!root.ready ? i18n("Waiting for guest inventory")
+                  : root.workspace.profile + (root.workspace.quiet_unavailable ? i18n(" · Quiet mode unavailable")
+                  : root.workspace.quiet ? i18n(" · Notifications quiet") : ""))
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
         }
@@ -164,7 +166,11 @@ PlasmoidItem {
             model: root.workspace.profiles
             currentIndex: -1
             displayText: i18n("Switch workspace…")
-            onActivated: index => { root.activate("profile", model[index]); currentIndex = -1; }
+            onActivated: index => {
+                if (index >= 0 && index < model.length)
+                    root.activate("profile", model[index])
+                currentIndex = -1
+            }
         }
         RowLayout {
             Layout.fillWidth: true

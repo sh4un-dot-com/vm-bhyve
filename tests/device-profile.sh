@@ -314,6 +314,44 @@ grep -q "set driver -f pci0:1:0:0 vgapci$" "${ROOT}/devctl.log" || fail "gpu was
 [ ! -f "$(device::handoff_file 1/0/0)" ] || fail "handoff record left behind"
 eq "$(profile::active_name)" "desktop" "desktop is active"
 
+# Stop guests that are not configured are skipped without blocking apply.
+cat > "${vm_dir}/.config/profiles/absent-stop.conf" << 'EOF'
+description="Absent stop"
+start=""
+stop="notinstalled"
+handoff=""
+snapshot="yes"
+bootenv="no"
+allow_console="no"
+EOF
+profile::check absent-stop >"${ROOT}/absent-check.out" 2>"${ROOT}/absent-check.err" ||
+    fail "absent stop guest blocked profile: $(cat "${ROOT}/absent-check.err")"
+profile::plan -T absent-stop >"${ROOT}/absent-plan.out"
+grep -q $'Skip\tnotinstalled\tAbsent' "${ROOT}/absent-plan.out" ||
+    fail "plan omitted absent stop guest skip"
+grep -q $'Validation\tabsent-stop\tReady' "${ROOT}/absent-plan.out" ||
+    fail "absent stop guest did not validate"
+actions_before=$(cat "${ROOT}/actions.log")
+profile::apply absent-stop >"${ROOT}/absent-apply.out" ||
+    fail "absent stop guest blocked apply: $(cat "${ROOT}/absent-apply.out")"
+grep -q "Profile absent-stop is active" "${ROOT}/absent-apply.out" ||
+    fail "absent stop profile was not activated"
+eq "$(profile::active_name)" "absent-stop" "absent stop profile active"
+eq "$(cat "${ROOT}/actions.log")" "${actions_before}" "absent stop guest changed guest actions"
+
+# Start guests still have to exist before a profile can be applied.
+cat > "${vm_dir}/.config/profiles/absent-start.conf" << 'EOF'
+description="Absent start"
+start="notinstalled"
+handoff=""
+snapshot="no"
+EOF
+if profile::check absent-start >"${ROOT}/absent-start.out" 2>"${ROOT}/absent-start.err"; then
+    fail "absent start guest was accepted"
+fi
+grep -q "guest notinstalled does not exist" "${ROOT}/absent-start.err" ||
+    fail "absent start guest was not explained: $(cat "${ROOT}/absent-start.err")"
+
 # A handoff with no guest to start is refused.
 cat > "${vm_dir}/.config/profiles/orphan.conf" << 'EOF'
 description="orphan"
@@ -422,5 +460,47 @@ rm -f "${ROOT}/ppt-recovered" "${ROOT}/ppt-helper.log"
 device::reset_to_ppt 1/0/0 cachyos || fail "guest reset did not recover its ppt device"
 grep -q '^ppt-recover cachyos$' "${ROOT}/ppt-helper.log" \
     || fail "reset lost the guest name in PPT recovery: $(cat "${ROOT}/ppt-helper.log")"
+
+# Plasma edits only the lifecycle fields. A stale editor cannot overwrite
+# a newer policy, and saving must not move any guests or service jails.
+VM_TEST_ROOT="${ROOT}/policy-host"
+mkdir -p "${VM_TEST_ROOT}/vmm"
+policy="${vm_dir}/.config/profiles/focus.conf"
+cat > "$policy" <<'EOF'
+# preserved
+description="My work services"
+snapshot="no"
+bootenv="no"
+post_hook="echo done"
+perf_reserve_cores="2"
+EOF
+jail::names(){ printf 'indexer\n'; }
+profile::load focus
+revision=$(profile::revision)
+profile::guard profile::configure_locked focus "$revision" - absent indexer - no yes >/dev/null
+grep -qx 'post_hook="echo done"' "$policy" && grep -qx '# preserved' "$policy" &&
+    grep -qx 'perf_reserve_cores="2"' "$policy" || fail 'profile edit lost custom settings'
+[ ! -f "${VM_TEST_ROOT}/jails/indexer" ] || fail 'saving a profile started a jail'
+if profile::guard profile::configure_locked focus "$revision" - - - - no no >/dev/null 2>&1; then
+    fail 'stale workspace editor overwrote newer settings'
+fi
+profile::load focus
+revision=$(profile::revision)
+for bad in 'unknown - - -' '- - indexer indexer' '- - missing -' '- ,invalid - -' '- bad/name - -'; do
+    if profile::guard profile::configure_locked focus "$revision" $bad no no >/dev/null 2>&1; then
+        fail "invalid assignment accepted: $bad"
+    fi
+done
+profile::plan -T focus > "${ROOT}/focus-plan"
+grep -q 'Silence noncritical' "${ROOT}/focus-plan" || fail 'missing quiet preview'
+profile::apply focus "$revision" >/dev/null
+[ -f "${VM_TEST_ROOT}/jails/indexer" ] || fail 'applying an edited profile did not start the jail'
+profile::guard profile::configure_locked focus "$revision" - - - indexer no no >/dev/null
+profile::status -T | grep -q Degraded || fail 'changed profile still reported active'
+if profile::apply focus "$revision" >/dev/null 2>&1; then fail 'stale plan applied'; fi
+[ -f "${VM_TEST_ROOT}/jails/indexer" ] || fail 'stale plan altered a jail'
+profile::apply focus >/dev/null
+[ ! -f "${VM_TEST_ROOT}/jails/indexer" ] || fail 'profile did not stop the jail'
+profile::status -T | grep -q Active || fail 'edited profile did not reconcile'
 
 echo "device-profile: ok"

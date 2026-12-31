@@ -84,8 +84,18 @@ profile::active_file(){
     echo "$(device::runtime_path)/profile.active"
 }
 
+# Compare the parsed settings, so editing a comment does not invalidate a
+# running workspace. The revision is an edit conflict check, not a secret.
+profile::revision(){
+    set -- $(printf '%s\n' "${PROFILE_CONFIG}" | cksum)
+    [ "$#" -eq 2 ] || return 1
+    printf '%s-%s\n' "$1" "$2"
+}
+
 profile::mark_active(){
-    util::write_record "$(profile::active_file)" "$1"
+    local _revision
+    _revision=$(profile::revision) || return 1
+    util::write_record "$(profile::active_file)" "$1" "${_revision}"
 }
 
 profile::active_name(){
@@ -128,21 +138,33 @@ profile::init(){
 }
 
 profile::list(){
-    local _dir _file _name _desc _saved _tsv
+    local _dir _file _name _desc _tsv _revision
+    local PROFILE_NAME PROFILE_CONFIG PROF_START PROF_STOP PROF_JAIL_START PROF_JAIL_STOP
+    local PROF_SNAPSHOT PROF_HANDOFF PROF_QUIET
     [ "$1" = "-T" ] && _tsv=1
 
-    mkdir -p "$(profile::dir)"
-    util::table_row "${_tsv}" "%-16s %s\n" "PROFILE" "DESCRIPTION"
+    if [ -n "${_tsv}" ]; then
+        util::tsv_row PROFILE DESCRIPTION START STOP JAIL_START JAIL_STOP SNAPSHOT QUIET HANDOFF REVISION
+    else
+        printf "%-16s %s\n" PROFILE DESCRIPTION
+    fi
 
     _dir="$(profile::dir)"
     for _file in "${_dir}"/*.conf; do
         [ -f "${_file}" ] || continue
         _name=$(basename "${_file}" .conf)
-        _saved="${PROFILE_CONFIG}"
-        profile::load "${_name}" || continue
+        profile::valid_name "${_name}" || continue
+        profile::load "${_name}" || return 1
         profile::get "_desc" "description" "" || true
-        util::table_row "${_tsv}" "%-16s %s\n" "${_name}" "${_desc:--}"
-        PROFILE_CONFIG="${_saved}"
+        if [ -n "${_tsv}" ]; then
+            profile::read_policy
+            _revision=$(profile::revision) || return 1
+            util::tsv_row "${_name}" "${_desc:--}" "${PROF_START}" "${PROF_STOP}" \
+                "${PROF_JAIL_START}" "${PROF_JAIL_STOP}" "${PROF_SNAPSHOT}" "${PROF_QUIET}" \
+                "${PROF_HANDOFF}" "${_revision}"
+        else
+            printf "%-16s %s\n" "${_name}" "${_desc:--}"
+        fi
     done
     return 0
 }
@@ -399,11 +421,13 @@ profile::jail_running(){
 }
 
 profile::already_active(){
-    local _name="$1" _readonly="$2" _cur _g _bsf _owner _drv _file _keep="" _line
+    local _name="$1" _readonly="$2" _cur _g _bsf _owner _drv _file _keep="" _line _revision
     local DEVICE_INVENTORY_CACHE=""
 
     _cur=$(profile::active_name 2>/dev/null || true)
     [ "${_cur}" = "${_name}" ] || return 1
+    _revision=$(profile::revision) || return 1
+    [ "$(sed -n '2p' "$(profile::active_file)")" = "${_revision}" ] || return 1
     for _g in ${PROF_START}; do
         profile::guest_started "${_g}" || return 1
         _keep="${_keep} $(profile::guest_bsfs "${_g}" | tr '\n' ' ')"
@@ -437,21 +461,84 @@ profile::already_active(){
 
 # Fill PROF_* from the loaded profile. A missing key keeps its default.
 #
-profile::read_fields(){
-    # A missing key is the default, not an error. profile::get returns 1
-    # in that case, the same way config::get does.
-    profile::get "PROF_DESC" "description" "" || true
+profile::read_policy(){
     profile::get "PROF_START" "start" "" || true
     profile::get "PROF_STOP" "stop" "" || true
     profile::get "PROF_HANDOFF" "handoff" "" || true
     profile::get "PROF_SNAPSHOT" "snapshot" "yes" || true
+    profile::get "PROF_JAIL_START" "jail_start" "" || true
+    profile::get "PROF_JAIL_STOP" "jail_stop" "" || true
+    profile::get "PROF_QUIET" "quiet" "no" || true
+}
+
+# Only edit the lifecycle lists and the two switches exposed in Plasma.
+# Hooks, PCI ownership, force_poweroff and other administrator settings stay
+# in the original file. Saving a policy never performs a transition.
+profile::configure_locked(){
+    local _name="$1" _revision="$2" _file _settings _key _input _value _item _jails=""
+    local _guests="" _services="" _snapshot="$7" _quiet="$8"
+
+    [ "$#" -eq 8 ] || return 1
+    case "${_snapshot}:${_quiet}" in yes:yes|yes:no|no:yes|no:no) ;; *) return 1 ;; esac
+    profile::valid_name "${_name}" || return 1
+    _file="$(profile::dir)/${_name}.conf"
+    [ ! -L "${_file}" ] && profile::load "${_name}" || return 1
+    [ -n "${_revision}" ] && [ "$(profile::revision)" = "${_revision}" ] || {
+        echo "Profile changed. Reload it before saving." >&2
+        return 1
+    }
+    shift 2
+    _settings="snapshot=\"${_snapshot}\"
+quiet=\"${_quiet}\""
+    if [ "$3" != - ] || [ "$4" != - ]; then
+        _jails=$(jail::names) || return 1
+    fi
+    for _key in start stop jail_start jail_stop; do
+        _input="$1"
+        shift
+        _value=""
+        case "${_input}" in
+            -) _input="" ;;
+            ""|,*|*,|*,,*|*[!a-zA-Z0-9._,-]*) return 1 ;;
+        esac
+        for _item in $(printf '%s\n' "${_input}" | tr ',' ' '); do
+            profile::valid_name "${_item}" || return 1
+            case "${_key}" in
+                start|stop)
+                    util::check_name "${_item}" || return 1
+                    if util::contains_word "${_guests}" "${_item}"; then
+                        echo "Conflicting guest actions for ${_item}" >&2
+                        return 1
+                    fi
+                    if [ "${_key}" = start ] && ! datastore::get_guest "${_item}"; then
+                        echo "Unknown guest ${_item}" >&2
+                        return 1
+                    fi
+                    _guests="${_guests} ${_item}" ;;
+                jail_*)
+                    if ! util::contains_word "${_jails}" "${_item}" || util::contains_word "${_services}" "${_item}"; then
+                        echo "Unknown jail or conflicting actions for ${_item}" >&2
+                        return 1
+                    fi
+                    _services="${_services} ${_item}" ;;
+            esac
+            _value="${_value}${_value:+ }${_item}"
+        done
+        _settings="${_settings}
+${_key}=\"${_value}\""
+    done
+    config::apply_settings "${_file}" "${_settings}" || return 1
+    echo "Saved ${_name}. Preview and apply the profile to activate these settings."
+}
+
+profile::read_fields(){
+    profile::read_policy
+    profile::get "PROF_DESC" "description" "" || true
     profile::get "PROF_BOOTENV" "bootenv" "no" || true
     profile::get "PROF_CONSOLE" "allow_console" "no" || true
     profile::get "PROF_PRE" "pre_hook" "" || true
     profile::get "PROF_POST" "post_hook" "" || true
     profile::get "PROF_DISPLAY" "display_hook" "" || true
-    profile::get "PROF_JAIL_START" "jail_start" "" || true
-    profile::get "PROF_JAIL_STOP" "jail_stop" "" || true
     profile::get "PROF_START_TIMEOUT" "start_timeout" "30" || true
     profile::get "PROF_STOP_TIMEOUT" "stop_timeout" "45" || true
     profile::get "PROF_FORCE_POWEROFF" "force_poweroff" "no" || true
@@ -473,10 +560,21 @@ profile::validate(){
     done
 
     for _g in ${PROF_START} ${PROF_STOP}; do
-        if ! util::check_name "${_g}" || ! datastore::get_guest "${_g}"; then
+        if ! util::check_name "${_g}"; then
+            echo "  ! invalid guest name ${_g}" >&2
+            _fail=1
+            continue
+        fi
+        if ! datastore::get_guest "${_g}"; then
+            if util::contains_word "${PROF_STOP}" "${_g}" &&
+                ! util::contains_word "${PROF_START}" "${_g}"; then
+                continue
+            fi
             echo "  ! guest ${_g} does not exist" >&2
             _fail=1
-        elif [ -f "${VM_DS_PATH}/${_g}/run.lock" ] &&
+            continue
+        fi
+        if [ -f "${VM_DS_PATH}/${_g}/run.lock" ] &&
             [ "$(head -n 1 "${VM_DS_PATH}/${_g}/run.lock")" != "$(hostname)" ]; then
             echo "  ! guest ${_g} is locked by another host" >&2
             _fail=1
@@ -594,6 +692,7 @@ profile::check(){
     echo "  handoff: ${PROF_HANDOFF:--}"
     echo "  jails: start ${PROF_JAIL_START:--}  stop ${PROF_JAIL_STOP:--}"
     echo "  snapshot: ${PROF_SNAPSHOT}  bootenv: ${PROF_BOOTENV}"
+    echo "  quiet notifications in Plasma: ${PROF_QUIET}"
 
     if profile::validate "${_name}"; then
         echo "${_name}: profile checks passed"
@@ -628,8 +727,19 @@ profile::plan(){
         profile::plan_row Profile "${_name}" Ready "already active; no transition is required"
         return 0
     fi
+    if util::yesno "${PROF_QUIET}"; then
+        profile::plan_row Notifications Plasma Pending "Silence noncritical notifications while this workspace is active"
+    else
+        profile::plan_row Notifications Plasma Info "Use your normal notification settings"
+    fi
     for _guest in ${PROF_START} ${PROF_STOP}; do
-        if ! datastore::get_guest "${_guest}"; then continue; fi
+        if ! datastore::get_guest "${_guest}"; then
+            if util::contains_word "${PROF_STOP}" "${_guest}" &&
+                ! util::contains_word "${PROF_START}" "${_guest}"; then
+                profile::plan_row Skip "${_guest}" Absent "guest is not configured; nothing to stop"
+            fi
+            continue
+        fi
         config::load "${VM_DS_PATH}/${_guest}/${_guest}.conf"
         config::get "_cpu" cpu "?" || true
         config::get "_memory" memory "?" || true
@@ -686,7 +796,12 @@ profile::plan(){
     done
     for _guest in ${PROF_JAIL_STOP} ${PROF_JAIL_START}; do
         if profile::jail_running "${_guest}"; then _state=Running; else _state=Stopped; fi
-        if util::contains_word "${PROF_JAIL_START}" "${_guest}"; then _action="Start jail"; else _action="Stop jail"; fi
+        _action="Keep jail"
+        if util::contains_word "${PROF_JAIL_START}" "${_guest}"; then
+            [ "${_state}" = Running ] || _action="Start jail"
+        else
+            [ "${_state}" = Stopped ] || _action="Stop jail"
+        fi
         profile::plan_row "${_action}" "${_guest}" "${_state}" "service jail lifecycle"
     done
     if util::yesno "${PROF_BOOTENV}"; then profile::plan_row Bootenv Host Pending "create ZFS boot environment"; fi
@@ -718,12 +833,16 @@ profile::save_handoffs(){
 
 profile::apply_locked(){
     local _name="$1" _now _snap _be _g _previous _journal _transition _profile_pid
-    local _started="" _stopped="" _jails_started="" _jails_stopped=""
+    local _started="" _stopped="" _jails_started="" _jails_stopped="" _snapshots=""
 
     [ -n "${_name}" ] || help::show "profile" 1
     [ ! -e "$(device::common_root)/sleep.guard" ] || { echo "Host sleep transaction is active" >&2; return 1; }
     profile::load "${_name}" || util::err "no profile named ${_name}"
     profile::read_fields
+    if [ "$#" -gt 1 ] && { [ "$#" -ne 2 ] || [ "$2" != "$(profile::revision)" ]; }; then
+        echo "Profile changed since preview. Review the updated plan." >&2
+        return 1
+    fi
     echo "Applying profile ${_name}: ${PROF_DESC:--}"
 
     profile::validate "${_name}" || return 1
@@ -737,8 +856,10 @@ profile::apply_locked(){
     _be="vm-${_name}-${_now}"
     if util::yesno "${PROF_SNAPSHOT}"; then
         for _g in ${PROF_START} ${PROF_STOP}; do
+            datastore::get_guest "${_g}" || continue
             echo "  * snapshot ${_g}@${_snap}"
             profile::snapshot_guest "${_g}" "${_snap}" || return 1
+            _snapshots="${_snapshots} ${_g}"
         done
     fi
     if util::yesno "${PROF_BOOTENV}"; then
@@ -747,6 +868,9 @@ profile::apply_locked(){
 
     _previous=$(profile::active_name 2>/dev/null || true)
     _journal=$(mktemp -d "$(device::rundir)/transition.XXXXXX") || return 1
+    if [ -n "${_previous}" ]; then
+        cp "$(profile::active_file)" "${_journal}/previous" || { rmdir "${_journal}"; return 1; }
+    fi
     _transition="${_journal##*/}"
     # $$ refers to the original script even in a subshell. Record the PID
     # of the guard that actually holds the profile lock.
@@ -766,9 +890,7 @@ profile::apply_locked(){
     if profile::transition && profile::mark_active "${_name}"; then
         trap - EXIT HUP INT TERM
         rm -rf "${_journal}"
-        if util::yesno "${PROF_SNAPSHOT}"; then
-            echo "Rollback with: vm rollback <guest>@${_snap}"
-        fi
+        for _g in ${_snapshots}; do echo "Rollback with: vm rollback ${_g}@${_snap}"; done
         echo "Profile ${_name} is active"
         return 0
     fi
@@ -820,6 +942,8 @@ profile::transition(){
     done
     for _g in ${PROF_START}; do profile::guest_started "${_g}" || return 1; done
     for _g in ${PROF_STOP}; do device::guest_is_running "${_g}" && return 1; done
+    for _g in ${PROF_JAIL_START}; do profile::jail_running "${_g}" || return 1; done
+    for _g in ${PROF_JAIL_STOP}; do profile::jail_running "${_g}" && return 1; done
 
     profile::run_hook "display_hook" "${PROF_DISPLAY}" || echo "  * display hook failed" >&2
     profile::run_hook "post_hook" "${PROF_POST}" || echo "  * post hook failed" >&2
@@ -863,8 +987,7 @@ profile::recover(){
     done
     if [ "${_rc}" -eq 0 ] && [ -n "${_previous}" ] && profile::load "${_previous}"; then
         profile::read_fields
-        profile::mark_active "${_previous}"
-        if ! profile::already_active "${_previous}"; then
+        if ! mv "${_journal}/previous" "$(profile::active_file)" || ! profile::already_active "${_previous}"; then
             rm -f "$(profile::active_file)"
             _rc=1
         else
@@ -916,6 +1039,7 @@ profile::dispatch(){
         show) profile::show "$@" ;;
         init) profile::init ;;
         check) profile::check "$@" ;;
+        configure) profile::guard profile::configure_locked "$@" ;;
         plan) profile::plan "$@" ;;
         apply) profile::apply "$@" ;;
         status) profile::status "$@" ;;

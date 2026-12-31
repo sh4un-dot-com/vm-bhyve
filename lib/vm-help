@@ -253,13 +253,18 @@ Usage:
     vm profile init
     vm profile check <name>
     vm profile plan [-T | -J] <name>
-    vm profile apply <name>
+    vm profile configure <name> <revision> <start> <stop> <jail_start> <jail_stop> <snapshot> <quiet>
+    vm profile apply <name> [revision]
     vm profile status [-T | -J]
 
 Profiles describe guest and jail start/stop sets, optional snapshots,
 PCI handoffs and hooks. Files live in \$vm_dir/.config/profiles/<name>.conf.
 Initialization seeds missing examples. Adapt guest names and device BSFs
 to the actual host.
+
+Use the revision from profile list -J when editing settings. Use comma-separated
+names or - for an empty list, and yes or no for snapshot and quiet. Saving
+leaves guests and jails alone until the next confirmed apply.
 
 Run vm profile plan <name> to review resource estimates and validation
 before applying. Apply repeats preflight checks and attempts to restore

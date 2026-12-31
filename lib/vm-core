@@ -1708,16 +1708,24 @@ core::set(){
 # A single batched JSON state snapshot for desktop and automation clients.
 # Watch emits a complete snapshot only when its contents change (NDJSON).
 core::status_snapshot(){
-    local _guests _profile _jails='[]'
+    local _guests _profile _profiles _jails='[]'
     _guests=$(core::list -J -a ${1:+-v}) || return 1
+    _profiles=$(util::json_output profile::list -T) || return 1
     _profile=$(profile::status -J) || return 1
     [ -z "$2" ] || _jails=$(jail::list -J) || return 1
-    printf '{"guests":%s,"profile":%s,"jails":%s}\n' "${_guests}" "${_profile}" "${_jails}" | tr -d '\n'
+    printf '{"guests":%s,"profile":%s,"profiles":%s,"jails":%s}\n' \
+        "${_guests}" "${_profile}" "${_profiles}" "${_jails}" | tr -d '\n'
 }
 
 core::watch_wait(){
     local _seconds="$1" _client="$2" _ds _file _rc=0
     set -- "${_seconds}" ${_client:+-q} "${vm_dir}/.config" "$(device::rundir)"
+    if [ -d "$(profile::dir)" ]; then
+        set -- "$@" "$(profile::dir)"
+        for _file in "$(profile::dir)"/*.conf; do
+            [ ! -f "${_file}" ] || set -- "$@" "${_file}"
+        done
+    fi
     for _ds in ${VM_DATASTORE_LIST}; do
         datastore::get "${_ds}" || continue
         set -- "$@" "${VM_DS_PATH}"

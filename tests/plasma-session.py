@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test the workspace API and suspend inhibitor on a private D-Bus session."""
+"""Test workspace actions, quiet notifications and suspend on a private D-Bus."""
 
 import json
 import os
@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ui"))
 from PySide6.QtCore import ClassInfo, QObject, Slot
 from PySide6.QtDBus import QDBusAbstractAdaptor, QDBusConnection
 from PySide6.QtWidgets import QApplication, QLabel
-from plasma_integration import OBJECT, POWER, POWER_PATH, SERVICE, SessionBridge
+from plasma_integration import (NOTIFICATIONS, NOTIFICATIONS_PATH, OBJECT, POWER,
+                                POWER_PATH, SERVICE, SessionBridge, message)
 
 
 class Window(QObject):
@@ -59,11 +60,40 @@ class PowerAdaptor(QDBusAbstractAdaptor):
         self.cookies.discard(cookie)
 
 
+@ClassInfo(**{"D-Bus Interface": NOTIFICATIONS})
+class NotificationAdaptor(QDBusAbstractAdaptor):
+    """Match Plasma's unsigned cookie and leave an unrelated hold alone."""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.cookies = {8}
+
+    @Slot(str, str, "QVariantMap", result="uint")
+    def Inhibit(self, app, reason, hints):
+        assert app == "vm-bhyve" and reason and not hints
+        self.cookies.add(12)
+        return 12
+
+    @Slot("uint")
+    def UnInhibit(self, cookie):
+        self.cookies.remove(cookie)
+
+    @Slot(result=str)
+    def Holds(self):
+        return json.dumps(sorted(self.cookies))
+
+
 app = QApplication([])
 bus = QDBusConnection.sessionBus()
 assert bus.isConnected(), "Run this test in a private session bus"
+if sys.argv[1:] == ["--notification-service"]:
+    obj = QObject()
+    adaptor = NotificationAdaptor(obj)
+    assert bus.registerObject(NOTIFICATIONS_PATH, obj, QDBusConnection.RegisterOption.ExportAdaptors)
+    assert bus.registerService(NOTIFICATIONS)
+    sys.exit(app.exec())
 assert not bus.interface().isServiceRegistered(SERVICE).value()
 assert not bus.interface().isServiceRegistered(POWER).value()
+assert not bus.interface().isServiceRegistered(NOTIFICATIONS).value()
 
 
 def until(condition):
@@ -121,6 +151,7 @@ assert call("Activate", "open", "cachyos") is True
 assert call("Activate", "stop", "-cachyos") is False
 assert call("Activate", "destroy", "cachyos") is False
 assert call("Activate", "profile", "gaming") is True
+assert call("Activate", "profile", "unknown") is False
 until(lambda: window.commands == [("open", "cachyos"), ("profile", "gaming")])
 revision = state["revision"]
 window._inventory_ready = False
@@ -133,6 +164,7 @@ until(lambda: bridge.inhibitor.cookie is None and not power.cookies)
 assert json.loads(call("GetState"))["revision"] > revision
 window.busy = True
 bridge.publish()
+assert call("Activate", "profile", "gaming") is False
 until(lambda: bridge.inhibitor.cookie in power.cookies)
 first.unregisterService(POWER)
 first.unregisterObject(POWER_PATH)
@@ -141,6 +173,26 @@ until(lambda: bridge.inhibitor.cookie in power2.cookies)
 window.busy = False
 bridge.publish()
 until(lambda: not power2.cookies and bridge.inhibitor.cookie is None)
+window._profile_rows[1]["QUIET"] = "yes"
+window._active_profile = "work"
+bridge.publish()
+assert json.loads(bridge.snapshot)["quiet_unavailable"]
+service = subprocess.Popen([sys.executable, "-B", __file__, "--notification-service"])
+try:
+    until(lambda: bridge.notifications.cookie == 12)
+    def holds():
+        reply = bus.call(message(NOTIFICATIONS, NOTIFICATIONS_PATH, NOTIFICATIONS, "Holds"))
+        return json.loads(reply.arguments()[0])
+    assert holds() == [8, 12]
+    assert json.loads(bridge.snapshot)["quiet"] and not power2.cookies
+    window._active_profile = ""
+    bridge.publish()
+    until(lambda: bridge.notifications.cookie is None)
+    assert not json.loads(bridge.snapshot)["quiet"]
+    assert holds() == [8]
+finally:
+    service.terminate()
+    service.wait(timeout=5)
 bridge.close()
 second.unregisterService(POWER)
 second.unregisterObject(POWER_PATH)

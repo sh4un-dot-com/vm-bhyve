@@ -170,6 +170,8 @@ profile::status(){ printf '[{"PROFILE":"-","STATE":"Inactive"}]\n'; }
 core::watch -n 1 > "${fixture}/watch"
 [ "$(wc -l < "${fixture}/watch" | tr -d ' ')" = 1 ] || fail 'watch emitted multiple lines per snapshot'
 grep -q '"guests":\[' "${fixture}/watch" || fail 'watch missing guest rows'
+grep -q '"profiles":\[{' "${fixture}/watch" || fail 'watch missing workspace rules'
+grep -q '"REVISION":' "${fixture}/watch" || fail 'watch missing profile revision'
 # Client pipe closure is how the unprivileged Plasma watcher stops the
 # privileged helper; verify the portable implementation also exits.
 watch_helper="${LIB:-$(pwd)}/vm-waitchange"

@@ -287,8 +287,12 @@
 .Op Fl TJ
 .Ar name
 .Nm
+.Cm profile configure
+.Ar name revision start stop jail_start jail_stop snapshot quiet
+.Nm
 .Cm profile apply
 .Ar name
+.Op Ar revision
 .Nm
 .Cm profile status
 .Op Fl TJ
@@ -1702,7 +1706,8 @@ Review and apply the resulting profile separately.
 .It Cm profile init
 .It Cm profile check Ar name
 .It Cm profile plan Op Fl TJ Ar name
-.It Cm profile apply Ar name
+.It Cm profile configure Ar name revision start stop jail_start jail_stop snapshot quiet
+.It Cm profile apply Ar name Op Ar revision
 .It Cm profile status Op Fl TJ
 Manage workspace profiles stored in
 .Pa $vm_dir/.config/profiles/ Ns Ar name Ns Pa .conf .
@@ -1710,6 +1715,14 @@ Manage workspace profiles stored in
 copies the sample profiles and
 .Pa pci-quirks.conf
 into place once, and does not replace a file that already exists.
+.Cm configure
+saves guest and jail actions without switching workspaces.
+Use the revision from
+.Cm profile list Fl J ,
+comma-separated names or a single dash for each empty list,
+and yes or no for snapshot and quiet.
+Quiet requests a temporary Plasma notification hold while the profile is active.
+Configuration changes cause an older revision to be rejected on save or apply.
 .Cm check
 validates guest names and the handoff list.
 .Cm plan

@@ -146,6 +146,25 @@ When the host administrator enables `/etc/bhyve/workloads.json`, vm-bhyve checks
 
 ## Configure workspace profiles
 
+Open **Profiles → Edit** in Plasma to change a workspace's guest and jail
+actions, ZFS snapshot choice and notification preference. The editor reads
+the current inventory and keeps absent assignments visible. Choose **Leave
+alone** to remove an assignment. Saving does not change any running service.
+Use **Preview** and then **Apply** to review and activate the new policy.
+
+The shipped Work profile requests quiet notifications from Plasma. Switching
+to Desktop or Clean releases only the manager's own request. A separate
+Focus timer remains in effect. A service started by Work remains running
+unless another profile explicitly includes it in its stop list. To end a
+work session, assign those services to **Stop** in Clean.
+
+For automation, read the current `REVISION` from `vm profile list -J`.
+`vm profile configure NAME REVISION START STOP JAIL_START JAIL_STOP SNAPSHOT QUIET`
+accepts comma-separated lists, `-` for an empty list and `yes` or `no` for
+the final two flags. A revision mismatch rejects the edit. Use
+`vm profile apply NAME REVISION` to refuse a switch after a settings change.
+The active marker lasts for this boot. Saved policies persist.
+
 `vm init` seeds the example profiles and PCI quirks file. Use `vm profile init` to add missing examples later. Edit profiles under the mounted default datastore's `.config/profiles/` directory. Existing profiles are preserved when examples are installed or initialized.
 
 ```sh
@@ -164,7 +183,7 @@ The following bundled profiles provide starting configurations.
 | `gaming` | A gaming or VR guest owns the GPU and dedicated input controller |
 | `clean` | Stop configured GPU guests and create restore points before returning devices |
 
-The example guest names (`cachyos`, `fedora`, `windows`) and BSFs must be adapted to the users and hardware of your host. Every referenced guest and jail must exist. A guest cannot be in both the start and stop lists. The handoff set must cover all required PCI group members, with each device assigned to a guest in the start list.
+The example guest names (`cachyos`, `fedora`, `windows`) and BSFs must be adapted to the users and hardware of your host. Every guest in a `start` list and every referenced jail must exist. Guests in `stop` that are not configured on the host are skipped, so the seeded desktop and clean profiles can be applied before GPU guests exist; they stop those guests once present. A guest cannot be in both the start and stop lists. The handoff set must cover all required PCI group members, with each device assigned to a guest in the start list.
 
 The following example configures ZFS-backed guests named `gamebox` and `devbox` to share a dedicated GPU through workspace transitions.
 
@@ -190,10 +209,10 @@ The example assumes a configured jail named `buildcache`. Use your actual profil
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `description` | empty | Human-readable profile description |
-| `start` / `stop` | empty | Space-separated guest names to start or stop |
+| `start` / `stop` | empty | Space-separated guest names to start or stop; missing stop guests are skipped |
 | `handoff` | empty | BSFs to bind to ppt for target guests |
 | `jail_start` / `jail_stop` | empty | Space-separated configured jail names |
-| `snapshot` | yes | Recursive guest snapshots before switching. All listed guests must be on ZFS. |
+| `snapshot` | yes | Recursive guest snapshots before switching. All configured listed guests must be on ZFS; absent stop guests are skipped. |
 | `bootenv` | no | Create a host ZFS boot environment using bectl |
 | `allow_console` | no | Explicit manual console GPU handoff permission |
 | `start_timeout` | 30 | Seconds to verify live guest startup (1–600) |
@@ -204,7 +223,7 @@ The example assumes a configured jail named `buildcache`. Use your actual profil
 | `post_hook` | empty | Host shell command after the transition |
 | `perf_*` | See guide | Optional performance planning inputs and backup rate |
 
-Set `snapshot="no"` for profiles including directory-backed guests. If snapshots are enabled, the manager validates all referenced datastore types and creates snapshots before shutdown. Snapshots of active guests are crash-consistent and can contain in-flight application data. For application-consistent recovery points, quiesce applications and create stopped-guest snapshots separately.
+Set `snapshot="no"` for profiles including directory-backed guests. If snapshots are enabled, the manager validates all existing referenced datastore types and creates snapshots for configured guests before shutdown; absent stop guests are not snapshotted. Snapshots of active guests are crash-consistent and can contain in-flight application data. For application-consistent recovery points, quiesce applications and create stopped-guest snapshots separately.
 
 Hooks run as the administrative account executing the profile. Use trusted scripts or commands with explicit arguments and paths. A failed pre-hook aborts the transition and triggers recovery. Display and post-hook failures are reported in the operation output. Use `display_hook` for a monitor-input command such as `ddcutil` where configured. For hardware-aware performance inputs, see [CPU and memory tuning](performance.md#cpu-and-memory-tuning).
 

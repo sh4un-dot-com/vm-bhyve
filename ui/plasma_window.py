@@ -159,7 +159,7 @@ GUEST_COLUMNS = [
     "ZFS",
     "SUSPEND",
 ]
-PROFILE_COLUMNS = ["PROFILE", "DESCRIPTION"]
+PROFILE_COLUMNS = ["PROFILE", "STATE", "NOTIFICATIONS", "GUESTS", "JAILS", "DESCRIPTION"]
 CATALOG_COLUMNS = ["NAME", "TEMPLATE", "DISK", "CPU", "MEMORY", "KIND", "ARCH", "CONSOLE", "DESCRIPTION"]
 DEVICE_COLUMNS = ["DEVICE", "BSF", "PPT", "GROUP", "OWNER", "DESCRIPTION"]
 GROUP_COLUMNS = ["GROUP", "MEMBERS"]
@@ -353,6 +353,7 @@ class MainWindow(QMainWindow):
         self._inventory_ready = False
         self.session_bridge = None
         self._profile_rows = []
+        self._profile_needs_review = ""
         self._limits = {}
         self._catalog_rows = []
         self._datastore_rows = []
@@ -401,7 +402,13 @@ class MainWindow(QMainWindow):
         self.performance = self._table()
         self.guest_name = QLineEdit()
         self.guest_name.setPlaceholderText("guest name, or leave blank to use the catalog name")
-        self.profile_label = QLabel("no profile is active")
+        self._active_profile = ""
+        self.profile_label = QPushButton("Choose profile…")
+        self.profile_label.setToolTip("Preview and switch workspace profiles")
+        self.profile_label.setAccessibleName("Choose workspace profile")
+        self.profile_label.setMenu(QMenu(self.profile_label))
+        self.profile_label.menu().aboutToShow.connect(
+            lambda: self._populate_profiles(self.profile_label.menu()))
         self.page_title = QLabel("Guests")
         title_font = self.font()
         title_font.setPointSize(title_font.pointSize() + 6)
@@ -662,25 +669,32 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        note = QLabel(
-            "Preview guest and jail transitions, resource requirements, "
-            "snapshots, and PCI handoffs before applying a profile. "
-            "Use dedicated GPU and USB controller groups for gaming."
-        )
+        note = QLabel("Select a profile to edit its rules. Preview checks the current host before you switch.")
         note.setWordWrap(True)
         layout.addWidget(note)
         self.quick_row = QHBoxLayout()
         self.quick_row.setSpacing(8)
         layout.addLayout(self.quick_row)
-        layout.addLayout(
-            self._row(
-                self._button("Refresh", self.refresh_profiles),
-                self._button("Show", self.show_profile),
-                self._button("Check", self.check_profile),
-                self._button("Preview", self.plan_profile),
-                self._button("Apply", self.apply_profile, mutation=True),
-            )
-        )
+        self.profile_summary = QLabel("Loading workspace settings…")
+        self.profile_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.profile_summary.setWordWrap(True)
+        layout.addWidget(self.profile_summary)
+        self.profile_effect = QLabel()
+        self.profile_effect.hide()
+        layout.addWidget(self.profile_effect)
+        self.profile_feedback = QLabel()
+        self.profile_feedback.setTextFormat(Qt.TextFormat.PlainText)
+        self.profile_feedback.setWordWrap(True)
+        self.profile_feedback.hide()
+        layout.addWidget(self.profile_feedback)
+        self.profile_buttons = [
+            self._button("Edit…", self.edit_profile, mutation=True),
+            self._button("Show", self.show_profile),
+            self._button("Check", self.check_profile),
+            self._button("Preview", self.plan_profile),
+            self._button("Apply", self.apply_profile, mutation=True),
+        ]
+        layout.addLayout(self._row(self._button("Refresh", self.refresh_profiles), *self.profile_buttons))
         layout.addWidget(self.profiles, 1)
         return page
 
@@ -874,8 +888,12 @@ class MainWindow(QMainWindow):
             self._performance_rows(rows)
             if not apply:
                 return
-            if any(row.get("STATUS") == "Blocked" for row in rows):
-                self._status.setText("Performance plan is blocked")
+            blocked = [row.get("DETAILS", "") for row in rows if row.get("STATUS") == "Blocked"]
+            if blocked:
+                self._show_detail("Cannot save tuning", "\n".join(blocked))
+                return
+            if not rows or not any(row.get("STATUS") == "Configure" for row in rows):
+                self._show_detail("Performance settings", "This plan has no guest settings to save.")
                 return
             body = "\n".join(f"{row['TARGET']}  {row['SETTING']} = {row['VALUE']}" for row in rows)
             body += "\n\nSettings take effect when guests next start from a powered-off state."
@@ -1302,17 +1320,27 @@ class MainWindow(QMainWindow):
             self.tray_guests.addAction("Create a guest", lambda: self.show_page("guests"))
 
     def populate_tray_profiles(self):
-        self.tray_profiles.clear()
+        self._populate_profiles(self.tray_profiles)
+
+    def _populate_profiles(self, menu):
+        menu.clear()
         for row in self._profile_rows:
             name = row.get("PROFILE", "")
             if valid_identifier(name):
-                action = self.tray_profiles.addAction(name, lambda _checked=False, n=name: self.request_profile(n))
+                action = menu.addAction(name, lambda _checked=False, n=name: self.request_profile(n))
+                action.setCheckable(True)
+                action.setChecked(name == self._active_profile)
                 action.setEnabled(not self._mutation_pending())
-        if not self.tray_profiles.actions():
-            self.tray_profiles.addAction("Configure workspaces", lambda: self.show_page("profiles"))
+        if menu.actions():
+            menu.addSeparator()
+        menu.addAction("Manage profiles…", self._manage_profiles)
+
+    def _manage_profiles(self):
+        self.show_page("profiles")
+        self.refresh_profiles()
 
     def publish_session(self):
-        if self.session_bridge is not None:
+        if self.session_bridge is not None and not getattr(self, "_reading_inventory", False):
             self.session_bridge.publish()
 
     def show_page(self, page):
@@ -1378,13 +1406,15 @@ class MainWindow(QMainWindow):
         bg = pal.color(QPalette.ColorRole.Highlight)
         fg = pal.color(QPalette.ColorRole.HighlightedText)
         self.profile_label.setStyleSheet(
-            "QLabel {"
+            "QPushButton {"
             f"background-color: {bg.name()};"
             f"color: {fg.name()};"
-            "padding: 4px 12px;"
+            "padding: 5px 24px 5px 12px;"
             "border-radius: 11px;"
             "font-weight: 600;"
+            "border: 1px solid transparent;"
             "}"
+            f"QPushButton:hover, QPushButton:focus {{ border-color: {fg.name()}; }}"
         )
 
     def changeEvent(self, event):
@@ -1454,6 +1484,10 @@ class MainWindow(QMainWindow):
 
     def _row_selected(self):
         if self.stack.currentIndex() == 0:
+            self._sync_guest_actions()
+        elif self.stack.currentIndex() == 1:
+            self.profile_feedback.clear()
+            self.profile_feedback.hide()
             self._sync_guest_actions()
         self._detail_timer.start()
 
@@ -1525,6 +1559,10 @@ class MainWindow(QMainWindow):
         self.connect_menu.setEnabled(any(flags[key] for key in ("ssh", "rdp", "guest_vnc", "stream", "pair")))
         for control in self._mutation_controls:
             control.setEnabled(not pending)
+        if hasattr(self, "profile_buttons"):
+            profile_selected = bool(selected_text(self.profiles, "PROFILE"))
+            for button in self.profile_buttons:
+                button.setEnabled(profile_selected and not pending)
         target = selected_text(self.snapshots, "SNAPSHOT")
         snap_guest, separator, snap = target.partition("@")
         snapshot_selected = bool(separator and valid_name(snap_guest) and valid_snap(snap))
@@ -2000,8 +2038,7 @@ class MainWindow(QMainWindow):
 
     def refresh_profiles(self, quiet=False):
         self._run(command_argv(["profile", "status", "-J"]), self._got_profile_status, key="profile-status", quiet=quiet)
-        if not quiet:
-            self._run(command_argv(["profile", "list", "-J"]), self._got_profiles, key="profiles")
+        self._run(command_argv(["profile", "list", "-J"]), self._got_profiles, key="profiles", quiet=quiet)
 
     def refresh_catalog(self):
         self._run(command_argv(["limits", "-J"]), self._got_limits, key="host-limits")
@@ -2045,7 +2082,7 @@ class MainWindow(QMainWindow):
             args = ["watch", "-q", "-i", str(interval)]
             if self.runtime.isChecked():
                 args.append("-v")
-            if self.stack.currentIndex() == 5:
+            if self.stack.currentIndex() in (1, 5):
                 args.append("-j")
             if self._watch_proc.state() == QProcess.ProcessState.NotRunning:
                 self._watch_args = args
@@ -2062,7 +2099,7 @@ class MainWindow(QMainWindow):
             return
         self.refresh_guests(quiet=True)
         self.refresh_profiles(quiet=True)
-        if self.stack.currentIndex() == 5:
+        if self.stack.currentIndex() in (1, 5):
             self.refresh_jails(quiet=True)
 
     def _read_watch(self):
@@ -2079,16 +2116,23 @@ class MainWindow(QMainWindow):
                 data = json.loads(line)
                 guests = data["guests"]
                 profile = data["profile"]
-                self._got_guest_rows(guests)
-                if profile and isinstance(profile, list):
-                    row = profile[0]
-                    state, name = row.get("STATE"), row.get("PROFILE", "")
-                    self._got_profile_status(name if state == "Active" else f"{name} (degraded)" if state == "Degraded" else "no profile is active")
+                self._reading_inventory = True
+                try:
+                    if "profiles" in data:
+                        self._got_profiles(data["profiles"])
+                    self._got_guest_rows(guests)
+                    self._got_profile_status(profile)
+                finally:
+                    self._reading_inventory = False
+                self.publish_session()
                 if "-j" in self._watch_args:
                     self._got_jails(json.dumps(data["jails"]))
                 self._watch_received = True
             except (ValueError, TypeError, KeyError, AttributeError):
                 self._watch_failed = True
+                self._inventory_ready = False
+                self._got_profile_status("")
+                self._got_profiles([])
                 self._watch_proc.closeWriteChannel()
                 return
 
@@ -2104,7 +2148,10 @@ class MainWindow(QMainWindow):
             if code in (126, 127):
                 self._poll_allowed = False
                 self._inventory_ready = False
-                self.publish_session()
+                self._got_profile_status("")
+                self._got_profiles([])
+            elif self._poll_allowed and not getattr(self, "_watch_shutdown", False):
+                QTimer.singleShot(0, self._poll)
 
     def _watch_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
@@ -2501,6 +2548,102 @@ class MainWindow(QMainWindow):
 
         self._run(command_argv(["device", "wizard", "plan", *values]), preview)
 
+    def edit_profile(self):
+        name = self._need_profile()
+        if not name:
+            return
+        # One read gives the editor a consistent view of guest, jail and
+        # profile settings even if the background watcher was paused.
+        def loaded(out):
+            data = json.loads(out)
+            if not isinstance(data, dict) or not all(
+                    isinstance(data.get(key), list) for key in ("profiles", "guests", "jails")):
+                raise ValueError("This host did not return the workspace inventory.")
+            self._got_profiles(data["profiles"])
+            self._got_guest_rows(data["guests"])
+            self._got_jails(json.dumps(data["jails"]))
+            row = next((item for item in data["profiles"] if item["PROFILE"] == name), None)
+            if row is None:
+                raise ValueError("This profile was removed. Select another profile.")
+            self._edit_policy(row, data["guests"], data["jails"])
+        self._run(command_argv(["watch", "-n", "1", "-j"]), loaded, key="profile-edit")
+
+    def _edit_policy(self, row, guests, jails):
+        name = row["PROFILE"]
+        if (not re.fullmatch(r"[0-9]+-[0-9]+", row.get("REVISION", ""))
+                or any(key not in row for key in ("START", "STOP", "JAIL_START", "JAIL_STOP"))
+                or any(row.get(key) not in ("yes", "no") for key in ("SNAPSHOT", "QUIET"))):
+            raise ValueError("Cannot edit incomplete workspace settings. Check the profile file.")
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Edit workspace · {name}")
+        dialog.resize(610, 465)
+        layout = QVBoxLayout(dialog)
+        note = QLabel("Choose what happens when you apply this workspace. Saving changes does not start or stop anything.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        resources = QTableWidget(0, 4)
+        resources.setHorizontalHeaderLabels(["Type", "Name", "Current state", "On apply"])
+        resources.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        resources.verticalHeader().hide()
+        resources.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        resources.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        actions = []
+        for label, items, start, stop in (("Guest", guests, "START", "STOP"),
+                                           ("Jail", jails, "JAIL_START", "JAIL_STOP")):
+            states = {}
+            for item in items:
+                if (not isinstance(item, dict) or not isinstance(item.get("NAME"), str)
+                        or not valid_identifier(item["NAME"]) or not isinstance(item.get("STATE"), str)):
+                    raise ValueError("Invalid workspace resource inventory")
+                states[item["NAME"]] = item["STATE"]
+            starts, stops = row[start].split(), row[stop].split()
+            if set(starts).intersection(stops):
+                raise ValueError("This profile has conflicting start and stop rules.")
+            # Keep existing action order and show missing assignments. A
+            # temporarily absent resource must never silently lose its rule.
+            for resource in dict.fromkeys([*starts, *stops, *sorted(states)]):
+                if not valid_identifier(resource):
+                    raise ValueError("Unsupported resource name in the profile file.")
+                index = resources.rowCount()
+                resources.insertRow(index)
+                for column, value in enumerate((label, resource, states.get(resource, "Not configured"))):
+                    resources.setItem(index, column, QTableWidgetItem(value))
+                choice = QComboBox()
+                choice.setAccessibleName(f"{label} {resource} on apply")
+                choice.addItems(["Leave alone", "Start", "Stop"])
+                choice.setCurrentIndex(1 if resource in starts else 2 if resource in stops else 0)
+                if resource not in states:
+                    choice.model().item(1).setEnabled(False)
+                resources.setCellWidget(index, 3, choice)
+                actions.append((resource, choice, start, stop))
+        if actions:
+            layout.addWidget(resources, 1)
+        else:
+            layout.addWidget(QLabel("No guests or jails are configured."), 1)
+        snapshot = QCheckBox("Take a ZFS snapshot of assigned guests before switching")
+        snapshot.setChecked(row["SNAPSHOT"] == "yes")
+        quiet = QCheckBox("Quiet noncritical Plasma notifications while active")
+        quiet.setChecked(row["QUIET"] == "yes")
+        layout.addWidget(snapshot)
+        layout.addWidget(quiet)
+        if row.get("HANDOFF"):
+            layout.addWidget(QLabel("Hardware assignments are managed in Devices → GPU wizard."))
+        buttons = self._dialog_buttons(dialog, layout)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Save settings")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = {key: [] for key in ("START", "STOP", "JAIL_START", "JAIL_STOP")}
+        for resource, choice, start, stop in actions:
+            if choice.currentIndex():
+                values[start if choice.currentIndex() == 1 else stop].append(resource)
+        args = ["profile", "configure", name, row["REVISION"],
+                *(",".join(names) or "-" for names in values.values()),
+                "yes" if snapshot.isChecked() else "no", "yes" if quiet.isChecked() else "no"]
+        def saved(out):
+            self.profile_feedback.setText(out.strip())
+            self.profile_feedback.show()
+        self._run(command_argv(args), saved, mutation=True)
+
     def show_profile(self):
         name = self._need_profile()
         if name:
@@ -2518,17 +2661,38 @@ class MainWindow(QMainWindow):
             )
 
     def _profile_plan(self, name, apply=False):
+        revision = next((row.get("REVISION") for row in self._profile_rows if row["PROFILE"] == name), None)
+        self.profile_feedback.hide()
+        self.profile_feedback.clear()
+        self._detail_timer.stop()
+
         def preview(out):
             rows = parse_table(out)
+            if not rows or any(not {"ACTION", "TARGET", "STATE", "DETAILS"} <= row.keys() for row in rows):
+                raise ValueError("Incomplete workspace preview")
             body = "\n\n".join(f"{row['ACTION']} {row['TARGET']} ({row['STATE']})\n{row['DETAILS']}" for row in rows)
             self._show_detail(name + " plan", body)
+            reasons = [row["DETAILS"].strip().lstrip("! ") for row in rows if row["STATE"] == "Blocked"]
+            if reasons:
+                self.profile_feedback.setText(f"Cannot apply {name}. " + "\n".join(reasons))
+                self.profile_feedback.show()
+                return
             if not apply:
                 return
-            if any(row.get("STATE") == "Blocked" for row in rows):
-                self._status.setText("Profile preflight failed")
+            if rows[-1]["TARGET"] != name or rows[-1]["STATE"] != "Ready":
+                raise ValueError("Workspace readiness could not be confirmed")
+            if rows[-1]["ACTION"] == "Profile":
+                self.profile_feedback.setText(f"{name} is already active.")
+                self.profile_feedback.show()
+                self.refresh_profiles(quiet=True)
                 return
+            if rows[-1]["ACTION"] != "Validation":
+                raise ValueError("Missing workspace validation")
             if self._review(f"Apply profile {name}", body, "Apply profile"):
-                self._run(command_argv(["profile", "apply", name]), self._then_refresh_profiles, mutation=True)
+                args = ["profile", "apply", name]
+                if revision:
+                    args.append(revision)
+                self._run(command_argv(args), lambda out: self._show_detail(name + " result", out), mutation=True)
         self._run(command_argv(["profile", "plan", "-J", name]), preview)
 
     def plan_profile(self):
@@ -2545,6 +2709,11 @@ class MainWindow(QMainWindow):
         if not valid_identifier(name):
             self._status.setText("Select a profile first")
             return
+        self.search.clear()
+        for row in range(self.profiles.rowCount()):
+            if self.profiles.item(row, 0).text() == name:
+                self.profiles.selectRow(row)
+                break
         self._profile_plan(name, apply=True)
 
     def show_os(self):
@@ -2928,10 +3097,14 @@ class MainWindow(QMainWindow):
         if success and job.after:
             try:
                 job.after(out)
-            except (ValueError, RuntimeError) as error:
+            except (ValueError, RuntimeError, KeyError, TypeError) as error:
                 success = False
                 err = str(error)
         if not success:
+            if job.key in ("profile-status", "profiles"):
+                self._got_profile_status("")
+            if job.key == "profiles":
+                self._got_profiles([])
             if job.quiet or not refresh:
                 self._poll_allowed = False
                 self._inventory_ready = False
@@ -2952,7 +3125,7 @@ class MainWindow(QMainWindow):
                     self.refresh_devices()
                 elif self.stack.currentIndex() == 4:
                     self.refresh_snapshots(quiet=True)
-                elif self.stack.currentIndex() == 5:
+                elif self.stack.currentIndex() in (1, 5):
                     self.refresh_jails(quiet=True)
             if not success:
                 self._notify("VM operation failed", self._last_status, warning=True)
@@ -2982,8 +3155,11 @@ class MainWindow(QMainWindow):
         self._got_guest_rows(rows)
 
     def _got_guest_rows(self, rows):
+        inventory_changed = not self._inventory_ready or self._guest_rows != rows
         self._guest_rows = rows
         self._inventory_ready = True
+        if inventory_changed and self._profile_rows:
+            self._render_profiles(self._active_profile)
         self._update_choices(self.perf_guest, ["Host (all)", *[row["NAME"] for row in rows]])
         states = {row.get("NAME", ""): state_kind(row.get("STATE", "")) for row in rows}
         self._notify_changes(self._guest_states, states, "Guest")
@@ -3034,27 +3210,101 @@ class MainWindow(QMainWindow):
                 self._notify(f"{resource} needs attention", name, warning=True)
 
     def _got_profile_status(self, out):
-        text = out.strip() or "no profile is active"
-        if text.startswith("["):
-            rows = parse_table(text)
-            row = rows[0] if rows else {}
-            name = row.get("PROFILE", "-")
-            state = row.get("STATE", "Inactive")
-            text = "no profile is active" if name == "-" else f"{name} ({state.lower()})"
-        line = text.splitlines()[-1]
-        self.profile_label.setText(line)
-        self.tray.setToolTip("vm-bhyve — " + line)
+        text = out.strip() if isinstance(out, str) else ""
+        old = self._active_profile
+        self._active_profile = ""
+        self._profile_needs_review = ""
+        if isinstance(out, list) or text.startswith("["):
+            rows = out if isinstance(out, list) else parse_table(text)
+            row = rows[0] if len(rows) == 1 and isinstance(rows[0], dict) else {}
+            name, state = row.get("PROFILE", ""), row.get("STATE")
+            if not isinstance(name, str):
+                name = ""
+            if state == "Active" and valid_identifier(name):
+                self._active_profile = name
+                text = name
+            elif state == "Degraded" and valid_identifier(name):
+                self._profile_needs_review = name
+                text = f"{name} (degraded)"
+            elif state == "Inactive":
+                text = "Choose profile…"
+            else:
+                text = ""
+        elif text == "no profile is active":
+            text = "Choose profile…"
+        elif valid_identifier(text):
+            self._active_profile = text
+        else:
+            text = ""
+        text = text or "Profile status unavailable"
+        self.profile_label.setText(text)
+        self.profile_label.setAccessibleName("Switch workspace profile. " + text)
+        self.tray.setToolTip("vm-bhyve — " + text)
+        self._render_profiles(old)
         self.publish_session()
 
     def _got_profiles(self, out):
-        rows = parse_table(out)
+        rows = out if isinstance(out, list) else parse_table(out)
+        if (not all(isinstance(row, dict) and all(isinstance(v, str) for v in row.values())
+                    and valid_identifier(row.get("PROFILE", "")) for row in rows)
+                or len({row["PROFILE"] for row in rows}) != len(rows)):
+            raise ValueError("Invalid workspace inventory")
         if rows == self._profile_rows and self.profiles.columnCount():
             return
         self._profile_rows = rows
         self._update_choices(self.perf_profile, [row["PROFILE"] for row in rows])
-        self._fill(self.profiles, rows, columns_for(rows, PROFILE_COLUMNS), "PROFILE", selected_text(self.profiles, "PROFILE"))
         self._rebuild_quick(rows)
+        self._render_profiles()
         self.publish_session()
+
+    def _render_profiles(self, previous=""):
+        rows = []
+        live = {row["NAME"]: row.get("STATE", "") for row in self._guest_rows if "NAME" in row}
+        for policy in self._profile_rows:
+            name = policy["PROFILE"]
+            def rules(start, stop, inventory=None):
+                if start not in policy or stop not in policy:
+                    return "Unknown"
+                actions = []
+                for key, verb in ((start, "Start"), (stop, "Stop")):
+                    for target in policy[key].split():
+                        if inventory is None:
+                            actions.append(f"{verb} {target}")
+                        elif target not in inventory:
+                            if key == start:
+                                actions.append(f"Missing {target}")
+                        elif state_kind(inventory[target]) != ("running" if key == start else "stopped"):
+                            actions.append(f"{verb} {target}")
+                        else:
+                            actions.append(f"{target} · {inventory[target]}")
+                return " · ".join(actions) or "Unchanged"
+            rows.append({"PROFILE": name, "DESCRIPTION": policy.get("DESCRIPTION", ""),
+                         "STATE": ("Active" if name == self._active_profile else
+                                   "Review" if name == self._profile_needs_review else "—"),
+                         "NOTIFICATIONS": {"yes": "Quiet", "no": "Normal"}.get(policy.get("QUIET"), "Unknown"),
+                         "GUESTS": rules("START", "STOP", live if self._inventory_ready else None),
+                         "JAILS": rules("JAIL_START", "JAIL_STOP", getattr(self, "_jail_inventory", None))})
+        current = self._active_profile or self._profile_needs_review
+        selected = selected_text(self.profiles, "PROFILE")
+        if not selected or (previous and selected == previous):
+            selected = current or selected
+        self._fill(self.profiles, rows, PROFILE_COLUMNS, "PROFILE", selected)
+        for index in range(self.profiles.rowCount()):
+            for column in (3, 4, 5):
+                cell = self.profiles.item(index, column)
+                cell.setToolTip(cell.text())
+        if current and (not previous or self.perf_profile.currentText() == previous):
+            if self.perf_profile.findText(current) >= 0 and current != previous:
+                self.perf_profile.setCurrentText(current)
+        if self._profile_needs_review:
+            summary = f"{current} needs review. Saved rules or running resources changed. Preview before applying again."
+        elif self._active_profile:
+            summary = f"Active workspace · {current}"
+        elif not rows:
+            summary = "No workspace profiles available."
+        else:
+            summary = self.profile_label.text()
+        self.profile_summary.setText(summary)
 
     def _rebuild_quick(self, rows):
         while self.quick_row.count():
@@ -3113,6 +3363,9 @@ class MainWindow(QMainWindow):
 
     def _got_jails(self, out):
         rows = parse_table(out)
+        self._jail_inventory = {row["NAME"]: row.get("STATE", "") for row in rows if "NAME" in row}
+        if self._profile_rows:
+            self._render_profiles(self._active_profile)
         states = {row.get("NAME", ""): state_kind(row.get("STATE", "")) for row in rows}
         self._notify_changes(self._jail_states, states, "Jail")
         self._jail_states = states
@@ -3124,10 +3377,6 @@ class MainWindow(QMainWindow):
 
     def _then_refresh_guests(self, _out):
         self.refresh_guests(quiet=True)
-
-    def _then_refresh_profiles(self, _out):
-        self.refresh_guests(quiet=True)
-        self.refresh_profiles(quiet=True)
 
 
 def run(argv):
