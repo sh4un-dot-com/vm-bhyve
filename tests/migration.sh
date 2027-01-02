@@ -6,6 +6,16 @@ set -eo pipefail
 cd "$(dirname "$0")/.."
 setvar(){ printf -v "$1" '%s' "$2"; }
 for lib in util config help cmd run datastore device profile zfs backup migration; do . "./lib/vm-$lib"; done
+(
+    VM_CONFIG=""
+    if migration::early_announce; then exit 1; fi
+    for value in no typo 1; do
+        VM_CONFIG="migration_early_announce=$value"
+        if migration::early_announce; then exit 1; fi
+    done
+    VM_CONFIG=migration_early_announce=yes
+    migration::early_announce
+)
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 log="$fixture/events"
@@ -93,11 +103,14 @@ zfs(){
             if [ -f "$fixture/received" ] || [ "$fault" = collision ]; then echo dst/vms/demo; fi ;;
         'list -H -r -t filesystem,volume -o name,type -s name src/vms/demo')
             printf 'src/vms/demo\tfilesystem\n'
-            if [ "$fault" = child ]; then printf 'src/vms/demo/data\tvolume\n'; fi ;;
+            if [ "$fault" = child ] || { [ "$fault" = final_child ] && [ -f "$src/.vm-migration/complete" ]; }; then
+                printf 'src/vms/demo/data\tvolume\n'
+            fi ;;
         'list -H -r -t filesystem,volume -o name src/vms/demo') echo src/vms/demo ;;
         get*' origin '*) if [ "$fault" = clone ]; then printf 'src/vms/demo\tsrc/images/base@original\n'; else echo -; fi ;;
         get*' encryption '*) [ "$fault" != encryption ] || return 1; printf '%s\n' "${fixture_encryption-off}" ;;
         get*' guid '*)
+            if [[ "$fault:$last" = final_guid_error:dst/vms/demo@*-s2 ]]; then echo 99; return 1; fi
             if [[ "$fault:$last" = resume_guid_error:dst/vms/demo@*-s2 ]] && [ -f "$src/.vm-migration/handoff" ]; then
                 echo 99; return 1
             fi
@@ -135,7 +148,7 @@ zfs(){
         'snapshot -r '*|'destroy -r '*|'set canmount=on '*) : ;;
         'send -v '*|'send -p '*)
             printf 'zfs stream\n'
-            [ "$fault" != send ] && [[ "$fault:$last" != refresh_send:*-s1b ]] ;;
+            [ "$fault" != send ] && [[ "$fault:$last" != refresh_send:*-s1b && "$fault:$last" != final_send:*-s2 ]] ;;
         'receive '*)
             cat > "$fixture/received"
             [ "$fault" != receive ] || return 1
@@ -165,11 +178,25 @@ ssh() (
     shift 2
     if [ "$fault" = ssh ]; then exit 255; fi
     if [ "$fault" = arch ]; then VM_HOST_ARCH=arm64; fi
-    if [ "$*" = 'vm migrate -cd default check-zstd demo' ]; then
+    if [ "$*" = 'vm migrate -cd default check-zstd demo final-guid-v1' ]; then
         case "$fault" in
+            legacy|legacy_bad) exit 1 ;;
             codec_version) echo zstd-ldm-v2; exit 0 ;;
-            codec_extra) printf 'zstd-ldm-v1\nextra\n'; exit 0 ;;
-            codec_lost) echo zstd-ldm-v1; exit 255 ;;
+            codec_extra) printf 'zstd-ldm-v1+final-guid-v1\nextra\n'; exit 0 ;;
+            codec_lost) echo zstd-ldm-v1+final-guid-v1; exit 255 ;;
+            codec_empty) exit 255 ;;
+            codec_error) echo zstd-ldm-v1+final-guid-v1; exit 1 ;;
+        esac
+    elif [ "$*" = 'vm migrate -cd default check-zstd demo' ] && [ "$fault" = legacy_bad ]; then
+        echo zstd-ldm-v2; exit 0
+    elif [[ "$*" = 'vm migrate -cd default receive-zstd demo dst/vms/demo final-guid-v1 '* && "$fault" = receipt_* ]]; then
+        shift
+        reply=$(cmd::parse "$@") || exit 1
+        case "$fault" in
+            receipt_lost) echo "$reply"; exit 255 ;;
+            receipt_empty) exit 0 ;;
+            receipt_snap) echo 'final-guid-v1|other-s2|99'; exit 0 ;;
+            receipt_extra) printf '%s\nextra\n' "$reply"; exit 0 ;;
         esac
     fi
     case "$1" in

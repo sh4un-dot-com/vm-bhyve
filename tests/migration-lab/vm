@@ -18,7 +18,15 @@ core::__start(){
     dir="${vm_dir}/$1/.vm-migration"
     migration::claim "$dir" && ! migration::claim "$dir" || return 1
     if [ -f /lab/app-mode ]; then
-        daemon -f -o "/tmp/$1.log" /lab/app-guest "$1" -r "$dir/ram" 6>&- 9>&-
+        config::load "$dir/../$1.conf" || return 1
+        if migration::early_announce; then
+            [ -f /lab/app-early ] || return 1
+            set -- "$1" -o migration.early_announce=true
+        else
+            [ ! -f /lab/app-early ] || return 1
+            set -- "$1"
+        fi
+        daemon -f -o "/tmp/$1.log" /lab/app-guest "$@" -r "$dir/ram" 6>&- 9>&-
         return $?
     fi
     daemon -f -o "/tmp/$1.log" /usr/sbin/bhyve -HP -c 1 -m 64M -s 0,hostbridge \

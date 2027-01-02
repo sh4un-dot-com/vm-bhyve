@@ -19,11 +19,23 @@ test "$(ssh peer hostname)" = receiver
 g=guestlinux
 mode=$(cat /lab/app-mode)
 dir=/tmp/vms/guests/$g
-zfs create pool/guests/$g
+if [ -f /lab/app-recordsize ]; then
+    zfs create -o "recordsize=$(cat /lab/app-recordsize)" pool/guests/$g
+else
+    zfs create pool/guests/$g
+fi
+recordsize=$(zfs get -H -p -o value recordsize pool/guests/$g)
+echo "PAIR RECORDSIZE $recordsize"
 printf '%s\n' loader=uefi cpu=1 memory=384M \
     disk0_type=virtio-blk disk0_name=boot.raw \
     disk1_type=virtio-blk disk1_name=scratch.raw \
     network0_type=virtio-net network0_mac=58:9c:fc:01:52:03 > "$dir/$g.conf"
+if [ -f /lab/app-early ]; then
+    echo migration_early_announce=yes >> "$dir/$g.conf"
+    echo 'PAIR EARLY yes'
+else
+    echo 'PAIR EARLY no'
+fi
 cp /lab/linux-boot.raw "$dir/boot.raw"
 truncate -s 4M "$dir/scratch.raw"
 /lab/migration observer >/tmp/guest-observer.log 2>&1 &
@@ -69,8 +81,14 @@ pause=$(obytes < /tmp/before-pause)
 test "$pause" -gt "$begin" && test "$end" -gt "$pause" || exit 1
 echo "PAIR CUTOVER BYTES $mode $((end-pause))"
 if ! wait "$observer"; then
+    cat /tmp/guest-observer.log
+    cat /tmp/app-phases
     ifconfig bridge0 addr
-    ssh peer ifconfig bridge0 addr
+    netstat -an -p tcp | grep 45000 || :
+    ssh peer ifconfig bridge0 addr || :
+    ssh peer netstat -ibn -I tap0 || :
+    ssh peer bhyvectl --vm="$g" --get-rip --vcpu=0 || :
+    ssh peer tail -n 12 /tmp/guest-console.log || :
     exit 1
 fi
 cat /tmp/guest-observer.log

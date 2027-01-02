@@ -152,6 +152,21 @@ private link and TAP with MAC learning enabled. The sender stays at
 `192.0.2.2` as the observer and the guest keeps `192.0.2.3`. Requests
 are local to the sender before migration and cross the relay afterward.
 
+To compare the effect of ZFS record size on small writes, set
+`APP_RECORDSIZE` to a power of two from `4K` through `128K`. This setting
+applies only to the newly created disposable guest dataset. Leave it
+unset to inherit the pool setting. `PAIR RECORDSIZE` reports bytes.
+
+```sh
+for size in 128K 16K; do
+    APP=lDMCZ APP_RECORDSIZE="$size" RATE_MBIT=20 RTT_MS=40 sh tests/migration-lab/run.sh || break
+done
+```
+
+Compare total traffic, cutover traffic and the longest acknowledgement
+gap across repeated trials. Smaller records can reduce the amount
+rewritten for each dirty page while increasing work in the initial send.
+
 The observer issues about ten requests per second, one at a time. Each
 reply follows a synced 4 KiB write. Migration starts after at least five
 replies. A timeout, disconnect, wrong reply or failed readback fails the
@@ -190,6 +205,20 @@ reply for the longest gap. A negative value precedes the suspend request.
 The watcher polls the bridge about every 50 ms. It can see the MAC move
 before the guest runs or after a reply arrives. Use `max_gap_ms` to
 measure the interruption observed by the client.
+
+Early TAP announcement defaults to off. Set `APP_EARLY=1` to add
+`migration_early_announce=yes` to the disposable guest. The destination
+checks this setting after claiming the restore. `PAIR EARLY` records
+the selected policy. With matching devices, `restore_to_mac_ms` can
+then end before the RAM read even starts. Use this interval only to
+measure forwarding changes. Retain failed trials alongside successful
+timings. A timeout after the manager confirms restore is a failure.
+
+```sh
+for early in 0 1; do
+    APP=lDMCZ APP_EARLY="$early" RATE_MBIT=20 RTT_MS=40 sh tests/migration-lab/run.sh || break
+done
+```
 
 The scratch image holds 1,024 records. Allow for that limit and the
 60-second per-I/O timeout when choosing the link rate. The memory-backed

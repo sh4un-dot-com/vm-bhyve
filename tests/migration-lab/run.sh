@@ -9,6 +9,17 @@ cd "$(dirname "$0")"
 : "${BUILD:?set BUILD to the matching snapshot-enabled binaries}"
 : "${SRC:?set SRC to the Adamantium source checkout}"
 [ -f "$BASE/boot/cdboot" ] && [ ! -e "$BASE/lab" ] || exit 1
+case "${APP_EARLY:-0}" in
+    0) ;;
+    1) [ -n "${APP:-}" ] || { echo 'APP_EARLY requires APP' >&2; exit 1; } ;;
+    *) echo 'APP_EARLY must be 0 or 1' >&2; exit 1 ;;
+esac
+case "${APP_RECORDSIZE:-}" in
+    '') ;;
+    4K|8K|16K|32K|64K|128K)
+        [ -n "${APP:-}" ] || { echo 'APP_RECORDSIZE requires APP' >&2; exit 1; } ;;
+    *) echo 'Choose a power of two from 4K through 128K for APP_RECORDSIZE' >&2; exit 1 ;;
+esac
 work=$(mktemp -d /tmp/vm-transfer.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -32,6 +43,10 @@ case "${APP:-}" in
         install -m 555 app-guest "$BUILD/migration" "$d/lab/"
         install -m 444 "$BUILD/linux-boot.raw" "$BUILD/BHYVE_UEFI.fd" "$d/lab/"
         echo "$APP" > "$d/lab/app-mode"
+        if [ "${APP_EARLY:-0}" = 1 ]; then touch "$d/lab/app-early"; fi
+        if [ -n "${APP_RECORDSIZE:-}" ]; then
+            echo "$APP_RECORDSIZE" > "$d/lab/app-recordsize"
+        fi
         ;;
     *) echo 'APP must be l, lM, lMC, lDMC, lMCZ or lDMCZ' >&2; exit 1 ;;
 esac
@@ -102,7 +117,7 @@ xorriso -as mkisofs -R -uid 0 -gid 0 -V ADAMPAIR -b boot/cdboot \
     -no-emul-boot -o "$work/pair.iso" "$d" >"$work/iso.log" 2>&1 ||
     { tail -10 "$work/iso.log"; exit 1; }
 if ! python3 boot.py "$work" "${RTT_MS:-40}" "${RATE_MBIT:-0}"; then
-    tail -n 35 "$work/src.log" "$work/dst.log"
+    tail -n 70 "$work/src.log" "$work/dst.log"
     for log in "$work"/*.qemu.log; do [ ! -s "$log" ] || tail -n 10 "$log"; done
     exit 1
 fi

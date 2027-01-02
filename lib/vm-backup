@@ -30,7 +30,12 @@ backup::transfer() (
     local _mode="${7:--R}" _type="${8:-filesystem}" _migration="$9" _mountopt="-x mountpoint"
     local _codec="${10:-}"
     if [ -n "${_codec}" ]; then
-        [ "${_migration}" = live ] && [ "${_codec}" = zstd ] || return 1
+        [ "${_migration}" = live ] || return 1
+        case "${_codec}" in
+            zstd) ;;
+            zstd-final) [ -n "${_base}" ] || return 1 ;;
+            *) return 1 ;;
+        esac
     fi
     # EXIT runs after FreeBSD sh pops locals. Keep the FIFO and child
     # identities in this subshell, independent of any caller variables.
@@ -59,7 +64,9 @@ backup::transfer() (
     fi
     _stream_pid=$!
     [ "${_type}" != volume ] || _mountopt=""
-    if [ "${_codec}" = zstd ]; then
+    if [ "${_codec}" = zstd-final ]; then
+        migration::send_zstd "${_host}" "${_destination}" final-guid-v1 "${_source##*@}" < "${_receive}" || _recv_rc=$?
+    elif [ "${_codec}" = zstd ]; then
         migration::send_zstd "${_host}" "${_destination}" < "${_receive}" || _recv_rc=$?
     elif [ "${_migration}" = live ]; then
         # A pre-copy is inconsistent until the stopped delta arrives.
@@ -86,7 +93,8 @@ backup::transfer() (
         echo "Replication failed (send=${_send_rc}, receive=${_recv_rc}, limiter=${_buffer_rc}). Local snapshot retained: ${_source}" >&2
         return 1
     fi
-    echo "Replicated ${_source} to ${_host}:${_destination}"
+    # On the negotiated final send stdout carries only the peer receipt.
+    [ "${_codec}" = zstd-final ] || echo "Replicated ${_source} to ${_host}:${_destination}"
 )
 
 # Send external clones as independent filesystems and volumes. A successful

@@ -138,13 +138,27 @@ Check the running instance directly with `bhyvectl --vm=devbox --check-snapshot`
 
 The [Linux application lab](../tests/migration-lab/README.md#keep-one-linux-tcp-session-open-through-migration)
 checks a continuous TCP session, MAC learning and synced disk writes.
-Compare `send_ms` and `restore_to_mac_ms` to locate delays in the final
-transfer or receiver startup. Use the longest acknowledgement gap to
-measure the delay observed by the client. The sender can learn the
-guest's new location before the application responds.
+Use `send_ms` for the final transfer and `handoff_ms` for checks before
+the resume request. Measure client interruption with `max_gap_ms`.
 
-The matching bhyve build announces a restored VirtIO NIC with a broadcast
-RARP request. Check `ifconfig bridge0 addr` on both hosts, substituting
+Early announcement is experimental and **off by default**. One
+uncapped Linux trial timed out after both bridges moved the MAC and
+the manager confirmed restore. The cause is unresolved. To test it
+on a disposable guest, set `migration_early_announce="yes"` in its
+configuration before starting migration. Only that explicit value
+enables it. After claiming an incoming restore, the worker then
+passes `-o migration.early_announce=true` to bhyve. A ready VirtIO NIC can
+record its MAC location in the final checkpoint. If that address
+matches the destination's TAP-backed NIC, bhyve broadcasts a RARP
+before loading RAM. The open TAP can then queue packets while the
+guest is paused. Its queue is finite and packets can still be lost.
+An absent hint or a mismatched MAC skips this early announcement.
+The normal resume announcement remains in place. Ordinary saved-state
+restores do not request early announcement.
+
+The bridge can move the MAC before a later restore failure. Keep the
+source blocked if the destination fails or its status is uncertain.
+Check `ifconfig bridge0 addr` on both hosts, substituting
 the actual bridge name. The guest MAC should move to the uplink on the
 source and the new TAP on the receiver. If traffic stalls, check the VLAN,
 forwarding tables and any switch restrictions on moving a MAC address.
@@ -183,8 +197,15 @@ fast link, try `-lMC` first. For a write burst during the initial send,
 `-lDMCZ` also adds the running refresh described below.
 
 The sender checks the ZFS send, encoder and SSH exit statuses. The
-receiver checks the decoder and ZFS receive statuses. A truncated frame
-can fail its final check after a snapshot reaches the destination.
+receiver checks the decoder and ZFS receive statuses. When both peers
+support `final-guid-v1`, the receiver returns the final snapshot name
+and GUID with the successful receive. The sender checks them against
+its own snapshot before requesting resume. This saves an SSH round
+trip. Older Zstandard peers use a separate GUID query. The receiver
+independently rechecks the GUID during resume in either case.
+
+A truncated frame can fail its final check after a snapshot reaches
+the destination.
 Keep the receiver unmounted and follow the interrupted transfer procedure
 if any stage fails.
 

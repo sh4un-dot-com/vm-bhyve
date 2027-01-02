@@ -321,6 +321,11 @@ vm::run(){
             # new OS against disks captured while its predecessor ran.
             [ "${_run}" -eq 1 ] && [ -n "${_firmware}" ] && [ -z "${_iso}" ] &&
                 migration::claim "${_migration}" || exit 15
+            # Only the worker holding the one-time restore claim may move
+            # the guest's TAP traffic before RAM has finished loading.
+            if migration::early_announce; then
+                set -- "$@" -o migration.early_announce=true
+            fi
             set -- "$@" -r "${_migration}/ram"
         elif vm::has_saved_state "${_name}"; then
             if util::check_bhyve_suspend; then
