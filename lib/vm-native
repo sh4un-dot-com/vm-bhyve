@@ -45,6 +45,7 @@ native::pci_device(){
 
 native::feature(){
     case "$1" in
+        nvme|virtio-9p) native::pci_device "$1" ;;
         modern-virtio) native::has pci.B.S.F.modern && native::has pci.B.S.F.num_queues && native::has pci.B.S.F.rx_direct ;;
         block-queues) native::has pci.B.S.F.num_queues && native::has pci.B.S.F.io_threads ;;
         network-queues) native::has pci.B.S.F.modern && native::has pci.B.S.F.queues ;;
@@ -79,7 +80,7 @@ native::features(){
     if [ "$1" = -T ] && [ "$#" -eq 1 ]; then _tsv=1; elif [ "$#" -ne 0 ]; then return 1; fi
     native::schema
     util::table_row "${_tsv}" '%-24s %s\n' FEATURE AVAILABLE
-    for _feature in modern-virtio block-queues network-queues direct-rx batch-size adaptive-batch memory-admission numa-local balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input evdev-serial virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
+    for _feature in modern-virtio block-queues nvme virtio-9p network-queues direct-rx batch-size adaptive-batch memory-admission numa-local balloon io-affinity cache-profile local-console guest-agent host-usb virtio-input evdev-serial virtio-gpu ivshmem venus venus-remote-map hibernate-storage hibernate-polled; do
         _available=No
         native::feature "${_feature}" && _available=Yes
         util::table_row "${_tsv}" '%-24s %s\n' "${_feature}" "${_available}"

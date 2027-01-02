@@ -1,0 +1,241 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause
+# Two directory trees stand in for hosts. Use the real peer protocol, CLI,
+# stream pipeline and state machine without a live VM, SSH or system ZFS.
+set -eo pipefail
+cd "$(dirname "$0")/.."
+setvar(){ printf -v "$1" '%s' "$2"; }
+for lib in util config help cmd run datastore device profile zfs backup migration; do . "./lib/vm-$lib"; done
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+log="$fixture/events"
+VM_HOST_ARCH=amd64 VM_ZFS=1 VM_DATASTORE_LIST=default VM_ZFS_DATASET=src/vms
+vm_dir="$fixture/src"
+src="$vm_dir/demo"
+dst="$fixture/dst/demo"
+fault=
+host=src
+fail(){ echo "migration: $*" >&2; cat "$fixture/output" "$log" >&2; exit 1; }
+seen(){ grep -qF "$1" "$log" || fail "expected $1"; }
+absent(){ if grep -qF "$1" "$log"; then fail "unexpected $1"; fi; }
+setup(){
+    rm -rf "$fixture"/{src,dst,running,received,staged}
+    mkdir -p "$src" "$fixture/dst"
+    printf '%s\n' loader=uefi memory=1G disk0_type=virtio-blk disk0_name=disk.img > "$src/demo.conf"
+    touch "$src/disk.img" "$fixture/running"
+    : > "$log"
+    fault="$1"
+}
+run(){ (cmd::parse migrate "$@" demo target) >"$fixture/output" 2>&1 || fail "rejected $*"; }
+reject(){
+    if (cmd::parse migrate "$@" demo target) >"$fixture/output" 2>&1; then fail "accepted $*"; fi
+    absent 'src destroy'
+}
+profile::guard(){ "$@"; }
+backup::lock_guest(){ :; }
+vm::local_worker_active(){ [ "$host" = src ] && [ -f "$fixture/running" ]; }
+device::guest_has_vm(){ vm::local_worker_active; }
+device::guest_is_running(){ vm::local_worker_active; }
+vm::bhyve_pid(){ vm::local_worker_active && echo 450; }
+util::process_start(){ echo "${writer_start:-original}"; }
+sleep(){ :; }
+core::stop_one(){
+    echo stop >> "$log"
+    [ "$fault" != stop ] || return 1
+    [ "$fault" = timeout ] || rm -f "$fixture/running"
+}
+util::check_bhyve_suspend(){ [ "$fault" != disabled ]; }
+sysctl(){ echo "fake kernel and CPU"; }
+sha256(){ [ "$#" != 1 ] || cat >/dev/null; echo fake; }
+bhyvectl(){
+    local path="${2#*=}"
+    echo "$host bhyvectl $*" >> "$log"
+    case "$2" in
+        '') echo '--suspend-delta=<file>' ;;
+        --check-snapshot) [ "$fault" != device ] ;;
+        --precopy=*) echo seed > "$path" ;;
+        --suspend-delta=*)
+            [ "$fault" != suspend ] || return 1
+            echo delta >> "$path"
+            echo state > "$path.kern"
+            [ "$fault" = partial ] || echo meta > "$path.meta"
+            rm "$fixture/running"
+            rm -f "$src/suspending.lock" ;;
+        --get-vm-pid) [ "$fault" != ipc ] ;;
+        *) return 1 ;;
+    esac
+}
+core::__start(){
+    echo "start $1" >> "$log"
+    [ ! -e "$fixture/running" ] && [ "$host" = dst ] || return 1
+    if [ -d "$dst/.vm-migration" ]; then
+        grep -q delta "$dst/.vm-migration/ram" && migration::claim "$dst/.vm-migration" || return 1
+    fi
+    [ "$fault" != start ]
+}
+profile::guest_started(){ return 0; }
+profile::wait_started(){ [ "$fault" != worker ]; }
+zpool(){ return 1; }
+zfs(){
+    local last="${!#}"
+    echo "$host $*" >> "$log"
+    case "$*" in
+        'list -H -d 1 -o name dst/vms')
+            echo dst/vms
+            if [ -f "$fixture/received" ] || [ "$fault" = collision ]; then echo dst/vms/demo; fi ;;
+        'list -H -r -t filesystem,volume -o name,type -s name src/vms/demo')
+            printf 'src/vms/demo\tfilesystem\n'
+            if [ "$fault" = child ]; then printf 'src/vms/demo/data\tvolume\n'; fi ;;
+        'list -H -r -t filesystem,volume -o name src/vms/demo') echo src/vms/demo ;;
+        get*' origin '*) if [ "$fault" = clone ]; then printf 'src/vms/demo\tsrc/images/base@original\n'; else echo -; fi ;;
+        get*' encryption '*) [ "$fault" != encryption ] || return 1; printf '%s\n' "${fixture_encryption-off}" ;;
+        get*' guid '*)
+            if [ "$host" = dst ] && { [ "$fault" = guid ] ||
+                { [ "$fault" = child ] && [[ "$last" = */data@* ]]; } ||
+                { [ "$fault" = final ] && [[ "$last" = *-s2 ]]; }; }; then echo 100; else echo 99; fi ;;
+        get*' written@'*) if [ "$fault" = dirty ]; then echo 1; else echo 0; fi ;;
+        get*' mounted '*)
+            if [ -d "$dst" ] && [ "$fault" != unmounted ]; then echo yes; else echo no; fi ;;
+        get*' canmount '*) echo noauto ;;
+        get*' mountpoint '*) echo "$dst" ;;
+        'snapshot -r '*|'destroy -r '*|'set canmount=on '*) : ;;
+        'send -v '*|'send -p '*) printf 'zfs stream\n'; [ "$fault" != send ] ;;
+        'receive '*)
+            cat > "$fixture/received"
+            [ "$fault" != receive ] || return 1
+            case "$*" in
+                *-u*)
+                    [[ "$*" = *canmount=noauto* ]] || return 1
+                    # The receiver sees the sent image, without subsequent
+                    # local changes to the source handoff record.
+                    rm -rf "$fixture/staged"
+                    cp -R "$src" "$fixture/staged" ;;
+                *) mkdir -p "$vm_dir/${last##*/}"; cp "$src/demo.conf" "$src/disk.img" "$vm_dir/${last##*/}/" ;;
+            esac ;;
+        'mount dst/vms/demo') cp -R "$fixture/staged" "$dst" ;;
+        *) echo "unexpected zfs $*" >&2; return 1 ;;
+    esac
+}
+ssh() (
+    local vm_dir="$fixture/dst" host=dst VM_ZFS_DATASET=dst/vms
+    [ "$1" != -n ] || { shift; exec </dev/null; }
+    [ "$1" = -- ] && [ "$2" = target ] || exit 1
+    shift 2
+    if [ "$fault" = ssh ]; then exit 255; fi
+    if [ "$fault" = arch ]; then VM_HOST_ARCH=arm64; fi
+    case "$1" in
+        vm) shift; cmd::parse "$@" ;;
+        zfs|zpool) "$@" ;;
+        *) exit 1 ;;
+    esac
+)
+
+# Shared two-host fixture for focused migration tests.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
+setup
+run -p -l
+seen "src bhyvectl --vm=demo --check-snapshot"
+absent 'src snapshot'
+absent 'stop'
+[ ! -e "$src/.vm-migration" ] || fail "preflight changed storage"
+for f in arch collision ssh disabled device; do setup "$f"; reject -l; absent 'src snapshot'; done
+for opt in -n -x -1 -2 -t; do setup; reject -l "$opt"; absent 'src snapshot'; done
+for setting in passthru4=1/0/0 disk2_dev=custom disk2_dev=9p usb1_bus=2 input1_path=/dev/input/event2; do
+    setup; echo "$setting" >> "$src/demo.conf"; reject -p; absent 'src snapshot'
+done
+setup; touch "$src/demo.save"; reject -p
+setup; rm "$src/disk.img"; reject -p
+setup unmounted; rm "$fixture/running"; reject -x
+setup; rm "$fixture/running"; run -x; seen 'src destroy -r src/vms/demo'
+setup; echo otherhost > "$src/run.lock"; rm "$fixture/running"; reject -p
+setup; reject -d 'bad store'
+setup; reject -2 -i '../bad'
+for f in guid child send receive; do setup "$f"; reject -x; absent stop; absent 'start demo'; done
+for f in stop timeout final; do setup "$f"; reject -x; seen stop; absent 'start demo'; done
+for f in start worker; do setup "$f"; reject -x; seen 'start demo'; done
+setup; run -t -x
+seen 'start demo'; seen 'src destroy -r src/vms/demo'
+[ "$(grep -c 'src snapshot' "$log")" = 3 ] || fail "missing stage"
+setup; run -1; absent stop; absent 'start demo'
+base=$(sed -n 's/^src snapshot -r .*@//p' "$log")
+run -2 -i "$base" -n
+seen stop; absent 'start demo'; seen "send -v -R -i src/vms/demo@$base"
+setup; rm "$fixture/running"; run -r demo2
+[ -f "$fixture/dst/demo2/demo2.conf" ] || fail "rename"
+absent stop; absent 'start demo'
+for f in dirty suspend partial final ipc; do
+    setup "$f"; reject -l; absent stop
+    [ "$f" = ipc ] || absent 'start demo'
+    [ -d "$src/.vm-migration" ] || fail "missing source fence"
+    status=$(cmd::parse migrate recover status demo)
+    case "$f" in
+        dirty) [[ "$status" = *cancel-seed* ]] || fail "incomplete seed not identified" ;;
+        suspend|partial) [[ "$status" = *'No confirmed checkpoint'* ]] || fail "uncertain suspend" ;;
+        final) [[ "$status" = *'Checkpoint files present'* ]] || fail "complete checkpoint" ;;
+        ipc) [[ "$status" = *'Outcome uncertain'* ]] || fail "ambiguous handoff" ;;
+    esac
+    if [ "$f" != dirty ]; then
+        id=$(awk '/^Attempt / { print $2 }' <<< "$status")
+        if (cmd::parse migrate recover cancel-seed demo "$id") >"$fixture/output" 2>&1; then fail "cancel after $f"; fi
+        [ -d "$src/.vm-migration" ] || fail "lost guard after $f"
+    fi
+done
+setup dirty; reject -l
+guard="$src/.vm-migration"
+id=$(device::file_get "$guard/seed" attempt)
+refuse_cancel(){
+    if (cmd::parse migrate recover cancel-seed demo "$1") >"$fixture/output" 2>&1; then fail "unsafe cancellation"; fi
+    [ -e "$guard/seed" ] || fail "failed cancellation lost metadata"
+}
+refuse_cancel stale
+writer_start=reused refuse_cancel "$id"
+rm "$fixture/running"; refuse_cancel "$id"; touch "$fixture/running"
+touch "$src/demo.save"; refuse_cancel "$id"; rm "$src/demo.save"
+touch "$guard/unknown"; refuse_cancel "$id"; rm "$guard/unknown"
+touch "$guard/ready"; refuse_cancel "$id"; rm "$guard/ready"
+cp "$guard/seed" "$fixture/seed"
+sed 's/^guid=.*/guid=other/' "$fixture/seed" > "$guard/seed"; refuse_cancel "$id"
+cp "$fixture/seed" "$guard/seed"
+mv "$guard/ram" "$fixture/ram"; ln -s "$fixture/ram" "$guard/ram"
+refuse_cancel "$id"
+rm "$guard/ram"; mv "$fixture/ram" "$guard/ram"
+(
+    # Exercise both real operation locks under the private test root.
+    VM_TEST_ROOT="$fixture"
+    . ./lib/vm-backup
+    . ./lib/vm-profile
+    mkdir -p "$fixture/run/backup"
+    ( util::lock_fd 4 0; refuse_cancel "$id" ) 4>>"$fixture/run/backup/guest-demo.lock"
+    ( util::lock_fd 4 0; refuse_cancel "$id" ) 4>>"$fixture/run/profile.lock"
+    cmd::parse migrate recover cancel-seed demo "$id" > "$fixture/output"
+)
+[ ! -e "$guard" ] && [ -e "$fixture/running" ] && [ -d "$fixture/staged" ] || fail "seed cleanup"
+absent 'src destroy'; absent 'start demo'; absent 'suspend-delta='
+cmd::parse migrate recover status demo | grep -q 'no local migration guard'
+setup ipc; reject -l
+guard="$dst/.vm-migration"
+[ -e "$guard/consumed" ] || fail "worker didn't claim the restore"
+if migration::claim "$guard"; then fail "claimed a consumed checkpoint"; fi
+cp "$guard/consumed" "$guard/ready"
+if migration::claim "$guard"; then fail "claimed conflicting markers"; fi
+rm "$guard/ready"
+ln -s "$guard/consumed" "$guard/ready"
+if migration::claim "$guard"; then fail "claimed a linked marker"; fi
+(
+    vm_dir="$fixture/dst" VM_ZFS_DATASET=dst/vms host=dst
+    if (cmd::parse migrate recover status demo) >"$fixture/output" 2>&1; then fail "accepted conflicting markers"; fi
+    rm "$guard/ready"
+    cmd::parse migrate recover status demo | grep -q 'already claimed'
+)
+setup; run -l
+seen 'src bhyvectl --vm=demo --precopy='
+seen 'src bhyvectl --vm=demo --suspend-delta='
+seen 'dst receive -u -x mountpoint -o canmount=noauto'
+seen 'start demo'; seen 'dst bhyvectl --vm=demo --get-vm-pid'
+seen 'dst set canmount=on'; absent stop
+[ ! -d "$dst/.vm-migration" ] && [ -e "$src/.vm-migration/complete" ] || fail "checkpoint lifecycle"
+cmd::parse migrate recover status demo | grep -q 'acknowledged resume'
+if ( VM_DS_PATH="$vm_dir"; _name=demo; vm::lock_locked ) > "$fixture/block" 2>&1; then fail "unfenced source"; fi
+grep -q 'migration pending' "$fixture/block" || fail "missing source guard"
+echo 'migration: ok'

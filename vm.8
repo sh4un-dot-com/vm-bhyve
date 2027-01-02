@@ -1,7 +1,7 @@
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\" SPDX-FileCopyrightText: 2016 Matt Churchyard <churchers@gmail.com>
 .\" SPDX-FileCopyrightText: 2025 Koichiro Iwao (metalefty) <meta@FreeBSD.org>
-.Dd December 20, 2026
+.Dd January 1, 2027
 .Dt VM-BHYVE 8
 .Os
 .Sh NAME
@@ -168,6 +168,8 @@
 .Op Fl P Ar preset
 .Op Fl t Ar template
 .Op Fl s Ar size
+.Op Fl E Ar model
+.Op Fl R Ar tag=/directory
 .Op Fl c Ar vCPUs
 .Op Fl m Ar memory
 .Op Fl b Cm slirp
@@ -319,6 +321,8 @@
 .Op Fl c Ar vCPUs
 .Op Fl m Ar memory
 .Op Fl s Ar disk-size
+.Op Fl E Ar model
+.Op Fl R Ar tag=/directory
 .Op Fl d Ar datastore
 .Op Fl F
 .Op Fl P Ar preset
@@ -334,6 +338,8 @@
 .Op Fl c Ar vCPUs
 .Op Fl m Ar memory
 .Op Fl s Ar disk-size
+.Op Fl E Ar model
+.Op Fl R Ar tag=/directory
 .Op Fl d Ar datastore
 .Op Fl FL
 .Op Fl P Ar preset
@@ -358,6 +364,12 @@
 .Cm snapshot list
 .Op Fl TJ
 .Op Ar guest
+.Nm
+.Cm snapshot verify
+.Ar guest@snapshot
+.Nm
+.Cm snapshot restore
+.Ar guest@snapshot new-name
 .Nm
 .Cm snapshot delete
 .Ar guest@snapshot
@@ -399,11 +411,17 @@
 .Ar name
 .Nm
 .Cm migrate
-.Op Fl n12tx
+.Op Fl CMpln12tx
 .Op Fl r Ar name
 .Op Fl i Ar snapshot
 .Op Fl d Ar datastore
 .Ar guest host
+.Nm
+.Cm migrate recover status
+.Ar guest
+.Nm
+.Cm migrate recover cancel-seed
+.Ar guest attempt-id
 .Nm
 .Cm tags add
 .Ar name tag1
@@ -1006,6 +1024,8 @@ Use a guest datastore for new virtual machines.
 .Op Fl P Ar preset
 .Op Fl t Ar template
 .Op Fl s Ar size
+.Op Fl E Ar model
+.Op Fl R Ar tag=/directory
 .Op Fl c Ar vCPUs
 .Op Fl m Ar memory
 .Op Fl b Cm slirp
@@ -1060,6 +1080,25 @@ suffix should not be included.
 .It Fl s Ar size
 The size of disk image to create in bytes.
 Unless specified, the guest image will be a sparse file 20GB in size.
+.It Fl E Ar model
+Select the controller for the first managed disk.
+Choices are
+.Cm nvme ,
+.Cm virtio-blk
+and
+.Cm ahci-hd .
+The arm64 templates use
+.Cm virtio-blk .
+Changing the controller clears automatic VirtIO queue settings.
+Review custom disk options in a separate template before switching models.
+.It Fl R Ar tag=/directory
+Attach one existing host directory as a read-only VirtIO 9P share.
+Choose a dedicated directory with only files the guest may read.
+The guest needs a 9P client and mounts the share by tag.
+This command combines a read-only share with a virtual NVMe boot disk.
+.Bd -literal -offset indent
+vm create -t debian -E nvme -R work=/srv/guest-files buildbox
+.Ed
 .It Fl c Ar vCPUs
 Override the number of vCPUs allocated to the guest as specified in the
 template.
@@ -1802,6 +1841,8 @@ The supported direct USB input path passes a whole controller to the guest.
 .Op Fl c Ar vCPUs
 .Op Fl m Ar memory
 .Op Fl s Ar disk-size
+.Op Fl E Ar model
+.Op Fl R Ar tag=/directory
 .Op Fl d Ar datastore | Fl F
 .Op Fl P Ar preset
 .Op Fl b Cm slirp Op Fl H Ar rules
@@ -1815,6 +1856,8 @@ The supported direct USB input path passes a whole controller to the guest.
 .Op Fl c Ar vCPUs
 .Op Fl m Ar memory
 .Op Fl s Ar disk-size
+.Op Fl E Ar model
+.Op Fl R Ar tag=/directory
 .Op Fl d Ar datastore | Fl F
 .Op Fl P Ar preset
 .Op Fl L
@@ -1846,6 +1889,13 @@ is required for custom images without a checksum source.
 creates the guest when it does not exist and then boots the installer.
 The resource, datastore, storage preset and backend options apply to new
 installer guests as well as cloud deployments.
+Both commands accept the disk emulation and read-only 9P options
+.Fl E
+and
+.Fl R
+from
+.Cm create ,
+except during SteamOS recovery.
 An existing stopped guest can boot an installer using its configured hardware.
 Provisioning overrides require an unused guest name.
 The catalog filters entries by host architecture.
@@ -2050,9 +2100,26 @@ option.
 An active-guest snapshot is a crash-consistent disk and configuration
 checkpoint.
 Quiesce workloads or stop the guest for a clean application recovery point.
+An unforced snapshot requires a stopped guest without saved execution state.
+It records the dataset membership for checked local recovery.
 .It Cm snapshot list Op Fl TJ Op Ar guest
 List recursive guest restore points, including creation time (Unix seconds),
 space usage and referenced bytes, dependent clones, and holds.
+.It Cm snapshot verify Ar guest@snapshot
+Check the local stopped snapshot record, the complete set of datasets,
+their creation transaction, and the captured guest disk references.
+This requires access to the configuration through
+.Pa .zfs/snapshot
+and supports direct guest files and ZVOLs.
+Forced snapshots, external storage and snapshots without the local
+recovery record are ineligible.
+Verification does not test guest boot or application data.
+.It Cm snapshot restore Ar guest@snapshot new-name
+Repeat the verification under a temporary recursive hold and create a
+stopped linked clone of the captured datasets on the same datastore.
+The original guest and newer snapshots are preserved.
+The clone depends on the source snapshots.
+Review networking, guest identities and device assignments before booting.
 .It Cm snapshot delete Ar guest@snapshot
 Delete the named recursive snapshot, subject to ZFS holds and clone
 dependencies.
@@ -2133,22 +2200,37 @@ Live resource caps are available through
 A console starts an interactive shell in a
 running jail using
 .Xr jexec 8 .
+.It Cm migrate recover status Ar guest
+Inspect local stateful migration markers for a mounted guest.
+Check the peer separately.
+A complete checkpoint alone cannot establish which host last wrote to disk.
+.It Cm migrate recover cancel-seed Ar guest attempt-id
+Remove only the failed local RAM seed and its marker.
+Use the attempt identifier reported by
+.Cm migrate recover status
+after confirming the transfer has ended and the receiver is isolated.
+Requires the original managed process on the original source dataset.
+Cancellation is refused after a suspend request.
+This command never boots a guest, replays a checkpoint, removes snapshots
+or contacts the peer.
 .It Xo
 .Cm migrate
-.Op Fl n12tx
+.Op Fl CMpln12tx
 .Op Fl r Ar name
 .Op Fl i Ar snapshot
 .Op Fl d Ar datastore
 .Ar guest host
 .Xc
 The migrate subcommand allows transferring a guest from one host to another.
-Note that currently this involves shutting down the guest, and optionally
-restarting it once migration is complete.
+By default a running guest shuts down and optionally restarts on the
+destination.
+Install matching versions of vm-bhyve on both hosts.
+The sender verifies the destination architecture, guest availability
+and received snapshot GUIDs before completing the transfer.
 .Pp
-The migration process uses ssh, and works best if key-based ssh is enabled
-between your hosts without the requirement of a password.
-Transfer is still possible using a password, but you will be prompted for this
-several times during the transfer process.
+Migration uses SSH.
+Configure SSH authentication and verify the destination host key
+before starting a transfer.
 .Pp
 Firstly a full snapshot of the guest is sent while the guest is still running.
 Optionally, an intermediate incremental snapshot can then be sent to bring the
@@ -2157,6 +2239,44 @@ time, or that a large amount of data may change during this time.
 Once the remote end is reasonably up to date, the guest is powered off so a
 final incremental snapshot can be sent.
 .Bl -tag -width 12n
+.It Fl p
+Check source and destination without taking a snapshot, stopping the
+guest or transferring data.
+Use with
+.Fl l
+to check support for pre-copy.
+.It Fl M
+Open a private OpenSSH master connection before destination preflight.
+Reuse it for remote checks, ZFS streams and guest operations.
+If the master connection is lost, the operation stops.
+The sender requests shutdown of this master on exit.
+This can save repeated connection and authentication overhead on slow links.
+.It Fl C
+Probe both pools before sending compressed ZFS blocks.
+If LZ4 and Zstandard support cannot be confirmed, report the fallback
+and use standard sends.
+Use large blocks when supported on both sides of a single migration.
+Encrypted restart transfers still use raw sends.
+.It Fl l
+Experimentally migrate a running UEFI guest on matched amd64 hosts.
+Requires a snapshot-enabled kernel and bhyve, suspend enabled on both
+hosts, virtual devices that can be paused, and file-backed disks in
+one unencrypted guest dataset.
+Only
+.Fl C ,
+.Fl M ,
+.Fl p
+and
+.Fl d
+can accompany this option.
+The initial transfer includes RAM copied while the guest runs.
+The guest then pauses for a full memory comparison, writing changed
+pages and device state, a final ZFS send and destination restore.
+The source remains blocked by
+.Pa .vm-migration .
+This directory and received snapshots contain sensitive guest RAM.
+Keep the source offline after any ambiguous handoff.
+Consult the migration guide before retiring either copy.
 .It Fl r Ar name
 Allows the remote guest to be given a different name to the source.
 .It Fl d Ar datastore
@@ -2188,6 +2308,7 @@ This should reduce the size of the final incremental send, minimising the amount
 of time the guest is powered off.
 .It Fl x
 Destroy the local guest once the migration is complete.
+Unavailable for encrypted sources and stateful migration.
 .It Fl i Ar snapshot
 When running the second stage of migration, this parameter is used to specify
 the name of the snapshot to base the incremental send on.
@@ -2734,8 +2855,9 @@ Valid options for this are currently
 .Sy virtio-blk ,
 .Sy ahci-hd ,
 .Sy ahci-cd ,
+.Sy nvme ,
 and
-.Sy nvme .
+.Sy virtio-9p .
 Additional disks can be added by adding additional
 .Sy diskX_type
 and
@@ -2789,6 +2911,21 @@ When using
 the
 .Pa diskX_name
 parameter must be set to the full path to the image file or device.
+.Pp
+For
+.Sy 9p ,
+set the type to
+.Sy virtio-9p ,
+the name to
+.Ar tag=/absolute/directory
+and the options to
+.Sy ro
+for read-only access.
+An empty options field allows writes subject to host permissions.
+Use a unique tag of up to 256 ASCII letters, digits, dots, underscores or
+hyphens.
+The directory must exist and cannot be the filesystem root.
+Back up shared directories separately.
 .Pp
 Already attached iscsi devices can have their device nodes dynamically
 detected and used by setting this option to

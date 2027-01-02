@@ -26,6 +26,7 @@ vm::run(){
 
     # try to load datstore details
     datastore::get_guest "${_name}" || exit 5
+    local _migration="${VM_DS_PATH}/${_name}/.vm-migration"
 
     # Acquire the guest lock before creating any resources or claiming PCI
     # devices. The record stays live throughout startup, reboot and cleanup.
@@ -315,7 +316,13 @@ vm::run(){
 
         # resume if saved vm state found
         set -- ${_opts} # convert _opts to a positional parameter
-        if vm::has_saved_state "${_name}"; then
+        if [ -e "${_migration}" ] || [ -L "${_migration}" ]; then
+            # An incoming migration can only resume once. Never boot a
+            # new OS against disks captured while its predecessor ran.
+            [ "${_run}" -eq 1 ] && [ -n "${_firmware}" ] && [ -z "${_iso}" ] &&
+                migration::claim "${_migration}" || exit 15
+            set -- "$@" -r "${_migration}/ram"
+        elif vm::has_saved_state "${_name}"; then
             if util::check_bhyve_suspend; then
                 util::log "guest" "${_name}" "saved vm state found, resuming"
                 # there is no safe way to store a file path containing spaces in a string variable
@@ -708,24 +715,119 @@ vm::validate_boot_config(){
     return 0
 }
 
+# bhyve splits the share specification on commas and the first '='. The
+# launcher also splits its device list on whitespace and expands globs.
+vm::validate_9p(){
+    local LC_ALL=C _tag="${1%%=*}" _path="${1#*=}" _resolved
+    case "${_tag}" in
+        ""|*[!A-Za-z0-9_.-]*) echo "9P requires a tag of letters, digits, dots, underscores or hyphens" >&2; return 1 ;;
+    esac
+    [ "${#_tag}" -le 256 ] || { echo "9P tag exceeds 256 bytes" >&2; return 1; }
+    case "${_path}" in
+        *[!A-Za-z0-9_./+@:-]*|[!/]*) echo "9P requires tag=/absolute/directory with no whitespace or special characters" >&2; return 1 ;;
+    esac
+    if [ ! -d "${_path}" ] || ! _resolved=$(realpath "${_path}") || [ "${_resolved}" = / ]; then
+        echo "9P requires an existing host directory other than /: ${_path}" >&2
+        return 1
+    fi
+    case "$2" in ""|ro) ;; *) echo "9P options must be empty or ro" >&2; return 1 ;; esac
+}
+
+vm::validate_emulation(){
+    case "$1" in
+        virtio-blk) ;;
+        ahci-hd|nvme)
+            case "${VM_HOST_ARCH}" in
+                arm64|aarch64) echo "Use -E virtio-blk with the arm64 U-Boot templates" >&2; return 1 ;;
+            esac ;;
+        *) echo "-E requires nvme, virtio-blk or ahci-hd" >&2; return 1 ;;
+    esac
+}
+
+# Render per-guest changes against the loaded template. Never repurpose an
+# external device, overwrite a later disk after a gap, or silently discard
+# manually tuned controller settings.
+vm::disk_overrides(){
+    local _emulation="$1" _share="$2" _model _dev _key _value _n=0
+    if [ -n "${_emulation}" ]; then
+        config::get _model disk0_type "" || true
+        config::get _dev disk0_dev file || true
+        case "${_model}" in virtio-blk|ahci-hd|nvme) ;; *) echo "-E requires a hard disk in disk0" >&2; return 1 ;; esac
+        case "${_dev}" in file|""|zvol|sparse-zvol) ;; *) echo "-E requires managed disk0 storage" >&2; return 1 ;; esac
+        if [ "${_model}" != "${_emulation}" ]; then
+            for _key in disk0_opts disk0_queues disk0_io_threads; do
+                config::get _value "${_key}" "" || true
+                [ -n "${_value}" ] || continue
+                if [ "${_key}" = disk0_opts ] || [ "${_value}" != auto ]; then
+                    echo "Review ${_key} in a custom template before changing disk emulation" >&2
+                    return 1
+                fi
+                printf '%s=""\n' "${_key}"
+            done
+            printf 'disk0_type="%s"\n' "${_emulation}"
+        fi
+    fi
+    if [ -n "${_share}" ]; then
+        while config::get _value "disk${_n}_name" && [ -n "${_value}" ]; do _n=$((_n+1)); done
+        [ "${_n}" -gt 0 ] || { echo "-R requires an existing boot disk in the template" >&2; return 1; }
+        if ! printf '%s\n' "${VM_CONFIG}" | awk -v n="${_n}" '/^disk[0-9]+_/ {if (substr($0,5)+0 >= n) exit 1}'; then
+            echo "Resolve incomplete or noncontiguous template disks before adding a 9P share" >&2
+            return 1
+        fi
+        printf 'disk%s_type="virtio-9p"\ndisk%s_dev="9p"\ndisk%s_name="%s"\ndisk%s_opts="ro"\n' \
+            "${_n}" "${_n}" "${_n}" "${_share}" "${_n}"
+    fi
+    return 0
+}
+
 vm::validate_disks(){
-    local _guest="$1" _index=0 _disk _dev _model _path _kind
+    local _guest="$1" _index=0 _disk _dev _model _path _kind _opts _tag _tags=""
     config::get "_kind" loader "" || true
     while config::get "_disk" "disk${_index}_name" && [ -n "${_disk}" ]; do
         config::get "_model" "disk${_index}_type" "" || true
         config::get "_dev" "disk${_index}_dev" file || true
         if [ -z "${_model}" ]; then echo "disk${_index}_type is missing" >&2; return 1; fi
+        case "${_model}" in
+            nvme|virtio-9p)
+                # Older builds may have no queryable PCI list.
+                if ! native::feature "${_model}" && [ -n "${NATIVE_PCI}" ]; then
+                    echo "disk${_index}: installed bhyve lacks ${_model}" >&2; return 1
+                fi ;;
+        esac
+        if [ "${_dev}" = 9p ] || [ "${_model}" = virtio-9p ]; then
+            if [ "${_dev}:${_model}" != 9p:virtio-9p ]; then
+                echo "disk${_index} requires both dev=9p and type=virtio-9p" >&2; return 1
+            fi
+            config::get _opts "disk${_index}_opts" "" || true
+            vm::validate_9p "${_disk}" "${_opts}" || return 1
+            _tag="${_disk%%=*}"
+            case " ${_tags} " in *" ${_tag} "*) echo "Duplicate 9P tag: ${_tag}" >&2; return 1 ;; esac
+            _tags="${_tags} ${_tag}"
+        fi
+        # Configuration checks run before provisioning managed storage.
+        if [ "${2:-}" = config ] || [ "${_dev}" = 9p ]; then
+            _index=$((_index + 1))
+            continue
+        fi
         case "${_dev}" in
             iscsi)
                 _path=$(vm::get_disk_path _resolved "${_guest}" "${_disk}" "${_dev}" && printf '%s\n' "${_resolved}") || return 1 ;;
-            9p) _path="${_disk#*=}" ;;
             *) vm::get_disk_path _path "${_guest}" "${_disk}" "${_dev}" || return 1 ;;
         esac
+        if [ "${_model}" = nvme ] && [ -d "${_path}" ]; then
+            echo "disk${_index}: NVMe requires a disk image or device, got directory ${_path}" >&2; return 1
+        fi
         if [ ! -e "${_path}" ] && ! { [ "${_dev}" = file ] && [ "${_disk}" = seed.iso ] && [ -d "${VM_DS_PATH}/${_guest}/.cloud-init" ]; }; then
             echo "disk${_index} backing storage is unavailable: ${_path}" >&2; return 1
         fi
         _index=$((_index + 1))
     done
+    case "${VM_CONFIG}" in
+        *9p*)
+            if ! printf '%s\n' "${VM_CONFIG}" | awk -v n="${_index}" '/^disk[0-9]+_(type=virtio-9p|dev=9p)$/ {if (substr($0,5)+0 >= n) exit 1}'; then
+                echo "9P shares require a name and contiguous disk indices" >&2; return 1
+            fi ;;
+    esac
     case "${_kind}" in
         bhyveload|grub) [ "${_index}" -gt 0 ] || { echo "${_kind} requires a boot disk" >&2; return 1; } ;;
     esac
@@ -772,6 +874,11 @@ vm::lock(){
 
 vm::lock_locked(){
     local _file="${VM_DS_PATH}/${_name}/run.lock" _tmp _start
+    if { [ -e "${VM_DS_PATH}/${_name}/.vm-migration" ] || [ -L "${VM_DS_PATH}/${_name}/.vm-migration" ]; } &&
+        [ "$(migration::phase "${VM_DS_PATH}/${_name}/.vm-migration")" != ready ]; then
+        echo "${_name}: migration pending, check both hosts and run vm migrate recover status ${_name}" >&2
+        return 1
+    fi
     [ ! -e "$(device::common_root)/sleep.guard" ] && ! native::profile_conflict "${_name}" || {
         echo "${_name}: another host management transaction prevents startup" >&2; return 1;
     }
@@ -1019,6 +1126,9 @@ vm::bhyve_device_disks(){
     local _disk _type _dev _path _opts _ahci _atype
     local _ahci_num=0 _num=0 _add _ahci_multi
     local _ahci_limit=1
+
+    # Check shares again from the locked worker's copy of the configuration.
+    vm::validate_disks "${_name}" config || return 1
 
     # check if user has set a per-controller device limit
     config::get "_ahci_multi" "ahci_device_limit"

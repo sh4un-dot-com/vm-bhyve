@@ -140,15 +140,14 @@ guest::load(){
 guest::__map_all_disks(){
     local _disk _dev _path _num=1
 
-    config::get "_disk" "disk${_num}_name"
-
-    while [ -n "${_disk}" ]; do
-        config::get "_dev" "disk${_num}_dev"
-        vm::get_disk_path "_path" "${_name}" "${_disk}" "${_dev}"
-        util::log_and_write "appnd" "${_name}" "device.map" "(hd${_num}) ${_path}"
+    while config::get "_disk" "disk${_num}_name" && [ -n "${_disk}" ]; do
+        config::get "_dev" "disk${_num}_dev" file || true
+        if [ "${_dev}" != 9p ]; then
+            vm::get_disk_path "_path" "${_name}" "${_disk}" "${_dev}"
+            util::log_and_write "appnd" "${_name}" "device.map" "(hd${_num}) ${_path}"
+        fi
 
         _num=$((_num + 1))
-        config::get "_disk" "disk${_num}_name"
     done
 }
 

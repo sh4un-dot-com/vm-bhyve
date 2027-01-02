@@ -2,276 +2,627 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # SPDX-FileCopyrightText: 2021 Matt Churchyard <churchers@gmail.com>
 
-# vm migrate ...
-#
-# @param string name the guest to send
-# @param string host host to send guest to
-#
-migration::run(){
-    local _name
-    local _ds="default"
-    local _start="1"
-    local _renaming="0"
-    local _config _opt _stage _inc _triple _rdataset _pid _exists _rname _running
-    local _snap1 _snap2 _snap3 _destroy
-    local _count=0
+# A dedicated OpenSSH master belongs to this invocation. Ordinary backups
+# and migrations without -M retain their existing SSH configuration.
+migration::ssh(){
+    if [ -n "${_migration_socket:-}" ]; then
+        [ -S "${_migration_socket}" ] || { echo "migration SSH socket lost" >&2; return 255; }
+        # If the master dies after the socket check, OpenSSH normally
+        # attempts a fresh transport. Allow only the established master.
+        ssh -S "${_migration_socket}" -o ControlMaster=no -o BatchMode=yes \
+            -o ClearAllForwardings=yes -o ProxyCommand=/usr/bin/false "$@"
+    else
+        ssh "$@"
+    fi
+}
 
-    while getopts cn12txr:d:i: _opt; do
-        case $_opt in
-            c) _config="1" ;;
+migration::close_master(){
+    if [ -S "${_migration_socket}" ]; then
+        ssh -S "${_migration_socket}" -O exit -- "${_migration_peer}" </dev/null >/dev/null 2>&1 ||
+            echo "could not close migration SSH master cleanly" >&2
+    fi
+    rm -f "${_migration_socket}"
+    rmdir "${_migration_dir}"
+}
+
+migration::multiplex() (
+    # Keep the EXIT data inside this subshell, even when a nested guard
+    # invokes util::err. Open the master before taking any lifecycle locks.
+    _migration_dir=$(mktemp -d /tmp/vm-migrate.XXXXXXXX) || return 1
+    _migration_socket="${_migration_dir}/ctl"
+    _migration_peer="${_host}"
+    trap 'migration::close_master' EXIT
+    trap 'exit 1' HUP INT TERM
+    ssh -MNf -S "${_migration_socket}" -o ControlPersist=600 -o ClearAllForwardings=yes -- "${_migration_peer}" &&
+        ssh -S "${_migration_socket}" -O check -- "${_migration_peer}" </dev/null >/dev/null 2>&1 ||
+        util::err "cannot establish a private migration SSH master"
+    echo "  * reusing one SSH connection to ${_migration_peer}"
+    migration::remote
+)
+
+# The sender and peer share one command. Keep the original -c response
+# for old senders. New senders require a versioned response before writing.
+migration::run(){
+    local _multiplex="" _migration_socket=""
+    local OPTIND=1 _opt _config="" _ds=default _start=1 _stage="" _inc="" _triple="" _destroy=""
+    local _name _host _rname="" _mode=restart _plan="" _running="" _pid="" _rdataset
+    local _root _dest _path _snap1="" _snap2="" _snap3="" _base="" _stamp _info _target=new _conf
+    local _compressed="" _send_flags=""
+
+    if [ "$1" = recover ]; then
+        shift
+        util::check_name "$2" || help::show migrate 1
+        case "$1" in
+            status)
+                [ "$#" -eq 2 ] || help::show migrate 1
+                migration::recover "$@" ;;
+            cancel-seed)
+                [ "$#" -eq 3 ] && [ -n "$3" ] || help::show migrate 1
+                backup::lock_guest "$2" || return 1
+                profile::guard migration::recover "$@" ;;
+            *) help::show migrate 1 ;;
+        esac
+        return $?
+    fi
+
+    while getopts cCMpln12txr:d:i: _opt; do
+        case "$_opt" in
+            c) _config=1 ;;
+            M) _multiplex=1 ;;
+            C) _compressed=1 ;;
+            p) _plan=1 ;;
+            l) _mode=live ;;
             r) _rname="${OPTARG}" ;;
             n) _start="" ;;
             i) _inc="${OPTARG}" ;;
-            1) _stage="1" ;;
-            2) _stage="2" ;;
-            t) _triple="1" ;;
-            x) _destroy="1" ;;
+            1|2) [ -z "${_stage}" ] || util::err "choose one stage"; _stage="${_opt}" ;;
+            t) _triple=1 ;;
+            x) _destroy=1 ;;
             d) _ds="${OPTARG}" ;;
+            *) help::show migrate 1 ;;
         esac
     done
+    shift $((OPTIND - 1))
+    util::check_name "${_ds}" || util::err "invalid destination datastore"
+    if [ -n "${_config}" ]; then
+        migration::peer "${_ds}" "$@"
+        return $?
+    fi
 
-    # get the name and host
-    shift $((OPTIND -1))
+    [ "$#" -eq 2 ] || help::show migrate 1
     _name="$1"
     _host="$2"
-
-    # do we want to output our config?
-    # sender uses the config option to pull config from the receive end
-    if [ -n "${_config}" ]; then
-        migration::__check_config "${_ds}"
-        exit
-    fi
-
-    # basic checks
-    [ -z "${_name}" -o -z "${_host}" ] && util::usage
+    : ${_rname:="${_name}"}
+    util::check_name "${_name}" && util::check_name "${_rname}" || util::err "invalid guest name"
     backup::valid_host "${_host}" || util::err "invalid migration SSH host"
-    datastore::get_guest "${_name}" || util::err "unable to locate guest - '${_name}'"
-    [ -z "${VM_DS_ZFS}" ] && util::err "the source datastore must be ZFS to support migration"
-    backup::lock_guest "${_name}" || return 1
-    [ -n "${_stage}" -a -n "${_triple}" ] && util::err "single stage and triple stage are mutually exclusive"
-    [ "${_stage}" = "2" -a -z "${_inc}" ] && util::err "source snapshot must be given when running stage 2"
-
-    if [ -n "${_rname}" ]; then
-        util::check_name "${_rname}" || util::err "invalid virtual machine name - '${_rname}'"
-        _renaming="1"
-    else
-        _rname="${_name}"
+    [ -z "${_stage}" ] || [ -z "${_triple}" ] || util::err "single and triple stage are mutually exclusive"
+    [ "${_stage}" != 2 ] || [ -n "${_inc}" ] || util::err "specify the stage 1 snapshot with -i"
+    [ "${_stage}" != 1 ] || [ -z "${_destroy}" ] || util::err "cannot remove the source after stage 1"
+    if [ "${_mode}" = live ]; then
+        [ -z "${_stage}${_inc}${_triple}${_destroy}" ] && [ "${_name}" = "${_rname}" ] && [ -n "${_start}" ] ||
+            util::err "experimental -l supports only -C, -M, -p and -d"
     fi
 
-    # check guest can be sent
-    config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
-    migration::__check_compat
-
-    # check running state
-    vm::confirm_stopped "${_name}" "1" >/dev/null 2>&1
-    _state=$?
-    [ ${_state} -eq 2 ] && util::err "guest is powered up on another host"
-    [ ${_state} -eq 1 ] && _running="1"
-
-    # try to get pid
-    if [ -n "${_running}" ]; then
-        _pid=$(vm::bhyve_pid "${_name}")
-        [ -z "${_pid}" ] && util::err "guest seems to be running but can't find its pid"
+    datastore::get_guest "${_name}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "source guest requires a ZFS datastore"
+    _root="${VM_DS_ZFS_DATASET}/${_name}"
+    _path="${VM_DS_PATH}/${_name}"
+    backup::valid_dataset "${_root}" || util::err "invalid source dataset"
+    if [ -n "${_inc}" ]; then
+        _inc="${_inc#${_root}@}"
+        zfs::valid_snapshot "${_inc}" || util::err "invalid incremental snapshot"
+        _target=incremental
     fi
-
-    # try to get remote config
-    _rdataset=$(ssh "${_host}" vm migrate -cd "${_ds}" 2>/dev/null)
-    [ $? = "1" -o -z "${_rdataset}" ] && util::err "unable to get config from ${_host}"
-    backup::valid_dataset "${_rdataset}/${_rname}" || util::err "invalid remote migration dataset"
-
-    echo "Attempting to send ${_name} to ${_host}"
-    echo "  * remote dataset ${_rdataset}/${_rname}"
-    [ -n "${_running}" ] && echo "  * source guest is powered on (#${_pid})"
-
-    # STAGE 1
-    # we send a full snapshot of the guest
-    if [ -z "${_stage}" -o "${_stage}" = "1" ]; then
-        _snap1="$(date +'%Y%m%d%H%M%S-s1')"
-        echo "  * stage 1: taking snapshot ${_snap1}"
-        zfs snapshot -r "${VM_DS_ZFS_DATASET}/${_name}@${_snap1}" >/dev/null 2>&1
-        [ $? -eq 0 ] || util::err_inline "error taking local snapshot"
-
-        # send this snapshot
-        migrate::__send "1" "${_snap1}" "${_inc}"
-    fi
-
-    # STAGE 1B
-    # do it again in triple mode
-    # for a big guest, hopefully not too much changed during full send
-    # this will therefore complete fairly quick, leaving very few changes for stage 2
-    if [ -n "${_triple}" ]; then
-        _snap2="$(date +'%Y%m%d%H%M%S-s1b')"
-        echo "  * stage 1b: taking snapshot ${_snap2}"
-        zfs snapshot -r "${VM_DS_ZFS_DATASET}/${_name}@${_snap2}" >/dev/null 2>&1
-        [ $? -eq 0 ] || util::err_inline "error taking local snapshot"
-
-        # send this snapshot
-        migrate::__send "1b" "${_snap2}" "${_snap1}"
-    fi
-
-    # only running first stage
-    if [ "${_stage}" = "1" ]; then
-        echo "  * done"
-        exit
-    fi
-
-    # if it's running we now need to stop it
-    if [ -n "${_running}" ]; then
-        echo -n "  * stage 2: attempting to stop guest"
-
-        kill ${_pid} >/dev/null 2>&1
-
-        while [ ${_count} -lt 60 ]; do
-            sleep 2
-            kill -0 ${_pid} >/dev/null 2>&1 || break
-            echo -n "."
-            _count=$((_count+1))
-            _count=$((_count + 1))
-        done
-
-        echo ""
-    fi
-
-    # has it stopped?
-    kill -0 ${_pid} >/dev/null 2>&1 && util:err_inline "failed to stop guest"
-    echo "  * stage 2: guest powered off"
-
-    # only needed if running or specifically doing a stage 2
-    if [ -n "${_running}" -o "${_stage}" = "2" ]; then
-        _snap3="$(date +'%Y%m%d%H%M%S-s2')"
-        echo "  * stage 2: taking snapshot ${_snap3}"
-        zfs snapshot -r "${VM_DS_ZFS_DATASET}/${_name}@${_snap3}" >/dev/null 2>&1
-        [ $? -eq 0 ] || util::err_inline "error taking local snapshot"
-
-        # send this snapshot
-        if [ "${_triple}" = "1" ]; then
-            migrate::__send "2" "${_snap3}" "${_snap2}"
-        elif [ "${_stage}" = "2" ]; then
-            migrate::__send "2" "${_snap3}" "${_inc}"
-        else
-            migrate::__send "2" "${_snap3}" "${_snap1}"
+    zfs::check_migration "${_path}"
+    vm::has_saved_state "${_name}" && util::err "guest already has saved state"
+    _conf=$(config::read "${_path}/${_name}.conf") || util::err "cannot read guest configuration"
+    VM_CONFIG="${_conf}"
+    migration::compatible
+    if [ -n "${_destroy}" ]; then
+        _info=$(zfs get -H -r -t filesystem,volume -o value encryption "${_root}") || return 1
+        if printf '%s\n' "${_info}" | grep -qv '^off$'; then
+            util::err "verify key loading on the destination before manually retiring encrypted storage"
         fi
     fi
-
-    # do we need to rename?
-    [ "${_renaming}" = "1" ] && migrate::__rename_config
-
-    # start
-    if [ -n "${_start}" -a -n "${_running}" ]; then
-        echo "  * attempting to start ${_rname} on ${_host}"
-        ssh ${_host} vm start ${_rname}
+    if ! vm::confirm_stopped "${_name}" >/dev/null 2>&1; then
+        [ ! -e "${_path}/run.lock" ] || vm::local_worker_active "${_name}" ||
+            util::err "guest has a foreign or stale lock"
+        _pid=$(vm::bhyve_pid "${_name}") || util::err "guest is not in a running bhyve process"
+        case "${_pid}" in ""|*[!0-9]*) util::err "unable to identify a single running guest" ;; esac
+        _running=1
     fi
 
-    if [ -n "${_destroy}" ]; then
-        echo "  * removing source guest"
-        zfs destroy -r "${VM_DS_ZFS_DATASET}/${_name}"
+    _stamp=$(migration::platform "${_mode}") || util::err "source lacks migration support"
+    if [ "${_mode}" = live ]; then
+        [ -n "${_running}" ] && vm::local_worker_active "${_name}" || util::err "-l needs a running managed guest"
+        [ "$(zfs list -H -r -t filesystem,volume -o name "${_root}")" = "${_root}" ] &&
+            [ "$(zfs get -H -o value encryption "${_root}")" = off ] ||
+            util::err "-l requires a single unencrypted ZFS filesystem"
+        bhyvectl --vm="${_name}" --check-snapshot || util::err "running guest cannot be checkpointed"
+    fi
+    if [ -n "${_multiplex}" ]; then
+        migration::multiplex
     else
-        echo "  * removing snapshots"
-        [ -n "${_snap1}" ] && zfs destroy "${VM_DS_ZFS_DATASET}/${_name}@${_snap1}" >/dev/null 2>&1
-        [ -n "${_snap2}" ] && zfs destroy "${VM_DS_ZFS_DATASET}/${_name}@${_snap2}" >/dev/null 2>&1
-        [ -n "${_snap3}" ] && zfs destroy "${VM_DS_ZFS_DATASET}/${_name}@${_snap3}" >/dev/null 2>&1
+        migration::remote
     fi
+}
 
+migration::remote(){
+    _info=$(migration::ssh -- "${_host}" vm migrate -cd "${_ds}" inspect "${_rname}" "${_mode}" "${_target}") ||
+        util::err "destination preflight failed"
+    _rdataset="${_info##*|}"
+    [ "${_info}" = "v1|${_stamp}|${_rdataset}" ] || util::err "incompatible peer, architecture or checkpoint platform"
+    _dest="${_rdataset}/${_rname}"
+    backup::valid_dataset "${_dest}" || util::err "invalid remote migration dataset"
+    if [ -n "${_compressed}" ]; then migration::compression || return 1; fi
+    [ -z "${_inc}" ] || migration::verify "${_inc}"
+    echo "  * ${_root} -> ${_host}:${_dest}"
+    if [ "${_mode}" = live ]; then
+        echo "  * experimental RAM pre-copy, paused final scan and destination resume"
+    elif [ -n "${_running}" ] && [ "${_stage}" != 1 ]; then
+        echo "  * disk transfer with guest shutdown${_start:+ and remote restart}"
+    else
+        echo "  * disk transfer only"
+    fi
+    [ -z "${_plan}" ] || return 0
+    backup::lock_guest "${_name}" || return 1
+    profile::guard migration::transfer
+}
+
+# A raw send already preserves compressed blocks. Never downgrade an
+# encrypted tree based on an unavailable feature or encryption probe.
+migration::raw_required(){
+    local _encryption _value _raw=""
+    _encryption=$(zfs get -H -r -t filesystem,volume -o value encryption "${_root}") &&
+        [ -n "${_encryption}" ] || util::err "cannot inspect migration source encryption"
+    while IFS= read -r _value; do
+        case "${_value}" in
+            off) ;;
+            aes-*-ccm|aes-*-gcm) _raw=1 ;;
+            *) util::err "unknown migration source encryption" ;;
+        esac
+    done << EOF_ENCRYPTION
+${_encryption}
+EOF_ENCRYPTION
+    [ -n "${_raw}" ]
+}
+
+# Negotiate once, before the first snapshot. Query the pools independently
+# of the v1 peer response so an older peer can still receive standard sends.
+migration::compression(){
+    local _props=feature@lz4_compress,feature@zstd_compress,feature@large_blocks
+    local _source _remote _features _large=yes
+    if [ "${_mode}" != live ] && migration::raw_required; then
+        _send_flags=-w
+        echo "  * encrypted guest storage uses raw ZFS sends (-w) with native compression"
+        return 0
+    fi
+    if ! _source=$(zpool get -H -o property,value "${_props}" "${_root%%/*}" 2>/dev/null); then
+        echo "  * cannot verify ZFS pool features, falling back to standard sends"
+        return 0
+    fi
+    _remote=$(migration::ssh -n -- "${_host}" zpool get -H -o property,value "${_props}" "${_dest%%/*}") || {
+        [ "$?" -ne 255 ] || util::err "SSH connection lost during pool feature check"
+        echo "  * cannot verify ZFS pool features, falling back to standard sends"
+        return 0
+    }
+    for _features in "${_source}" "${_remote}"; do
+        case "$(printf '%s\n' "${_features}" | awk -F '\t' '
+            NF != 2 || seen[$1]++ {bad=1}
+            {enabled[$1]=($2=="enabled" || $2=="active")}
+            END {
+                if (bad || !enabled["feature@lz4_compress"] || !enabled["feature@zstd_compress"]) exit
+                print enabled["feature@large_blocks"] ? "large" : "standard"
+            }')" in
+            large) ;;
+            standard) _large=no ;;
+            *) echo "  * LZ4 and Zstandard support required on both pools, falling back to standard sends"; return 0 ;;
+        esac
+    done
+    # Keep manually paired stages compatible with an ordinary send. Once
+    # large blocks arrive, subsequent incrementals can require -L as well.
+    if [ "${_large}" = yes ] && [ -z "${_stage}${_inc}" ]; then
+        _send_flags="-c -L"
+        echo "  * ZFS native compressed blocks and large records (-c -L)"
+    else
+        _send_flags=-c
+        echo "  * ZFS native compressed blocks (-c), standard record sizes for pool or incremental compatibility"
+    fi
+}
+
+# Check all configured disks, including sparse indexes. The backing kind
+# lives in diskN_dev, independently of the emulated diskN_type.
+migration::compatible(){
+    local _keys _key _disk _dev _loader
+    [ -n "${VM_CONFIG}" ] || util::err "empty guest configuration"
+    if printf '%s\n' "${VM_CONFIG}" | grep -Eq '^(passthru[0-9]+|usb[0-9]+(_bus)?|input[0-9]+_path|bhyve_options)=.+|^disk[0-9]+_(type|dev)=(custom|iscsi|9p|virtio-9p)$'; then
+        util::err "PCI, USB, host shares, external disks and custom bhyve options require manual migration"
+    fi
+    _keys=$(printf '%s\n' "${VM_CONFIG}" | awk -F= '/^disk[0-9]+_name=/ {print $1}')
+    for _key in ${_keys}; do
+        config::get _disk "${_key}" || util::err "missing disk name"
+        config::get _dev "${_key%_name}_dev" file || true
+        case "${_disk}" in ""|.|..|*/*) util::err "external disk in ${_key}" ;; esac
+        case "${_dev}" in
+            file|"") [ ! -L "${_path}/${_disk}" ] || util::err "symbolic link in ${_key}" ;;
+            zvol|sparse-zvol) [ "${_mode}" != live ] || util::err "-l requires file-backed disks" ;;
+            *) util::err "unsupported disk backing in ${_key}" ;;
+        esac
+    done
+    if [ "${_mode}" = live ]; then
+        config::get _loader loader || util::err "-l requires UEFI"
+        case "${_loader}" in uefi|uefi-*) ;; *) util::err "-l requires UEFI" ;; esac
+    fi
+    vm::validate_disks "${_name}" || util::err "missing or incompatible guest storage"
+}
+
+migration::platform(){
+    local _build _cpu _binary
+    if [ "$1" = restart ]; then
+        echo "${VM_HOST_ARCH}"
+        return 0
+    fi
+    [ "$1" = live ] && [ "${VM_HOST_ARCH}" = amd64 ] && util::check_bhyve_suspend || return 1
+    bhyvectl 2>&1 | grep -q -- '--suspend-delta=' || return 1
+    _build=$(sysctl -n kern.version hw.model) || return 1
+    _cpu=$(printf '%s\n' "${_build}" | sha256 -q) || return 1
+    _binary=$(sha256 -q /usr/sbin/bhyve) || return 1
+    [ -n "${_cpu}" ] && [ -n "${_binary}" ] || return 1
+    echo "amd64-${_cpu}-${_binary}"
+}
+
+# The peer resolves its own datastore path. Paths never pass through the
+# remote shell. Only validated names, snapshot suffixes and GUIDs do.
+migration::peer(){
+    local _ds="$1" _op="$2" _guest="$3" _mode="$4" _arg="$5" _stamp _dir _dataset _list
+    datastore::get "${_ds}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "ZFS datastore unavailable"
+    if [ "$#" -eq 1 ]; then echo "${VM_DS_ZFS_DATASET}"; return 0; fi
+    util::check_name "${_guest}" || util::err "invalid target guest"
+    _dataset="${VM_DS_ZFS_DATASET}/${_guest}"
+    _dir="${VM_DS_PATH}/${_guest}"
+    backup::valid_dataset "${_dataset}" || util::err "invalid target dataset"
+    if device::guest_has_vm "${_guest}" || vm::local_worker_active "${_guest}"; then
+        util::err "destination guest is already in use"
+    fi
+    case "${_op}" in
+        inspect)
+            _stamp=$(migration::platform "${_mode}") || util::err "destination lacks migration support"
+            _list=$(zfs list -H -d 1 -o name "${VM_DS_ZFS_DATASET}") || return 1
+            if [ "${_arg}" = new ]; then
+                if [ -e "${_dir}" ] || (datastore::get_guest "${_guest}") ||
+                    printf '%s\n' "${_list}" | grep -Fxq "${_dataset}"; then
+                    util::err "destination guest or dataset already exists"
+                fi
+            elif [ "${_arg}" != incremental ] || ! printf '%s\n' "${_list}" | grep -Fxq "${_dataset}"; then
+                util::err "missing destination dataset"
+            fi
+            echo "v1|${_stamp}|${VM_DS_ZFS_DATASET}" ;;
+        rename)
+            util::check_name "${_mode}" && [ -f "${_dir}/${_mode}.conf" ] &&
+                [ ! -e "${_dir}/${_guest}.conf" ] || return 1
+            mv "${_dir}/${_mode}.conf" "${_dir}/${_guest}.conf" ;;
+        start|verify)
+            [ -f "${_dir}/${_guest}.conf" ] && datastore::get_guest "${_guest}" &&
+                [ "${VM_DS_NAME}" = "${_ds}" ] &&
+                [ "$(zfs get -H -o value mounted "${_dataset}")" = yes ] || return 1
+            if [ "${_op}" = verify ]; then
+                VM_CONFIG=$(config::read "${_dir}/${_guest}.conf") && [ -n "${VM_CONFIG}" ] &&
+                    vm::validate_disks "${_guest}"
+                return $?
+            fi
+            profile::guard migration::start "${_guest}" ;;
+        resume)
+            zfs::valid_snapshot "${_mode}" || return 1
+            case "${_arg}" in ""|*[!0-9]*) return 1 ;; esac
+            profile::guard migration::resume "${_guest}" "${_dataset}" "${_dir}" "${_mode}" "${_arg}" ;;
+        *) return 1 ;;
+    esac
+}
+
+migration::start(){
+    core::__start "$1" && profile::wait_started "$1"
+}
+
+migration::verify(){
+    local _snap="$1" _list _fs _kind _target _guid _remote
+    _list=$(zfs::send_datasets "${_root}") && [ -n "${_list}" ] || util::err "cannot list guest datasets"
+    while IFS="$(printf '\t')" read -r _fs _kind; do
+        _target="${_dest}${_fs#${_root}}"
+        backup::valid_dataset "${_target}" || util::err "invalid child dataset"
+        _guid=$(zfs get -H -p -o value guid "${_fs}@${_snap}") || util::err "missing local snapshot ${_fs}@${_snap}"
+        case "${_guid}" in ""|*[!0-9]*) util::err "invalid snapshot GUID" ;; esac
+        _remote=$(migration::ssh -n -- "${_host}" zfs get -H -p -o value guid "${_target}@${_snap}") &&
+            [ "${_guid}" = "${_remote}" ] || util::err "snapshot GUID mismatch for ${_target}@${_snap}"
+    done << EOF_DATASETS
+${_list}
+EOF_DATASETS
+    echo "  * verified ${_dest}@${_snap}"
+}
+
+migration::unchanged(){
+    [ "$(config::read "${_path}/${_name}.conf")" = "${_conf}" ] &&
+        [ ! -e "${_path}/${_name}.save" ] || util::err "guest configuration or saved state changed during migration"
+    if [ -n "${_running}" ]; then
+        [ "$(vm::bhyve_pid "${_name}")" = "${_pid}" ] || util::err "source process changed during migration"
+    else
+        vm::confirm_stopped "${_name}" || util::err "source is no longer stopped"
+    fi
+}
+
+# Keep provenance in the marker itself. The marker moves out of "seed"
+# before any suspend request, even if the eventual IPC reply is lost.
+migration::seed_record(){
+    local _started _source _guid
+    _source=$(hostname) && [ -n "${_source}" ] || return 1
+    _started=$(util::process_start "${_pid}") && [ -n "${_started}" ] || return 1
+    _guid=$(zfs get -H -p -o value guid "${_root}") || return 1
+    case "${_guid}" in ""|*[!0-9]*) return 1 ;; esac
+    mkdir -m 700 "${_tmp}" || return 1
+    if ! util::write_record "${_tmp}/seed" "attempt=${_id}" "source=${_source}" "dataset=${_root}" \
+        "guid=${_guid}" "pid=${_pid}" "start=${_started}" "peer=${_host}" "destination=${_dest}"; then
+        rmdir "${_tmp}" || true
+        return 1
+    fi
+}
+
+# A checkpoint can move forward exactly once. A dangling link, conflicting
+# markers or a local handoff record must never authorize a worker to resume.
+migration::phase(){
+    local _dir="$1" _marker _phase=""
+    [ -d "${_dir}" ] && [ ! -L "${_dir}" ] || return 1
+    for _marker in seed suspending complete ready consumed; do
+        [ ! -L "${_dir}/${_marker}" ] || return 1
+        [ -e "${_dir}/${_marker}" ] || continue
+        [ -z "${_phase}" ] && [ -f "${_dir}/${_marker}" ] || return 1
+        _phase="${_marker}"
+    done
+    for _marker in handoff confirmed; do
+        [ ! -L "${_dir}/${_marker}" ] || return 1
+        [ -e "${_dir}/${_marker}" ] || continue
+        [ "${_phase}" = complete ] && [ -f "${_dir}/${_marker}" ] || return 1
+        _phase="${_marker}"
+    done
+    printf '%s\n' "${_phase}"
+}
+
+# Only a failed pre-copy with its original running writer can be cancelled.
+# Never clear a guard after a suspend attempt or arm a local replay.
+migration::can_cancel(){
+    local _guest="$1" _dir="$2" _record="$2/seed" _pid _start _source _guid _extra
+    [ -f "${_record}" ] && [ ! -L "${_record}" ] || return 1
+    _extra=$(find "${_dir}" -mindepth 1 -maxdepth 1 ! \( -type f \( -name seed -o -name ram \) \) -print) || return 1
+    [ -z "${_extra}" ] && [ ! -e "${VM_DS_PATH}/${_guest}/suspending.lock" ] &&
+        ! vm::has_saved_state "${_guest}" || return 1
+    _source=$(hostname) && [ -n "${_source}" ] || return 1
+    [ "$(device::file_get "${_record}" source)" = "${_source}" ] &&
+        [ "$(device::file_get "${_record}" dataset)" = "${VM_DS_ZFS_DATASET}/${_guest}" ] || return 1
+    _guid=$(zfs get -H -p -o value guid "${VM_DS_ZFS_DATASET}/${_guest}") || return 1
+    [ -n "${_guid}" ] && [ "$(device::file_get "${_record}" guid)" = "${_guid}" ] || return 1
+    _pid=$(device::file_get "${_record}" pid) && _start=$(device::file_get "${_record}" start) || return 1
+    vm::local_worker_active "${_guest}" && [ "$(vm::bhyve_pid "${_guest}")" = "${_pid}" ] &&
+        util::process_matches "${_pid}" "${_start}"
+}
+
+migration::recover(){
+    local _action="$1" _guest="$2" _attempt="$3" _dir _record _id _phase
+    datastore::get_guest "${_guest}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "guest must be on ZFS"
+    _dir="${VM_DS_PATH}/${_guest}/.vm-migration"
+    [ ! -L "${_dir}" ] || util::err "refusing a linked migration directory"
+    if [ ! -e "${_dir}" ] && [ "${_action}" = status ]; then
+        echo "${_guest}: no local migration guard. Check the peer separately."
+        return 0
+    fi
+    _phase=$(migration::phase "${_dir}") || util::err "invalid migration markers. Preserve both trees and inspect both hosts."
+    case "${_phase}" in
+        handoff|confirmed) _record="${_dir}/complete" ;;
+        *) _record="${_dir}/${_phase}" ;;
+    esac
+    _id=$(device::file_get "${_record}" attempt) || _id=""
+    case "${_id}" in *[!0-9-]*) _id="" ;; esac
+    if [ "${_action}" = cancel-seed ]; then
+        [ "${_phase}" = seed ] && [ "${_id}" = "${_attempt}" ] && migration::can_cancel "${_guest}" "${_dir}" ||
+            util::err "cannot cancel this attempt. Check vm migrate recover status ${_guest} and both hosts."
+        # Never remove recursively. Unexpected entries keep the guard in place.
+        rm -f "${_dir}/ram" && rm "${_dir}/seed" && rmdir "${_dir}" || return 1
+        echo "${_guest}: cancelled local seed ${_id}. The peer and ZFS snapshots are unchanged."
+        return 0
+    fi
+    echo "${_guest}: local migration guard present"
+    if [ -n "${_id}" ]; then
+        echo "Attempt ${_id} from $(device::file_get "${_record}" source) to $(device::file_get "${_record}" peer) on $(device::file_get "${_record}" destination)"
+    fi
+    case "${_phase}" in
+        seed)
+            echo "Incomplete pre-copy. Never boot the seed."
+            if [ -n "${_id}" ] && migration::can_cancel "${_guest}" "${_dir}"; then
+                echo "If the transfer failed and the peer is isolated, run vm migrate recover cancel-seed ${_guest} ${_id}"
+            else
+                echo "Cannot confirm the original writer. Keep the guard in place."
+            fi ;;
+        suspending) echo "Suspend requested. No confirmed checkpoint. Inspect both hosts and preserve the guard." ;;
+        confirmed) echo "Destination acknowledged resume. Keep the source offline." ;;
+        handoff) echo "Remote resume requested. Outcome uncertain. Keep the source offline." ;;
+        complete)
+            if migration::complete "${_dir}"; then echo "Checkpoint files present. Keep both copies fenced and verify the peer before recovery."
+            else echo "Incomplete checkpoint. Preserve both trees and recover from an independent backup."; fi ;;
+        ready) echo "Destination restore armed. Inspect both hosts. Do not start either copy manually." ;;
+        consumed) echo "Restore already claimed. Never replay this checkpoint. Check the destination worker." ;;
+        *) echo "Unknown migration state. Preserve both trees and inspect both hosts." ;;
+    esac
+}
+
+# Serialize lifecycle operations through the last transfer and confirmed
+# remote launch. Never fall back to a cold boot or force a guest off.
+migration::transfer(){
+    local _tmp="${_path}/.vm-migration" _snap _guid _count=0 _id
+    migration::unchanged
+    _id="$(date +%Y%m%d%H%M%S)-$$"
+    if [ "${_mode}" = live ]; then
+        migration::seed_record || util::err "cannot record the source migration attempt"
+        echo "  * attempt ${_id}. If interrupted, run vm migrate recover status ${_name}"
+        echo "  * copying RAM while ${_name} runs"
+        if ! bhyvectl --vm="${_name}" --precopy="${_tmp}/ram"; then
+            util::err "RAM pre-copy failed, inspect ${_tmp}"
+        fi
+    fi
+    _base="${_inc}"
+    if [ "${_stage}" != 2 ]; then
+        _snap1="${_id}-s1"
+        migration::send "${_snap1}" "${_base}"
+        _base="${_snap1}"
+        if [ "${_stage}" = 1 ]; then
+            echo "  * use -2 -i ${_snap1} to finish"
+            return 0
+        fi
+    fi
+    if [ -n "${_triple}" ]; then
+        _snap2="${_id}-s1b"
+        migration::send "${_snap2}" "${_base}"
+        _base="${_snap2}"
+    fi
+    migration::unchanged
+    if [ -n "${_running}" ]; then
+        migration::verify "${_base}"
+        if [ "${_mode}" = live ]; then
+            [ "$(migration::ssh -n -- "${_host}" zfs get -H -p -o value "written@${_base}" "${_dest}")" = 0 ] ||
+                util::err "destination changed after pre-copy"
+            echo "  * suspending and updating changed RAM pages"
+            mv "${_tmp}/seed" "${_tmp}/suspending" || return 1
+            hostname > "${_path}/suspending.lock" || return 1
+            if ! bhyvectl --vm="${_name}" --suspend-delta="${_tmp}/ram"; then
+                rm -f "${_path}/suspending.lock"
+                util::err "suspend failed or was not acknowledged, inspect the source before recovery"
+            fi
+        else
+            core::stop_one "${_name}" || util::err "shutdown request failed"
+        fi
+        # Check promptly after suspend. Back off after the first second
+        # without shortening the normal two-minute shutdown allowance.
+        while device::guest_is_running "${_name}" && [ "${_count}" -lt 1200 ]; do
+            if [ "${_mode}" = live ] && [ "${_count}" -lt 10 ]; then
+                sleep 0.1
+                _count=$((_count + 1))
+            else
+                sleep 1
+                _count=$((_count + 10))
+            fi
+        done
+    fi
+    vm::confirm_stopped "${_name}" || util::err "source did not fully stop, refusing cutover"
+    [ "$(config::read "${_path}/${_name}.conf")" = "${_conf}" ] || util::err "guest configuration changed at cutover"
+    if [ "${_mode}" = live ]; then
+        migration::complete "${_tmp}" || util::err "incomplete local checkpoint"
+        mv "${_tmp}/suspending" "${_tmp}/complete" || return 1
+    fi
+    if [ -n "${_running}" ] || [ "${_stage}" = 2 ]; then
+        _snap3="${_id}-s2"
+        migration::send "${_snap3}" "${_base}"
+    fi
+    vm::confirm_stopped "${_name}" || util::err "source is active, refusing remote launch"
+    if [ "${_mode}" = live ]; then
+        _guid=$(zfs get -H -p -o value guid "${_root}@${_snap3}") || return 1
+        case "${_guid}" in ""|*[!0-9]*) return 1 ;; esac
+        # These local markers are created after the final send. An SSH
+        # failure after dispatch gives no evidence that the peer stayed down.
+        util::write_record "${_tmp}/handoff" "${_guid}" || return 1
+        migration::ssh -- "${_host}" vm migrate -cd "${_ds}" resume "${_name}" "${_snap3}" "${_guid}" ||
+            util::err "remote resume uncertain, keep the source fenced and check both hosts"
+        mv "${_tmp}/handoff" "${_tmp}/confirmed" || return 1
+        echo "  * resumed on ${_host}. Source starts remain blocked by ${_tmp}"
+    else
+        if [ "${_name}" != "${_rname}" ]; then
+            migration::ssh -- "${_host}" vm migrate -cd "${_ds}" rename "${_rname}" "${_name}" ||
+                util::err "destination rename failed, source retained"
+        fi
+        if [ -n "${_start}" ] && [ -n "${_running}" ]; then
+            migration::ssh -- "${_host}" vm migrate -cd "${_ds}" start "${_rname}" ||
+                util::err "remote start uncertain, source retained. Check both hosts before restarting"
+        elif [ -n "${_destroy}" ]; then
+            migration::ssh -- "${_host}" vm migrate -cd "${_ds}" verify "${_rname}" ||
+                util::err "unable to verify mounted destination storage, source retained"
+        fi
+    fi
+    if [ -n "${_destroy}" ]; then
+        vm::confirm_stopped "${_name}" && zfs destroy -r "${_root}" || util::err "failed to remove source"
+    else
+        for _snap in "${_snap1}" "${_snap2}" "${_snap3}"; do
+            [ -n "${_snap}" ] || continue
+            zfs destroy -r "${_root}@${_snap}" || util::warn "kept migration snapshot ${_root}@${_snap}"
+        done
+    fi
     echo "  * done"
 }
 
-# updates the config file for a renamed guest
-# god knows why I didn't just use "guest.conf"
-#
-migrate::__rename_config(){
-    local _path
-
-    # we need the mount path first
-    _path=$(ssh "${_host}" mount | grep "^${_rdataset} " | cut -wf3)
-
-    if [ $? -ne 0 -o -z "${_path}" ]; then
-        echo "  ! failed to find remote datastore path. guest may not start"
-        return 1
-    fi
-
-    # make sure it's mounted on remote
-    ssh "${_host}" zfs mount "${_rdataset}/${_rname}" >/dev/null 2>&1
-
-    echo "  * renaming configuration file to ${_rname}.conf"
-    ssh "${_host}" mv "${_path}/${_rname}/${_name}.conf" "${_path}/${_rname}/${_rname}.conf" >/dev/null 2>&1
-
-    if [ $? -ne 0 ]; then
-        echo "  ! failed to find rename remote configuration file. guest may not start"
-        return 1
-    fi
-}
-
-migrate::__send(){
-    local _stage="$1"
-    local _snap="$2"
-    local _inc="$3"
-    local _root="${VM_DS_ZFS_DATASET}/${_name}" _dest="${_rdataset}/${_rname}" _flags="" _list _fs _type _from _rc
-
-    echo "  * stage ${_stage}: sending ${_root}@${_snap}${_inc:+ (incremental source ${_inc})}"
-    if zfs get -H -r -o value encryption "${_root}" 2>/dev/null | grep -q '^aes-'; then _flags=-w; fi
-    if zfs::external_origins "${_root}"; then
-        # The destination may not have the verified cloud base (or any
-        # other external clone origin). Send independent datasets instead.
-        _list=$(zfs::send_datasets "${_root}") || util::err_inline "unable to enumerate guest datasets"
+migration::send(){
+    local _snap="$1" _inc="$2" _flags="${_send_flags}" _list _fs _type _from _rc _target
+    if [ "${_mode}" != live ] && migration::raw_required; then _flags=-w; fi
+    echo "  * sending ${_root}@${_snap}${_inc:+ from ${_inc}}"
+    zfs snapshot -r "${_root}@${_snap}" || util::err "failed to snapshot guest"
+    if [ "${_mode}" = live ]; then
+        # Independent stream, no unrelated snapshots or external origins.
+        backup::transfer "${_root}@${_snap}" "${_inc:+${_root}@${_inc}}" "${_host}" "${_dest}" "${_flags}" "" -p filesystem live ||
+            util::err "checkpoint transfer failed, source retained"
+    elif zfs::external_origins "${_root}"; then
+        _list=$(zfs::send_datasets "${_root}") || util::err "cannot list guest datasets"
         while IFS="$(printf '\t')" read -r _fs _type; do
-            [ -n "${_fs}" ] || continue
-            _from=""
-            if [ -n "${_inc}" ]; then
-                _from="${_fs}@${_inc##*@}"
-                if [ "${_fs}" = "${_root}" ]; then
-                    case "${_inc}" in *@*) _from="${_inc}" ;; esac
-                elif ! zfs get -H -o value guid "${_from}" >/dev/null 2>&1; then
-                    _from=""
-                fi
-            fi
-            backup::transfer "${_fs}@${_snap}" "${_from}" "${_host}" "${_dest}${_fs#${_root}}" "${_flags}" "" -p "${_type}" migrate || util::err_inline "error detected while sending snapshot"
+            _target="${_dest}${_fs#${_root}}"
+            backup::valid_dataset "${_target}" || util::err "invalid child dataset"
+            _from="${_inc:+${_fs}@${_inc}}"
+            backup::transfer "${_fs}@${_snap}" "${_from}" "${_host}" "${_target}" "${_flags}" "" -p "${_type}" migrate ||
+                util::err "dataset transfer failed"
         done << EOF_DATASETS
 ${_list}
 EOF_DATASETS
     else
         _rc=$?
-        [ "${_rc}" -eq 1 ] || util::err_inline "unable to inspect clone dependencies"
-        backup::transfer "${_root}@${_snap}" "${_inc}" "${_host}" "${_dest}" "${_flags}" "" -R filesystem migrate || util::err_inline "error detected while sending snapshot"
+        [ "${_rc}" -eq 1 ] || util::err "cannot inspect clone dependencies"
+        backup::transfer "${_root}@${_snap}" "${_inc:+${_root}@${_inc}}" "${_host}" "${_dest}" "${_flags}" "" -R filesystem migrate ||
+            util::err "snapshot transfer failed"
     fi
-    echo "  * stage ${_stage}: snapshot sent"
+    migration::verify "${_snap}"
 }
 
-# currently just outputs zfs path or error if datastore isn't zfs
-# in future may also return some data we can use to verify compat, etc
-#
-# @param string _ds the datastore to get details of
-#
-migration::__check_config(){
-    local _ds="$1"
-
-    datastore::get "${_ds}"
-    [ -z "${VM_DS_ZFS}" ] && exit 1
-
-    # output the datastore dataset
-    # sender needs this to do a zfs recv
-    echo "${VM_DS_ZFS_DATASET}"
-}
-
-# see if a guest can be migrated.
-# there are a few guest settings that are likely to
-# cause the guest to break if it's moved to another host
-#
-migration::__check_compat(){
-    local _setting _err _num=0
-
-    # check pass through
-    config::get "_setting" "passthru0"
-    [ -n "${_setting}" ] && _err="pci pass-through enabled"
-
-    # check for custom disks
-    # file/zvol are under guest dataset and should go across ok
-    # custom disks could be anywhere
-    while true; do
-        config::get "_setting" "disk${_num}_type"
-        [ -z "${_setting}" ] && break
-        [ "${_setting}" = "custom" ] && _err="custom disk(s) configured" && break
-        _num=$((_num + 1))
+migration::complete(){
+    local _file
+    for _file in "$1/ram" "$1/ram.kern" "$1/ram.meta"; do
+        [ -f "${_file}" ] && [ ! -L "${_file}" ] && [ -s "${_file}" ] || return 1
     done
+}
 
-    [ -n "${_err}" ] && util::err "migration is not supported for this guest (${_err})"
+migration::claim(){
+    [ "$(migration::phase "$1")" = ready ] &&
+        util::check_bhyve_suspend && migration::complete "$1" &&
+        mv "$1/ready" "$1/consumed"
+}
+
+# A received seed is unmounted, canmount=noauto, with no ready marker.
+# Arm exactly one restore after verifying the final snapshot and mount.
+migration::resume(){
+    local _guest="$1" _dataset="$2" _dir="$3" _snap="$4" _guid="$5"
+    local _tmp="${3}/.vm-migration" _count=0
+    local PROF_START_TIMEOUT=180
+    [ "$(zfs get -H -p -o value guid "${_dataset}@${_snap}")" = "${_guid}" ] &&
+        [ "$(zfs get -H -p -o value "written@${_snap}" "${_dataset}")" = 0 ] &&
+        [ "$(zfs get -H -o value mounted "${_dataset}")" = no ] &&
+        [ "$(zfs get -H -o value canmount "${_dataset}")" = noauto ] &&
+        [ "$(zfs get -H -o value mountpoint "${_dataset}")" = "${_dir}" ] || return 1
+    if (datastore::get_guest "${_guest}") || device::guest_has_vm "${_guest}"; then return 1; fi
+    zfs mount "${_dataset}" && [ "$(migration::phase "${_tmp}")" = complete ] && migration::complete "${_tmp}" &&
+        [ ! -e "${_dir}/${_guest}.save" ] &&
+        util::check_bhyve_suspend || return 1
+    mv "${_tmp}/complete" "${_tmp}/ready" || return 1
+    if ! migration::start "${_guest}"; then
+        if [ -f "${_tmp}/ready" ]; then mv "${_tmp}/ready" "${_tmp}/complete"; fi
+        return 1
+    fi
+    [ -f "${_tmp}/consumed" ] || return 1
+    # IPC starts only after memory, PCI and kernel state are restored.
+    until bhyvectl --vm="${_guest}" --get-vm-pid >/dev/null 2>&1; do
+        [ "${_count}" -lt 120 ] && profile::guest_started "${_guest}" || return 1
+        sleep 1
+        _count=$((_count + 1))
+    done
+    profile::wait_started "${_guest}" &&
+        zfs set canmount=on "${_dataset}" &&
+        rm "${_tmp}/ram" "${_tmp}/ram.kern" "${_tmp}/ram.meta" "${_tmp}/consumed" &&
+        rmdir "${_tmp}"
 }

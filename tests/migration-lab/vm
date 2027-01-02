@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Keep the actual command, guards and migration protocol. Substitute the
+# counter ROM and a small worker for an installed UEFI guest service.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+[ "$1" = migrate ] && [ -f /lab/client.conf ] || exit 1
+cd /lab || exit 1
+for lib in util config cmd help datastore run native slirp device zfs profile jail backup migration core os perf metrics; do
+    . "./lib/vm-$lib"
+done
+VM_HOST_ARCH=amd64 VM_ZFS=1 VM_ZFS_DATASET=pool/guests VM_DATASTORE_LIST=default
+vm_dir=/tmp/vms/guests LIB=/lab
+util::check_bhyve_suspend(){ bhyvectl 2>&1 | grep -q -- --suspend-delta; }
+vm::local_worker_active(){ vm::vmm_exists "$1"; }
+vm::worker_active(){ vm::vmm_exists "$1"; }
+vm::bhyve_pid(){ bhyvectl --vm="$1" --get-vm-pid 2>/dev/null | awk '/vm pid:/ {print $NF}'; }
+core::__start(){
+    dir="${vm_dir}/$1/.vm-migration"
+    migration::claim "$dir" && ! migration::claim "$dir" || return 1
+    daemon -f -o "/tmp/$1.log" /usr/sbin/bhyve -HP -c 1 -m 64M -s 0,hostbridge \
+        -s "2,virtio-blk,${vm_dir}/$1/disk.img" -s 31,lpc -l bootrom,/lab/pit.bin \
+        -r "$dir/ram" "$1" 6>&- 9>&-
+}
+ssh(){ /usr/bin/ssh -F /lab/client.conf "$@"; }
+cmd::parse "$@"

@@ -174,12 +174,13 @@ core::create() (
     local _user_data_file
     local _fast _ds_explicit VM_STORAGE_PRESET="${VM_STORAGE_PRESET:-}"
     local _backend _hostfwd _changes _model _primary_backend _template_file _examples _builtin_template _template_loader
+    local _emulation="" _share="" _disk_changes
     local _guest_path _guest_dataset _created_path="" _created_dataset="" _committed=""
     local _network_config_interface _network_config_ipaddress _network_config_gateway4 \
           _network_config_gateway6 _network_config_nameservers _network_config_searchdomains \
           _network_config_hostname
 
-    while getopts d:t:s:i:c:m:Ck:n:u:FP:b:H: _opt ; do
+    while getopts d:t:s:i:c:m:Ck:n:u:FP:b:H:E:R: _opt ; do
         case $_opt in
             t) _template=${OPTARG} ;;
             s) _size=${OPTARG} ;;
@@ -195,6 +196,9 @@ core::create() (
             P) VM_STORAGE_PRESET=${OPTARG} ;;
             b) _backend=${OPTARG} ;;
             H) _hostfwd=${OPTARG} ;;
+            E) vm::validate_emulation "${OPTARG}" || return 1; _emulation=${OPTARG} ;;
+            R) [ -z "${_share}" ] || util::err "use a template for multiple 9P shares"
+               vm::validate_9p "${OPTARG}" ro || return 1; _share=${OPTARG} ;;
 
             *) help::show "create" 1 ;;
         esac
@@ -234,11 +238,19 @@ core::create() (
     if [ "${_backend}" = slirp ]; then
         config::get "_model" network0_type virtio-net || true
         _changes=$(slirp::settings 0 "${_model:-virtio-net}" "${_hostfwd}") || util::err "invalid SLIRP network options"
+    fi
+    if [ -n "${_emulation}${_share}" ]; then
+        _disk_changes=$(vm::disk_overrides "${_emulation}" "${_share}") || return 1
+        [ -z "${_changes}" ] || _changes="${_changes}"$'\n'
+        _changes="${_changes}${_disk_changes}"
+    fi
+    if [ -n "${_changes}" ]; then
         VM_CONFIG=$(printf '%s\n' "${_changes}" | config::render_settings "${_template_file}" - | config::read -) || return 1
     fi
     config::get "_template_loader" loader "" || true
     vm::loader_supported "${_template_loader}" || return 1
     vm::validate_resources "${_cpu}" "${_memory}" || return 1
+    vm::validate_disks "${_name}" config || return 1
     vm::validate_networks || return 1
     config::get "_primary_backend" network0_backend tap || true
     config::get "_disk" "disk0_name" || true
@@ -248,6 +260,9 @@ core::create() (
 
     # make sure template has a disk before we start creating anything
     [ -z "${_disk}" ] && util::err "template is missing disk0_name specification"
+    if [ "${_disk_dev}" = 9p ] && [ -n "${_img}${_size}" ]; then
+        util::err "a 9P boot directory cannot accept a disk image or size override"
+    fi
 
     # get ssh public key for cloud-init from file
     if [ -n "${_ssh_key_file}" ]; then
@@ -316,7 +331,7 @@ core::create() (
     fi
 
     cp "${_template_file}" "${VM_DS_PATH}/${_name}/${_name}.conf" || util::err "unable to copy template to virtual machine directory"
-    [ -z "${_changes}" ] || config::apply_settings "${VM_DS_PATH}/${_name}/${_name}.conf" "${_changes}" || util::err "unable to configure SLIRP network"
+    [ -z "${_changes}" ] || config::apply_settings "${VM_DS_PATH}/${_name}/${_name}.conf" "${_changes}" || util::err "unable to configure guest hardware"
 
     # generate a uuid
     _uuid=$(uuidgen) || util::err "unable to generate guest UUID"
@@ -348,9 +363,7 @@ core::create() (
                 zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/${_disk}" "${_disk_size}" "1" "${_zfs_opts}"
                 [ $_num -eq 0 ] && [ ! -z "$_img" ] && core::write_img "/dev/zvol/${VM_DS_ZFS_DATASET}/${_name}/${_disk}" "${_img}" "${_disk_dev}" "${_disk_size}"
                 ;;
-            custom)
-                ;;
-            iscsi)
+            custom|iscsi|9p)
                 ;;
             *)
                 if [ "${_num}" -eq 0 ] && [ -n "${VM_CLOUD_BASE}" ]; then

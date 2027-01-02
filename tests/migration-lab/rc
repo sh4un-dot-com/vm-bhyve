@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Only the two guests booted by run.sh have this read-only test root.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+[ "$(sysctl -n kern.vm_guest)" = kvm ] && [ -f /lab/client.conf ] &&
+    mount | grep -q '^/dev/cd0 on / (cd9660, .*read-only)' || exit 1
+echo PAIR-BEGIN
+mount -t tmpfs tmpfs /var && mount -t tmpfs tmpfs /tmp || exit 1
+mkdir -p /var/empty /var/run/bhyve /var/log /var/db /var/tmp
+cd /tmp
+ifconfig lo0 inet 127.0.0.1/8
+case "$(ifconfig vtnet0)" in
+    *52:54:00:32:10:01*) hostname receiver; ip=1 ;;
+    *52:54:00:32:10:02*) hostname sender; ip=2 ;;
+    *) echo "No private test NIC"; halt -p; exit 1 ;;
+esac
+ifconfig vtnet0 inet "192.0.2.$ip/30" up
+truncate -s 768M /tmp/vdev
+zpool create -o cachefile=none -O compression=lz4 -m /tmp/vms pool /tmp/vdev || exit 1
+zfs create pool/guests
+if [ "$ip" = 1 ]; then
+    /usr/sbin/sshd -f /lab/server.conf -E /tmp/sshd.log || cat /tmp/sshd.log
+    echo "Receiver listening"
+    for i in $(jot 210); do
+        [ ! -f /tmp/finish ] || break
+        sleep 1
+    done
+    sleep 1
+    tail -30 /tmp/sshd.log
+    for log in /tmp/guest*.log; do [ ! -f "$log" ] || tail -10 "$log"; done
+else
+    sh /lab/runpair
+    echo PAIR_RC=$?
+    for log in /tmp/guest*.log; do [ ! -f "$log" ] || tail -15 "$log"; done
+    ssh -F /lab/client.conf peer touch /tmp/finish
+fi
+halt -p

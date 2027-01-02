@@ -17,6 +17,7 @@ cd "$(dirname "$0")/.."
 . ./lib/vm-profile
 . ./lib/vm-jail
 . ./lib/vm-backup
+. ./lib/vm-migration
 . ./lib/vm-core
 . ./lib/vm-os
 . ./lib/vm-perf
@@ -68,10 +69,22 @@ if "${LIB}/vm-waitchange" 5 -q </dev/null; then exit 1; else test "$?" -eq 2; fi
     vm_template=linux-workstation
     boot_loader=uefi
     case "${VM_HOST_ARCH}" in arm64|aarch64) vm_template=linux-arm64-large; boot_loader=uboot ;; esac
-    must core::create -t "${vm_template}" -c 8 -m 1G -s 4M plainvm
-    test "$(sysrc -inqf "${vm_dir}/plainvm/plainvm.conf" cpu)" = 8
+    plain_cpus=8
+    if limit=$(util::vcpu_limit) && [ "${limit}" -lt "${plain_cpus}" ]; then plain_cpus="${limit}"; fi
+    must core::create -t "${vm_template}" -c "${plain_cpus}" -m 1G -s 4M plainvm
+    test "$(sysrc -inqf "${vm_dir}/plainvm/plainvm.conf" cpu)" = "${plain_cpus}"
     test "$(sysrc -inqf "${vm_dir}/plainvm/plainvm.conf" cpu_cores)" = auto
     test "$(stat -f %z "${vm_dir}/plainvm/disk0.img")" = 4194304
+    if [ "${VM_HOST_ARCH}" = amd64 ]; then
+        mkdir "${fixture}/share"
+        echo intact > "${fixture}/share/file"
+        must core::create -t linux -s 4M -E nvme -R "work=${fixture}/share" devices
+        conf="${vm_dir}/devices/devices.conf"
+        test "$(sysrc -inqf "${conf}" disk0_type)" = nvme
+        test "$(sysrc -inqf "${conf}" disk1_type)" = virtio-9p
+        test "$(sysrc -inqf "${conf}" disk1_opts)" = ro
+        test "$(cat "${fixture}/share/file")" = intact
+    fi
     cat > "${vm_dir}/.templates/broken.conf" <<EOF
 loader=${boot_loader}
 cpu=1
@@ -111,6 +124,34 @@ printf 'changed\n' > "${vm_dir}/testguest/disk0.img"
 must cmd::parse rollback testguest@base
 test "$(cat "${vm_dir}/testguest/disk0.img")" = base
 
+# Check local snapshot properties and the read-only .zfs view on FreeBSD.
+# A new volume should not affect restoration of an older, complete set.
+zfs create "${pool}/guests/recovery"
+zfs create -s -V 4M "${pool}/guests/recovery/disk1"
+cat > "${vm_dir}/recovery/recovery.conf" << EOF
+loader=uefi
+disk0_name=disk0.img
+disk1_dev=sparse-zvol
+disk1_name=disk1
+EOF
+printf 'before\n' > "${vm_dir}/recovery/disk0.img"
+must cmd::parse snapshot create recovery@before
+printf 'after\n' > "${vm_dir}/recovery/disk0.img"
+zfs create -s -V 4M "${pool}/guests/recovery/later"
+must cmd::parse snapshot verify recovery@before
+must cmd::parse snapshot restore recovery@before restored
+test "$(cat "${vm_dir}/recovery/disk0.img")" = after
+test "$(cat "${vm_dir}/restored/disk0.img")" = before
+test -f "${vm_dir}/restored/restored.conf"
+test "$(zfs get -H -o value origin "${pool}/guests/restored/disk1")" = "${pool}/guests/recovery/disk1@before"
+test "$(zfs get -H -o value userrefs "${pool}/guests/recovery@before")" = 0
+if zfs list -H "${pool}/guests/restored/later" >/dev/null 2>&1; then exit 1; fi
+must cmd::parse snapshot create recovery@incomplete
+zfs destroy "${pool}/guests/recovery/later@incomplete"
+if cmd::parse snapshot restore recovery@incomplete partial >/dev/null 2>&1; then exit 1; fi
+test ! -e "${vm_dir}/partial"
+test "$(zfs get -H -o value userrefs "${pool}/guests/recovery@incomplete")" = 0
+
 # Use genuine zfs send/receive on a second dataset in the disposable pool.
 # A local SSH stand-in removes the need for a listening SSH daemon in CI.
 ssh(){
@@ -124,6 +165,93 @@ printf 'incremental\n' > "${vm_dir}/testguest/disk0.img"
 must cmd::parse snapshot testguest@next
 must cmd::parse backup send -i base testguest@next localhost "${pool}/replicas/testguest"
 test "$(zfs get -H -p -o value guid "${pool}/replicas/testguest@next")" = "$(zfs get -H -p -o value guid "${pool}/guests/testguest@next")"
+
+# Exercise the same unmounted receive and packed RAM file updates that
+# stateful migration uses. No active VMM or network peer is required.
+(
+    source_ds="${pool}/guests/precopy"
+    target_ds="${pool}/replicas/precopy"
+    ram="${vm_dir}/precopy/.vm-migration/ram"
+    must zfs create "${source_ds}"
+    mkdir -m 700 "${ram%/*}"
+    truncate -s 1M "${ram}"
+    must zfs snapshot "${source_ds}@seed"
+    must backup::transfer "${source_ds}@seed" "" localhost "${target_ds}" "" "" -p filesystem live
+    test "$(zfs get -H -o value mounted "${target_ds}")" = no
+    test "$(zfs get -H -o value canmount "${target_ds}")" = noauto
+    printf 'changed' | dd of="${ram}" bs=1 seek=8192 conv=notrunc 2>/dev/null
+    must zfs snapshot "${source_ds}@final"
+    must backup::transfer "${source_ds}@final" "${source_ds}@seed" localhost "${target_ds}" "" "" -p filesystem live
+    test "$(zfs get -H -o value mounted "${target_ds}")" = no
+    test "$(zfs get -H -p -o value written@final "${target_ds}")" = 0
+    test "$(zfs get -H -p -o value guid "${target_ds}@final")" = "$(zfs get -H -p -o value guid "${source_ds}@final")"
+    must zfs mount "${target_ds}"
+    cmp "${ram}" "${fixture}/store/replicas/precopy/.vm-migration/ram"
+)
+
+# Run both halves of the command on separate real ZFS trees. Stand in
+# for the SSH transport and bhyve process, including its one-shot claim.
+if [ "${VM_HOST_ARCH}" = amd64 ] && [ -x /usr/sbin/bhyve ]; then
+(
+    must zfs create "${pool}/guests/mobile"
+    mkdir -p "${fixture}/vmm" "${fixture}/peer/vmm"
+    touch "${fixture}/vmm/mobile"
+    printf '%s\n' loader=uefi disk0_type=virtio-blk disk0_name=disk.img > "${vm_dir}/mobile/mobile.conf"
+    printf 'initial\n' > "${vm_dir}/mobile/disk.img"
+    vm::local_worker_active(){ device::guest_has_vm "$1"; }
+    vm::worker_active(){ vm::local_worker_active "$1"; }
+    vm::bhyve_pid(){ vm::local_worker_active "$1" && echo 555; }
+    util::process_start(){ echo fake-start; }
+    util::check_bhyve_suspend(){ return 0; }
+    bhyvectl(){
+        local file="${2#*=}"
+        case "$2" in
+            '') echo '--suspend-delta=<file>' ;;
+            --check-snapshot|--get-vm-pid) device::guest_has_vm mobile ;;
+            --precopy=*) printf seed > "${file}" ;;
+            --suspend-delta=*)
+                printf delta >> "${file}"
+                printf kernel > "${file}.kern"
+                printf meta > "${file}.meta"
+                printf changed > "${vm_dir}/mobile/disk.img"
+                rm "${fixture}/vmm/mobile" "${vm_dir}/mobile/suspending.lock" ;;
+            *) return 1 ;;
+        esac
+    }
+    core::__start(){
+        local dir="${vm_dir}/mobile/.vm-migration"
+        [ ! -e "${fixture}/vmm/mobile" ] && [ "$(cat "${dir}/ram")" = seeddelta ] &&
+            migration::claim "${dir}" && ! migration::claim "${dir}" &&
+            touch "${VM_TEST_ROOT}/vmm/mobile"
+    }
+    ssh() (
+        [ "$1" != -n ] || { shift; exec </dev/null; }
+        [ "$1" = -- ] && [ "$2" = localhost ] || exit 1
+        shift 2
+        VM_TEST_ROOT="${fixture}/peer"
+        VM_ZFS_DATASET="${pool}/replicas"
+        vm_dir="${fixture}/store/replicas"
+        case "$1" in
+            zfs) "$@" ;;
+            vm) shift; cmd::parse "$@" ;;
+            *) exit 1 ;;
+        esac
+    )
+    must cmd::parse migrate -lp mobile localhost
+    test ! -d "${vm_dir}/mobile/.vm-migration"
+    must cmd::parse migrate -l mobile localhost
+    test -f "${vm_dir}/mobile/.vm-migration/complete"
+    test ! -e "${fixture}/store/replicas/mobile/.vm-migration"
+    test "$(cat "${fixture}/store/replicas/mobile/disk.img")" = changed
+    test -e "${fixture}/peer/vmm/mobile"
+    echo "migration-zfs: ok"
+)
+fi
+
+# Only in an explicitly provisioned disposable nested-virtualization lab.
+if [ -n "${VM_MIGRATION_TEST_ROM:-}" ]; then
+    ( . ./tests/freebsd-migration-counter.inc )
+fi
 
 must cmd::parse snapshot testguest@auto-20200101
 must cmd::parse snapshot testguest@auto-20200102

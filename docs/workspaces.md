@@ -87,6 +87,15 @@ Use `vm device check gamebox` for direct-start preflight. If hardware is current
 
 Optional `passthruN_options` contains bhyve passthrough options such as a guest-visible ROM path. To control an unusual PCI layout, `passthruN` supports a suffix specifying a guest PCI address, for example `1/0/0=6:0`. On amd64, a guest PCI bus can also be specified as `bus:slot:function`. Use valid unique addresses, accounting for other emulated devices. The builder validates the slot range and multi-bus layout. See [config.sample](../sample-templates/config.sample) for detailed settings.
 
+For an experimental amd64 pin interrupt trial with matching Adamantium
+`vmm.ko`, `libvmmapi` and `bhyve` builds, add `passthru0_options="intx=on"`.
+If options already exist, append `,intx=on` to that function's list.
+Use a PCIe function with a host interrupt pin and a guest with a
+level-triggered I/O APIC. Check `dev.ppt.N.intx_interrupts` and
+`dev.ppt.N.intx_rearms` with `sysctl` on the host during the workload.
+Replace `N` with the assigned PPT unit. Guest MSI or MSI-X takes
+precedence. Keep the option off outside the lab pending GPU testing.
+
 ### Reset and rebind policy
 
 `passthru_reset="yes"` enables device reset before guest start and reboot only when the BSF has a matching affirmative entry in `$vm_dir/.config/pci-quirks.conf`. Keep reset disabled until you have established reliable behavior for the specific card across reboots and stop/start cycles.

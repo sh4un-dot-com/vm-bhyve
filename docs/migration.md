@@ -1,0 +1,234 @@
+# Moving a guest between ZFS hosts
+
+[Storage and recovery](storage.md) · [Guest configuration](guests.md) · [Command reference](../vm.8)
+
+Use the same version of vm-bhyve on two prepared hosts. The examples move
+`devbox` to the `fast` datastore on `node2`. Run the commands on the
+source as an administrator. The SSH account needs the vm-bhyve and ZFS
+commands in its noninteractive path and permission to use them. Test
+noninteractive access before scheduling downtime.
+
+| Goal | Command | What happens to a running guest |
+| --- | --- | --- |
+| Check a restart migration | `vm migrate -p -d fast devbox admin@node2` | Keeps running |
+| Transfer for inspection | `vm migrate -n -d fast devbox admin@node2` | Shuts down before the last send. Both copies stay off |
+| Reduce the last disk delta | `vm migrate -t -d fast devbox admin@node2` | Runs through two sends, then shuts down and boots on node2 |
+| Check stateful transfer | `vm migrate -lp -d fast devbox admin@node2` | Checks the running device set and both builds |
+| Test stateful transfer | `vm migrate -l -d fast devbox admin@node2` | Runs during RAM and disk pre-copy, pauses for the final comparison and resumes from the checkpoint |
+
+## Before the first transfer
+
+1. Keep an independent, tested backup. Reserve the guest name on the
+   destination and disable competing orchestration, autostart and
+   application failover. Avoid configuration changes until verification.
+2. Match switches, VLANs, MAC policy, firmware, storage layout and
+   resource limits. Check free space on both pools. A preflight checks
+   the CLI protocol, architecture and destination name. It cannot
+   guarantee capacity, network reachability from the guest or successful
+   application startup.
+3. Detach host PCI, USB and input assignments, external disks and 9P
+   shares before starting a guest intended for migration. Review custom
+   options and scripts. Keep host files backed up separately.
+4. Run the corresponding `-p` check. A nonzero status stops the plan.
+   No snapshot, shutdown or transfer is requested during the check.
+   The actual transfer holds the source lifecycle lock. Other lifecycle
+   operations can report a busy host until it finishes.
+
+## Reduce transfer overhead
+
+Use the same flags for the preview and the move. These examples use
+restart migration. Add `-l` to both commands for a compatible live guest.
+
+```sh
+vm migrate -MCp -d fast devbox admin@node2
+vm migrate -MC -d fast devbox admin@node2
+```
+
+* `-M` opens one [OpenSSH master](https://man.openbsd.org/ssh_config#ControlMaster)
+  for the command. The preflight, ZFS streams, verification and remote
+  start can share the authenticated connection. A private socket directory
+  separates each run from other sessions. The master has a ten-minute
+  idle timeout. The sender requests shutdown and removes the socket on
+  exit. A lost master stops the operation. Verify host keys as usual.
+  A later command, including the move after a preview, opens its own
+  connection.
+* `-C` requests [compressed ZFS sends](https://openzfs.github.io/openzfs-docs/man/master/8/zfs-send.8.html).
+  This preserves blocks already compressed on disk. The sender checks
+  both pools for LZ4 and Zstandard support and reports a fallback if
+  either is unavailable. Allow `zpool get` on both hosts for this check.
+  A single migration can also use large blocks if both pools support
+  them. Separate stages and manual incremental bases omit that flag.
+  Encrypted restart transfers keep using raw streams.
+
+Connection reuse helps most when SSH setup takes a large fraction of
+the transfer time. Compression saves little on incompressible data.
+Both options preserve the normal snapshot GUID checks. If the link drops
+during a handoff, follow the interrupted transfer procedure below.
+The [two-host lab](../tests/migration-lab/README.md) compares the four
+flag combinations using real SSH, ZFS and a timer-driven bhyve guest.
+
+## Restart migration
+
+For a maintenance window, stage a full send in advance. Keep the target
+offline and unmodified. Substitute the exact snapshot suffix printed by
+the first command for `stage1`.
+
+```sh
+vm migrate -1 -d fast devbox admin@node2
+vm migrate -2 -i stage1 -d fast devbox admin@node2
+```
+
+The sender checks snapshot GUIDs for the guest and descendants. It
+requests a normal shutdown and waits up to 120 seconds for the worker
+and VMM to exit. A failed request, timeout, mismatch, rename failure
+or unconfirmed remote start stops automatic cleanup. If the source
+started out stopped, the destination remains stopped. Use `-n` to
+inspect the target before a manual start.
+
+After a start, verify the expected IP, service health and recent writes.
+Keep the source off. Avoid `-x` during trials. It destroys the original
+guest and its snapshot history immediately after a successful transfer,
+before an operator can check services. Even a confirmed process start
+does not establish application health.
+
+## Experimental RAM pre-copy
+
+Use disposable guests on an isolated network. The first implementation
+requires matched amd64 Adamantium builds with `BHYVE_SNAPSHOT` in the
+kernel, `WITH_BHYVE_SNAPSHOT` for userland and `vm set suspend=yes` on
+both hosts. The preflight compares the kernel version, CPU model and
+bhyve executable digest. Match CPU features and microcode independently.
+Use the same firmware and guest device layout on both hosts.
+
+Start with a running vm-bhyve guest using UEFI, a serial console,
+VirtIO block and a bridged VirtIO NIC. Use regular disk files directly
+in one unencrypted ZFS guest filesystem. Protect the underlying storage
+and SSH connection. Checkpoints include all of RAM and may contain
+private data. Allow space for a full RAM image, changed blocks, disk
+growth and snapshot retention. Leave out passthrough, TPM, graphical
+devices, ballooning, NVMe, host sharing and unsupported device backends.
+Check the running instance directly with `bhyvectl --vm=devbox --check-snapshot`.
+
+1. The sender creates a private `.vm-migration` directory. Its presence
+   blocks another managed start. `--precopy` writes an inconsistent RAM
+   image while the guest runs. The image has the full logical size of
+   guest RAM. Long zero runs can remain sparse. The first ZFS stream
+   arrives unmounted with
+   `canmount=noauto`. Never boot this image.
+2. After verifying the first transfer, `--suspend-delta` stops vCPUs and
+   devices, compares every byte and writes only changed 4 KiB pages.
+   It saves the kernel, CPU and device state alongside RAM. The pause
+   includes the full comparison, final ZFS send and restore. The final
+   send skips the verbose size estimate while the guest is paused. ZFS can
+   transfer larger records than the number of bytes rewritten.
+3. The receiver checks the final GUID and that the filesystem has no
+   subsequent writes. It mounts the dataset and authorizes one restore
+   with `bhyve -r`. The worker consumes the authorization before launch.
+   The receiver waits for the worker, bhyve process and control socket.
+   It then removes the staged files from the active target filesystem.
+   No cold boot is attempted on failure.
+
+The source stays blocked after success. This is a local guard against a
+second managed start. It cannot fence another host, prevent a direct
+bhyve invocation, or provide quorum. Keep the destination under
+exclusive control throughout the transfer. Use only `-d`, `-p`, `-M` and `-C` with
+`-l`. An ordinary restart migration remains available separately.
+
+## Interrupted transfers and retirement
+
+Run these read-only checks on the source. Repeat them on the destination
+if its guest filesystem is already mounted. Leave an unmounted seed
+unmounted. The status command reads local markers and never contacts the peer.
+
+```sh
+vm migrate recover status devbox
+vm list
+pgrep -lf bhyve
+zfs list -t all
+```
+
+| Observation | Operator action |
+| --- | --- |
+| Preflight fails | Correct the listed incompatibility. An old peer returning just a datastore path needs an update |
+| Incomplete pre-copy | Keep the receiver isolated and unmounted. If the original process is still serving traffic and the transfer has ended, use the cancellation procedure below |
+| Suspend requested, no confirmed checkpoint | A lost reply can leave the source paused or stopped. Inspect both hosts, preserve both trees and keep the guard in place |
+| Checkpoint files present | Record the attempt ID, source, destination and final snapshot GUIDs. A complete RAM image alone cannot establish which disks match it. Follow the checkpoint procedure below |
+| Remote resume requested, outcome uncertain | Assume the destination may already be running. Keep the source blocked even if SSH failed |
+| The destination is armed or has claimed the checkpoint | Inspect the destination log, disk writes and service state. Never rearm a consumed checkpoint or replay it over newer disk contents |
+| Destination services and writes are verified | Retire the fenced source under the site's retention policy. Inventory both received migration snapshots with `zfs list -t snapshot`. They retain RAM even after active files have been removed |
+
+### Cancel a failed pre-copy
+
+Only run the exact command suggested by `status` for the current attempt.
+For example, if the reported attempt ID is `20270101123456-1234`, run
+
+```sh
+vm migrate recover cancel-seed devbox 20270101123456-1234
+vm migrate recover status devbox
+```
+
+Cancellation checks the guest and lifecycle locks, source host, dataset
+GUID, original bhyve PID and process start time. It refuses a suspend
+attempt, a changed writer, unexpected files or symbolic links. It removes
+only the incomplete local RAM file and its seed marker. The existing
+guest continues running. Review retained snapshots and the isolated
+destination separately before retrying against an empty target.
+
+### Preserve a completed checkpoint
+
+Keep both trees and identify the last writer before any recovery. For a
+failed final send, compare the named final snapshot on each host using
+the actual dataset and attempt ID. The final snapshot may be absent
+if that send failed early.
+
+```sh
+zfs get -Hp -o name,value guid pool/vms/devbox@20270101123456-1234-s2
+zfs get -Hp -o name,value written@20270101123456-1234-s2 pool/vms/devbox
+```
+
+Matching GUIDs establish a shared snapshot. Later metadata changes,
+including the local handoff record, can increase the written count.
+Neither check proves that the peer stayed offline. If the destination
+has resumed, keep it as the sole writer and verify guest services.
+If the outcome is uncertain, isolate both hosts from shared storage and
+guest networks before investigating. When neither copy can be trusted,
+restore an independent verified backup on an isolated host. The recovery
+commands deliberately offer no local checkpoint replay or automatic failover.
+
+Do not remove a migration guard just to boot a stopped copy. Never run
+both copies with the same guest identity. The [Adamantium lab guide](https://github.com/AkitaLabsInc/Adamantium/blob/main/docs/VIRTUALIZATION.md)
+covers continuity measurements and hardware qualification.
+
+## Test checkpoint continuity on a disposable host
+
+The optional [counter test](../tests/freebsd-migration-counter.inc) boots
+a real 64 MiB bhyve guest with an 8 MiB VirtIO disk. Run it as root only
+in an isolated amd64 FreeBSD lab with working hardware virtualization or
+nested virtualization, a loaded snapshot-capable `vmm.ko`, and matching
+`bhyve`, `bhyvectl` and `libvmmapi`. Follow the
+[native test prerequisites](development.md) first.
+
+Start in the vm-bhyve checkout. The example assumes the matching
+Adamantium FreeBSD source tree is at `/usr/src`. Build the 65,536-byte
+counter firmware in a temporary directory and opt in for one test run.
+
+```sh
+lab=$(mktemp -d)
+cp /usr/src/tools/regression/vmm/snapshot-precopy/counter.S "$lab/"
+(
+    cd "$lab" || exit 1
+    cc -c counter.S -o counter.o
+    objcopy -O binary -j .text counter.o counter.bin
+)
+VM_MIGRATION_TEST_ROM="$lab/counter.bin" make test-freebsd
+```
+
+The fixture runs `vm migrate -lp` and `vm migrate -l` against two datasets
+in the test pool. Local function calls stand in for SSH and the service
+workers. The test uses real ZFS send/receive and bhyve suspend/restore.
+The firmware publishes an incrementing register at guest physical address
+`0x8000`. Check that the reported values increase from the received seed
+to the suspended source and again in a fresh RAM copy after resume.
+Success prints `migration-counter: ok`. The test checks the disk contents
+and guest execution continuity on one host. Evaluate network transport,
+cross-host CPU compatibility and application recovery separately.

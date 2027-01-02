@@ -237,7 +237,9 @@ ahci_device_limit="8"
 # This specifies the emulation type for disk0. Please note that each disk requires
 # at least a type and name.
 #
-# Valid Options: virtio-blk,ahci-hd,ahci-cd,nvme
+# Valid Options: virtio-blk,ahci-hd,ahci-cd,nvme,virtio-9p
+# For a virtual NVMe controller use disk0_type="nvme" with an ordinary
+# image or zvol. Leave disk0_queues and disk0_io_threads unset.
 #
 disk0_type="virtio-blk"
 
@@ -295,6 +297,15 @@ disk0_opts=""
 # its configuration file.
 #
 disk0_size="50G"
+
+# Read-only host directory share. Use the next free disk index.
+# The guest mounts the tag "work" with its VirtIO 9P client.
+# Only share a dedicated directory whose contents may be read by this guest.
+# Without "ro" bhyve permits writes subject to host permissions.
+# disk1_type="virtio-9p"
+# disk1_dev="9p"
+# disk1_name="work=/srv/guest-files"
+# disk1_opts="ro"
 
 # network0_type
 # This specifies the emulation type to use for the first network interface.

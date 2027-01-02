@@ -311,6 +311,8 @@ Options:
     -P <preset>     ZFS latency or throughput settings for new storage
     -t <template>   Template
     -s <size>       Disk size (e.g., 20G, 1T)
+    -E <model>      Managed disk0 emulation (nvme, virtio-blk, ahci-hd)
+    -R <tag=/dir>   Export one existing host directory read-only via 9P
     -c <number>     Guest vCPUs (see vm limits for the host ceiling)
     -m <size>       Size of guest physical memory (e.g., 256M, 16G, 1T)
     -b slirp        Override the primary NIC with SLIRP NAT (FreeBSD 15.1+)
@@ -327,6 +329,7 @@ Use either -d or -F. Choose -k or -u for cloud-init user data.
 Examples:
     vm create -t linux linux1
     vm create -t linux -s 40G -c 4 -m 16G linux2
+    vm create -t debian -E nvme -R work=/srv/guest-files buildbox
     vm create -t linux -c 4 -i example.qcow2 -C -k /path/to/key.pub linux3
     vm create -m 4G freebsd1
     vm create -t linux-workstation -c 16 -m 32G -s 256G devbox
@@ -404,8 +407,14 @@ Options:
 _hs_migrate="
 Usage:
     vm migrate [option(s)] <name> <host-migrate-to>
+    vm migrate recover status <name>
+    vm migrate recover cancel-seed <name> <attempt-id>
 
 Options:
+    -p              Check source and destination without transferring
+    -l              Experimental amd64 RAM pre-copy and resume (-p, -d, -C, -M)
+    -M              Reuse a private OpenSSH connection for this migration
+    -C              Send compressed ZFS blocks when both pools support them
     -n              Leave the remote guest stopped
     -r <name>       Rename the guest on the remote host
     -d <datastore>  Remote guest datastore
@@ -415,8 +424,13 @@ Options:
     -x              Destroy the local guest on completion
     -i <snapshot>   Specify a snapshot for second-stage migration
 
-By default a previously running source guest is started on the remote
-host after migration. Review the destination and source before using -x.
+Default migration shuts down a running source and restarts it remotely.
+Both hosts need the updated vm-bhyve. Use -p before transferring.
+The experimental -l mode leaves a blocked source containing sensitive
+guest RAM. See docs/migration.md for requirements and recovery steps.
+Status reads local migration markers. Only cancel a failed pre-copy while
+the original source is still running. Cancellation removes its incomplete
+local RAM seed and marker. It never starts a guest or changes the peer.
 "
 
 #------------------------------------------------------------------------------
@@ -556,6 +570,8 @@ Usage:
     vm snapshot [-f] <name[@snapshot]>
     vm snapshot create [-f] <name[@snapshot]>
     vm snapshot list [-T | -J] [guest]
+    vm snapshot verify <guest@snapshot>
+    vm snapshot restore <guest@snapshot> <new-name>
     vm snapshot delete <guest@snapshot>
     vm snapshot policy <guest> <keep>
     vm snapshot auto <guest>
@@ -563,6 +579,10 @@ Usage:
 
 Options:
     -f      Forcibly take a snapshot of running guest
+
+Verify checks a local stopped snapshot's dataset membership and disks.
+Restore repeats these checks and creates a stopped linked clone under
+a new name. Forced and older unmarked snapshots cannot be verified.
 
 Automatic snapshots require a stopped guest and use the auto- prefix.
 The policy accepts 1-1000 (default 7). Retention previews the deletion
@@ -595,9 +615,11 @@ Usage:
     vm os show <name>
     vm os fetch <name>
     vm os install [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore> | -F]
+                  [-E <model>] [-R <tag=/dir>]
                   [-P latency|throughput] [-b slirp [-H <rules>]]
                   [-k <public-key>] [-L] [-n <netconfig>] [-N] <name> [guest]
     vm os deploy [-c <cpu>] [-m <memory>] [-s <disk>] [-d <datastore> | -F]
+                 [-E <model>] [-R <tag=/dir>]
                  [-P latency|throughput] [-L] [-n <netconfig>] [-N]
                  [-b slirp [-H <rules>]]
                  -k <public-key> <name> <guest>
@@ -617,7 +639,10 @@ deploy    deploy a verified Linux or FreeBSD cloud image; -N leaves it stopped
           Run vm limits to discover the host's vCPU ceiling and SLIRP support.
 menu      the same choices in bsddialog or dialog
 
-Resource and backend overrides apply to new installer guests. An explicit
+Use -E to select nvme, virtio-blk or ahci-hd for the managed boot disk.
+Use -R to export a host directory over 9P read-only. SteamOS recovery
+requires its stock disk layout. Use virtio-blk for arm64 boot disks.
+Hardware overrides apply to new installer guests. An explicit
 disk entry also accepts the cloud options (-k, -n, -L and -N).
 Use deploy with short names debian, ubuntu or freebsd to select a
 compatible cloud disk for amd64 or arm64. Use an OpenSSH public key.

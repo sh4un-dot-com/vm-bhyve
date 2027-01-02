@@ -381,7 +381,7 @@ perf::template_bytes() (
         config::get "_dev" "disk${_num}_dev" file || true
         config::get "_size" "disk${_num}_size" 20G || true
         if [ "${_num}" -eq 0 ] && [ -n "${_override}" ]; then _size="${_override}"; fi
-        case "${_dev}" in custom|iscsi) ;; *)
+        case "${_dev}" in custom|iscsi|9p) ;; *)
             _bytes=$(perf::size_bytes "${_size}") || return 1
             _total=$((_total+_bytes)) ;;
         esac

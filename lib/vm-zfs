@@ -126,6 +126,15 @@ zfs::__format_options(){
     setvar "${_val}" ""
 }
 
+# A stateful migration fences the guest while its RAM image is in flight.
+# Never turn that state into a reusable stopped guest or roll the fence away.
+zfs::check_migration(){
+    local _state="$1/.vm-migration"
+    if [ -e "${_state}" ] || [ -L "${_state}" ]; then
+        util::err "cannot use guest storage containing pending migration state: ${_state}"
+    fi
+}
+
 # 'vm snapshot'
 # create a snapshot of a guest
 # specify the snapshot name in zfs format guest@snap
@@ -135,11 +144,12 @@ zfs::__format_options(){
 # @param string _name the name of the guest to snapshot
 #
 zfs::snapshot(){
-    local _name _snap _target
+    local _name _snap _target _root _members _recovery=forced
     local OPTIND=1 VM_OPT_FORCE="" VM_OPT_FOREGROUND="" VM_OPT_INTERACTIVE="" VM_OPT_TMUX="" VM_OPT_VERBOSE=""
 
     cmd::parse_args "$@"
     shift $?
+    [ "$#" -eq 1 ] || help::show snapshot 1
     _name="$1"
     _target="${_name}"
 
@@ -162,12 +172,30 @@ zfs::snapshot(){
         util::err "guest ${_name} is locked by another host"
     fi
 
-    if ! vm::confirm_stopped "${_name}" >/dev/null; then
-        [ -z "${VM_OPT_FORCE}" ] && util::err "${_name} must be powered off first (use -f to override)"
+    _root="${VM_DS_ZFS_DATASET}/${_name}"
+    if [ -z "${VM_OPT_FORCE}" ]; then
+        zfs::check_migration "${VM_DS_PATH}/${_name}"
+        vm::confirm_stopped "${_name}" >/dev/null || util::err "${_name} must be powered off first (use -f to override)"
+        vm::has_saved_state "${_name}" && util::err "resume and shut down the suspended guest before taking a stopped snapshot"
+        _members=$(zfs list -H -r -t filesystem,volume -o name "${_root}") || return 1
+        _recovery=$(zfs::snapshot_manifest "${_members}") || return 1
     fi
 
-    zfs snapshot -r "${VM_DS_ZFS_DATASET}/${_name}@${_snap}"
+    zfs snapshot -r -o "org.vm-bhyve:recovery=${_recovery}" "${_root}@${_snap}"
     [ $? -eq 0 ] || util::err "failed to create recursive snapshot of virtual machine"
+}
+
+# Fingerprint the set of dataset names at capture time. Looking at the
+# current tree alone would miss a destroyed volume and require every new
+# volume added since capture. This is a consistency check, not a data hash.
+zfs::snapshot_manifest(){
+    local _sorted _sum
+    [ -n "$1" ] || return 1
+    _sorted=$(printf '%s\n' "$1" | LC_ALL=C sort) || return 1
+    _sum=$(printf '%s\n' "${_sorted}" | cksum) || return 1
+    set -- ${_sum}
+    [ "$#" -eq 2 ] || return 1
+    printf 'stopped-v1-%s-%s\n' "$1" "$2"
 }
 
 # try to remove a snapshot
@@ -314,9 +342,98 @@ zfs::snapshot_auto(){
     zfs::snapshot_retain -f "${_guest}" "${_keep}"
 }
 
+# Inspect the captured configuration, which may differ from the current
+# one. Only directly backed guest files and guest zvols are recoverable.
+zfs::snapshot_disks(){
+    local _guest="$1" _snap="$2" _members="$3" _path _keys _key _disk _dev _volume
+    local VM_CONFIG
+    _path="${VM_DS_PATH}/${_guest}/.zfs/snapshot/${_snap}"
+    zfs::check_migration "${_path}"
+    [ -f "${_path}/${_guest}.conf" ] && [ ! -L "${_path}/${_guest}.conf" ] ||
+        util::err "cannot read the guest configuration in ${_path}"
+    [ ! -e "${_path}/run.lock" ] && [ ! -e "${_path}/${_guest}.save" ] ||
+        util::err "snapshot contains a guest lock or saved execution state"
+    config::load "${_path}/${_guest}.conf"
+    _keys=$(printf '%s\n' "${VM_CONFIG}" | awk -F= '/^disk[0-9]+_name=/ {print $1}')
+    [ -n "${_keys}" ] || util::err "snapshot has no configured guest disks"
+    for _key in ${_keys}; do
+        config::get "_disk" "${_key}" || return 1
+        config::get "_dev" "${_key%_name}_dev" file || true
+        case "${_dev}" in
+            file|""|zvol|sparse-zvol) ;;
+            *) util::err "${_key} uses ${_dev} backing outside the supported guest storage" ;;
+        esac
+        case "${_disk}" in ""|.|..|*/*) util::err "expected a direct guest disk name in ${_key}" ;; esac
+        case "${_dev}" in
+            zvol|sparse-zvol)
+                _volume="${VM_DS_ZFS_DATASET}/${_guest}/${_disk}"
+                printf '%s\n' "${_members}" | grep -Fxq "${_volume}" &&
+                    [ "$(zfs get -H -o value type "${_volume}")" = volume ] ||
+                    util::err "snapshot is missing the guest volume ${_disk}" ;;
+            *)
+                [ ! -L "${_path}/${_disk}" ] &&
+                    { [ -f "${_path}/${_disk}" ] || { [ "${_disk}" = seed.iso ] && [ -d "${_path}/.cloud-init" ]; }; } ||
+                    util::err "snapshot is missing a regular guest file for ${_key}" ;;
+        esac
+    done
+}
+
+# Select only the named recursive snapshot. Verify a single ZFS transaction
+# across members and the original membership before creating any clone.
+zfs::snapshot_recover() (
+    local _action="$1" _spec="$2" _new="$3" _guest="${2%%@*}" _snap="${2##*@}"
+    local _root _recovery _rows _members _manifest
+    case "${_action}" in
+        verify) [ "$#" -eq 2 ] || help::show snapshot 1 ;;
+        restore) [ "$#" -eq 3 ] && util::check_name "${_new}" || help::show snapshot 1 ;;
+    esac
+    [ "${_spec}" = "${_guest}@${_snap}" ] && util::check_name "${_guest}" && zfs::valid_snapshot "${_snap}" ||
+        util::err "expected guest@snapshot"
+    datastore::get_guest "${_guest}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "guest must be on ZFS"
+    _root="${VM_DS_ZFS_DATASET}/${_guest}"
+    zfs::check_migration "${VM_DS_PATH}/${_guest}"
+    if [ "${_action}" = restore ]; then
+        # FreeBSD sh pops function locals before EXIT. Keep trap inputs
+        # in this subshell so they cannot resolve to a caller's locals.
+        _restore_snapshot="${_root}@${_snap}"
+        _restore_tag="vm-bhyve-restore-$$-$(date +%s)"
+        zfs hold -r "${_restore_tag}" "${_restore_snapshot}" || return 1
+        trap 'zfs release -r "${_restore_tag}" "${_restore_snapshot}" || echo "Could not release ZFS hold ${_restore_tag} on ${_restore_snapshot}" >&2' EXIT
+        trap 'exit 1' HUP INT TERM
+    fi
+    _recovery=$(zfs get -H -s local -o value org.vm-bhyve:recovery "${_root}@${_snap}") || return 1
+    case "${_recovery}" in
+        stopped-v1-*) ;;
+        *) util::err "${_spec} lacks a local stopped snapshot record; use vm snapshot create on a stopped guest" ;;
+    esac
+    _rows=$(zfs list -H -p -r -t snapshot -o name,createtxg "${_root}") || return 1
+    _members=$(printf '%s\n' "${_rows}" | awk -F '\t' -v root="${_root}" -v suffix="@${_snap}" '
+        substr($1,index($1,"@")) == suffix {
+            sub(/@.*/, "", $1)
+            if ($1==root) found=1
+            else if (index($1,root "/")!=1) bad=1
+            if ($2 !~ /^[0-9]+$/ || (txg!="" && txg!="x" $2)) bad=1
+            txg="x" $2
+            print $1
+        }
+        END {exit bad || !found}
+    ') || util::err "${_spec} is missing or spans multiple ZFS transactions"
+    _manifest=$(zfs::snapshot_manifest "${_members}") || return 1
+    [ "${_manifest}" = "${_recovery}" ] || util::err "${_spec} has missing or changed snapshot members"
+    zfs::snapshot_disks "${_guest}" "${_snap}" "${_members}" || return 1
+    if [ "${_action}" = verify ]; then
+        echo "Verified stopped snapshot ${_spec} and its guest disk references"
+    else
+        # A parent filesystem must be cloned before any of its descendants.
+        _members=$(printf '%s\n' "${_members}" | LC_ALL=C sort) || return 1
+        zfs::__clone "${_members}" "${_spec}" "${_new}"
+    fi
+)
+
 zfs::snapshot_dispatch(){
     case "$1" in
         list) shift; zfs::snapshot_list "$@" ;;
+        verify|restore) profile::guard zfs::snapshot_recover "$@" ;;
         delete) shift; [ "$#" -eq 1 ] || help::show snapshot 1; profile::guard zfs::remove_snapshot "$1" ;;
         retain) shift; if [ "$1" = -f ]; then profile::guard zfs::snapshot_retain "$@"; else zfs::snapshot_retain "$@"; fi ;;
         policy) shift; profile::guard zfs::snapshot_policy "$@" ;;
@@ -362,6 +479,8 @@ zfs::rollback(){
     datastore::get_guest "${_name}" || util::err "${_name} does not appear to be an existing virtual machine"
     [ ! "${VM_DS_ZFS}" = "1" ] && util::err "cannot rollback guests on non-zfs datastores"
 
+    zfs::check_migration "${VM_DS_PATH}/${_name}"
+    zfs::check_migration "${VM_DS_PATH}/${_name}/.zfs/snapshot/${_snap}"
     vm::confirm_stopped "${_name}" || exit 1
     vm::has_saved_state "${_name}" && util::err "discard or resume the saved VM state before rollback"
 
@@ -393,10 +512,17 @@ zfs::rollback(){
 # @param string _old the guest to clone
 # @param string _new name of the new guest
 #
-zfs::clone() (
+zfs::clone(){
+    zfs::__clone "" "$@"
+}
+
+# Checked restore supplies the exact captured member set, under a ZFS hold.
+zfs::__clone() (
+    local _verified="$1"
+    shift
     local _old="$1"
     local _name="$2"
-    local _fs _newfs _snap _fs_list _entry _root _target _path _created="" _auto="" _committed=""
+    local _fs _newfs _snap _fs_list _entry _root _target _path
     local _num=0 _uuid _dev _mac _backend _forwarding _cleared=""
 
     # check args and make sure new guest doesn't already exist
@@ -414,21 +540,27 @@ zfs::clone() (
     # make sure old guest exists
     util::check_name "${_old}" && datastore::get_guest "${_old}" || util::err "${_old} does not appear to be an existing virtual machine"
     [ ! "${VM_DS_ZFS}" = "1" ] && util::err "cannot clone guests on non-zfs datastores"
+    zfs::check_migration "${VM_DS_PATH}/${_old}"
     _root="${VM_DS_ZFS_DATASET}/${_old}"
     _target="${VM_DS_ZFS_DATASET}/${_name}"
     _path="${VM_DS_PATH}/${_name}"
     [ ! -e "${_path}" ] && [ ! -L "${_path}" ] || util::err "destination path already exists"
+    vm::confirm_stopped "${_name}" || return 1
     if zfs list -H "${_target}" >/dev/null 2>&1; then util::err "destination dataset already exists"; fi
     _uuid=$(uuidgen) || return 1
-    trap 'if [ -z "${_committed}" ]; then
-        if [ -n "${_created}" ]; then zfs destroy -r "${_target}" || echo "Incomplete clone: ${_target}" >&2; fi
-        if [ -n "${_auto}" ]; then zfs destroy -r "${_root}@${_snap}" >/dev/null 2>&1 || true; fi
+    _clone_created="" _clone_auto="" _clone_committed=""
+    trap 'if [ -z "${_clone_committed}" ]; then
+        if [ -n "${_clone_created}" ]; then zfs destroy -r "${_clone_created}" || echo "Incomplete clone: ${_clone_created}" >&2; fi
+        if [ -n "${_clone_auto}" ]; then zfs destroy -r "${_clone_auto}" >/dev/null 2>&1 || true; fi
     fi' EXIT
     trap 'exit 1' HUP INT TERM
 
     # get list of datasets to copy
-    _fs_list=$(zfs list -rHo name -t filesystem,volume "${_root}")
-    [ $? -eq 0 ] || util::err "unable to list datasets for ${VM_DS_ZFS_DATASET}/${_old}"
+    _fs_list="${_verified}"
+    if [ -z "${_fs_list}" ]; then
+        _fs_list=$(zfs list -rHo name -t filesystem,volume "${_root}") ||
+            util::err "unable to list datasets for ${VM_DS_ZFS_DATASET}/${_old}"
+    fi
 
     # generate a short uuid and create snapshot if no custom snap given
     if [ -z "${_snap}" ]; then
@@ -438,23 +570,34 @@ zfs::clone() (
 
         zfs snapshot -r "${VM_DS_ZFS_DATASET}/${_old}@${_snap}"
         [ $? -eq 0 ] || util::err "failed to create snapshot ${VM_DS_ZFS_DATASET}/${_old}@${_snap}"
-        _auto=1
-    else
-        for _fs in ${_fs_list}; do
+        _clone_auto="${_root}@${_snap}"
+    elif [ -z "${_verified}" ]; then
+        while IFS= read -r _fs; do
             zfs get creation "${_fs}@${_snap}" >/dev/null 2>&1
             [ $? -eq 0 ] || util::err "snapshot ${_fs}@${_snap} doesn't seem to exist"
-        done
+        done << EOF_CLONE_CHECK
+${_fs_list}
+EOF_CLONE_CHECK
     fi
 
     # clone
-    for _fs in ${_fs_list}; do
-        _newfs="${_target}${_fs#${_root}}"
+    while IFS= read -r _fs; do
+        case "${_fs}" in "${_root}"|"${_root}/"*) ;; *) util::err "unexpected clone source ${_fs}" ;; esac
+        _newfs="${_target}${_fs#"${_root}"}"
         zfs clone "${_fs}@${_snap}" "${_newfs}"
         [ $? -eq 0 ] || util::err "error while cloning dataset ${_fs}@${_snap}"
-        _created=1
-    done
+        _clone_created="${_target}"
+    done << EOF_CLONE_MEMBERS
+${_fs_list}
+EOF_CLONE_MEMBERS
 
     # update new guest files
+    zfs::check_migration "${_path}"
+    [ -f "${_path}/${_old}.conf" ] && [ ! -L "${_path}/${_old}.conf" ] &&
+        [ ! -e "${_path}/${_name}.conf" ] && [ ! -L "${_path}/${_name}.conf" ] ||
+        util::err "cannot safely rename the cloned guest configuration"
+    [ ! -L "${_path}/swtpm" ] && [ ! -L "${_path}/.cloud-init" ] && [ ! -L "${_path}/.cloud-init/meta-data" ] ||
+        util::err "cannot update linked runtime paths in a clone"
     mv "${_path}/${_old}.conf" "${_path}/${_name}.conf" || return 1
     config::load "${_path}/${_name}.conf"
     while config::get "_entry" "disk${_num}_name"; do
@@ -482,7 +625,7 @@ zfs::clone() (
         printf 'instance-id: %s\nlocal-hostname: %s\n' "${_uuid}" "${_name}" > "${_path}/.cloud-init/meta-data" || return 1
         rm -f "${_path}/seed.iso" "${_path}/.cloud-init/network-config" || return 1
     fi
-    _committed=1
+    _clone_committed=1
     echo "Created linked clone ${_name} from ${_old}@${_snap}"
     if [ -n "${_cleared}" ]; then echo "Configure unique SLIRP forwarding ports for the clone with vm perf nic -b slirp -H <rules> ${_name} <index> <model>"; fi
 )

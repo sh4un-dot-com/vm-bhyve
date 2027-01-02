@@ -1403,6 +1403,8 @@ os::create_guest(){
         [ -z "${OS_DEPLOY_DATASTORE}" ] || printf 'datastore %s\n' "${OS_DEPLOY_DATASTORE}" >> "${VM_TEST_ROOT}/actions.log"
         [ -z "${OS_DEPLOY_BACKEND}" ] || printf 'backend %s\n' "${OS_DEPLOY_BACKEND}" >> "${VM_TEST_ROOT}/actions.log"
         [ -z "${OS_DEPLOY_HOSTFWD}" ] || printf 'hostfwd %s\n' "${OS_DEPLOY_HOSTFWD}" >> "${VM_TEST_ROOT}/actions.log"
+        [ -z "${OS_DEPLOY_EMULATION}" ] || printf 'emulation %s\n' "${OS_DEPLOY_EMULATION}" >> "${VM_TEST_ROOT}/actions.log"
+        [ -z "${OS_DEPLOY_SHARE}" ] || printf 'share-ro %s\n' "${OS_DEPLOY_SHARE}" >> "${VM_TEST_ROOT}/actions.log"
         mkdir -p "${VM_TEST_ROOT}/guests"
         touch "${VM_TEST_ROOT}/guests/${_guest}"
         return 0
@@ -1421,6 +1423,8 @@ os::create_guest(){
         if [ -z "${_image}" ] && [ -n "${OS_DEPLOY_FAST}" ]; then set -- "$@" -F; fi
         [ -z "${OS_DEPLOY_BACKEND}" ] || set -- "$@" -b "${OS_DEPLOY_BACKEND}"
         [ -z "${OS_DEPLOY_HOSTFWD}" ] || set -- "$@" -H "${OS_DEPLOY_HOSTFWD}"
+        [ -z "${OS_DEPLOY_EMULATION}" ] || set -- "$@" -E "${OS_DEPLOY_EMULATION}"
+        [ -z "${OS_DEPLOY_SHARE}" ] || set -- "$@" -R "${OS_DEPLOY_SHARE}"
         [ -n "${_image}" ] && set -- "$@" -i "${_image}" -C -k "${_key}"
         [ -z "${OS_DEPLOY_NETWORK}" ] || set -- "$@" -n "${OS_DEPLOY_NETWORK}"
         core::create "$@" "${_guest}"
@@ -1588,9 +1592,10 @@ os::provision(){
     local _cpu _memory _disk _net _datastore _size _bytes _detail _existing=""
     local OS_DEPLOY_NETWORK="" OS_DEPLOY_DATASTORE="" OS_DEPLOY_NOSTART="" OS_DEPLOY_LINK="" OS_DEPLOY_FAST=""
     local OS_DEPLOY_BACKEND="" OS_DEPLOY_HOSTFWD="" OS_CREATE_CUSTOMIZED=""
+    local OS_DEPLOY_EMULATION="" OS_DEPLOY_SHARE=""
     local VM_STORAGE_PRESET=""
     local OPTIND=1
-    while getopts c:m:s:d:k:n:NLFP:b:H: _opt; do
+    while getopts c:m:s:d:k:n:NLFP:b:H:E:R: _opt; do
         case "${_opt}" in
             c) _cpu="${OPTARG}" ;;
             m) _memory="${OPTARG}" ;;
@@ -1604,6 +1609,9 @@ os::provision(){
             P) VM_STORAGE_PRESET="${OPTARG}" ;;
             b) OS_DEPLOY_BACKEND="${OPTARG}" ;;
             H) OS_DEPLOY_HOSTFWD="${OPTARG}" ;;
+            E) vm::validate_emulation "${OPTARG}" || return 1; OS_DEPLOY_EMULATION="${OPTARG}" ;;
+            R) [ -z "${OS_DEPLOY_SHARE}" ] || util::err "use a template for multiple 9P shares"
+               vm::validate_9p "${OPTARG}" ro || return 1; OS_DEPLOY_SHARE="${OPTARG}" ;;
             *) help::show "os" 1 ;;
         esac
     done
@@ -1625,8 +1633,12 @@ os::provision(){
     if [ -n "${_cpu}${_memory}${_disk}${_datastore}${OS_DEPLOY_FAST}${VM_STORAGE_PRESET}${OS_DEPLOY_BACKEND}${OS_DEPLOY_HOSTFWD}" ]; then
         OS_CREATE_CUSTOMIZED=1
     fi
+    if [ -n "${OS_DEPLOY_EMULATION}${OS_DEPLOY_SHARE}" ]; then
+        [ "${OS_RESOLVER}" != steamos ] || util::err "SteamOS recovery requires the stock NVMe disk and no shares"
+        OS_CREATE_CUSTOMIZED=1
+    fi
     if [ "${OS_KIND}" = iso ] && os::guest_exists "${_guest}"; then
-        [ -z "${OS_CREATE_CUSTOMIZED}" ] || util::err "resource and network options apply to new guests; choose an unused name"
+        [ -z "${OS_CREATE_CUSTOMIZED}" ] || util::err "hardware overrides apply to new guests; choose an unused name"
         _existing=1
     fi
     OS_CPU="${_cpu:-${OS_CPU}}"
@@ -1721,7 +1733,7 @@ os::install_guest(){
             echo "SteamOS recovery requires a new guest with a blank disk" >&2
             return 1
         fi
-        [ -z "${OS_CREATE_CUSTOMIZED}" ] || util::err "resource and network options apply to new guests; choose an unused name"
+        [ -z "${OS_CREATE_CUSTOMIZED}" ] || util::err "hardware overrides apply to new guests; choose an unused name"
         echo "Guest ${_guest} already exists"
     else
         os::create_guest "${_guest}" || return 1

@@ -365,7 +365,7 @@ VM Management
   edit          Alias to configure
   image         Manage images created from provisioned guests
   console       Open a console to a guest
-  migrate       Transfer a guest from one to another using SSH
+  migrate       Check or transfer a guest between ZFS hosts over SSH
   tags          Manage tags on a guest
   inventory     Generate Ansible inventory from guest addresses and tags
 
@@ -383,7 +383,7 @@ VM Start/Stop Operations
   poweroff      Power off a guest forcibly
 
 Snapshot Operations
-  snapshot      Create, list, delete, and retain ZFS snapshots
+  snapshot      Create, verify, restore, list, delete, and retain ZFS snapshots
   rollback      Roll back a guest to a snapshot
   backup        Replicate full or incremental guest snapshots over SSH
 

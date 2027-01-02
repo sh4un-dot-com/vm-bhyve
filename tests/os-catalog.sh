@@ -489,6 +489,8 @@ mkdir -p "${vm_dir}/.templates"
 echo 'disk1_name="extra.img"' >"${vm_dir}/.templates/steamos.conf"
 if (os::install steamos extra) >/dev/null 2>&1; then fail "exposed extra disk to recovery"; fi
 cp "${VM_EXAMPLES}/steamos.conf" "${vm_dir}/.templates/steamos.conf"
+if (os::install -E ahci-hd steamos alt) >/dev/null 2>&1; then fail "changed SteamOS recovery disk"; fi
+if (os::install -R "data=${vm_dir}" steamos extra) >/dev/null 2>&1; then fail "shared a directory with SteamOS recovery"; fi
 os::install steamos play >"${ROOT}/steam-install"
 grep -q 'install play steamos.img' "${ROOT}/actions.log" || fail "no recovery boot"
 
@@ -539,6 +541,11 @@ grep -q "install demoguest demo.iso" "${ROOT}/actions.log" || fail "demo install
 os::install -c 384 -m 32G -s 128G -b slirp -H 'tcp:127.0.0.1:2222-:22' demo largeguest > "${ROOT}/large.out"
 grep -q 'create -t demo -s 128G -c 384 -m 32G largeguest' "${ROOT}/actions.log" || fail "custom ISO resources lost"
 grep -q '^hostfwd tcp:127.0.0.1:2222-:22$' "${ROOT}/actions.log" || fail "SLIRP rules lost"
+os::install -E nvme -R "demo=${vm_dir}" demo fastguest >"${ROOT}/fast.out"
+grep -Fxq 'emulation nvme' "${ROOT}/actions.log" || fail "ISO emulation lost"
+grep -Fxq "share-ro demo=${vm_dir}" "${ROOT}/actions.log" || fail "ISO share lost"
+if ( os::install -R "demo=${vm_dir}" demo largeguest ) >/dev/null 2>&1; then fail "share accepted for existing guest"; fi
+if ( os::install -E nvme demo largeguest ) >/dev/null 2>&1; then fail "changed existing boot disk"; fi
 if ( os::install -c 513 demo too-large ) >/dev/null 2>&1; then fail "catalog accepted CPUs beyond the host limit"; fi
 if ( os::install -c 4 demo largeguest ) >/dev/null 2>&1; then fail "catalog silently ignored resource changes for existing guest"; fi
 if ( os::install -b slirp -H 'tcp:127.0.0.1:65536-:22' demo invalid-forward ) >/dev/null 2>&1; then fail "catalog accepted invalid forwarding rule"; fi
@@ -617,7 +624,9 @@ fix "${OS_SUM_URL}" << EOF
 ${arm_sha}  ${debian_file}
 EOF
 fix "${OS_ISO_URL%/*}/${debian_file}" < "${ROOT}/demo-body"
-os::deploy -c 4 -m 8G -s 48G -d fast -n 'ip=192.0.2.10/24;gateway4=192.0.2.1' -N -k "${ROOT}/key.pub" debian devbox >"${ROOT}/deploy.out"
+os::deploy -c 4 -m 8G -s 48G -d fast -n 'ip=192.0.2.10/24;gateway4=192.0.2.1' -E ahci-hd -R "data=${vm_dir}" -N -k "${ROOT}/key.pub" debian devbox >"${ROOT}/deploy.out"
+grep -Fxq 'emulation ahci-hd' "${ROOT}/actions.log" || fail "cloud emulation lost"
+grep -Fxq "share-ro data=${vm_dir}" "${ROOT}/actions.log" || fail "cloud share lost"
 grep -q "create -t linux -s 48G -c 4 -m 8G -i .*${debian_file} devbox" "${ROOT}/actions.log" || fail "deployment overrides lost"
 grep -q 'network ip=192.0.2.10/24;gateway4=192.0.2.1' "${ROOT}/actions.log" || fail "network config lost"
 grep -q '^datastore fast$' "${ROOT}/actions.log" || fail "datastore override lost"

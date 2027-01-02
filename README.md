@@ -235,6 +235,7 @@ The manager uses guest IP discovery and SLIRP forwarding endpoints for remote co
 | [Networking](docs/networking.md) | Bridges, VLANs, VALE, SLIRP, MTU, discovery and remote connections |
 | [Workspaces and jails](docs/workspaces.md) | PCI groups, GPU wizard, profile previews, transitions, recovery, jails and GPU compatibility |
 | [Storage and recovery](docs/storage.md) | Datastores, tiers, snapshots, retention, linked clones, NAS replication and migration |
+| [Migration](docs/migration.md) | Preflight, staged restart, experimental RAM pre-copy and interrupted transfers |
 | [Performance and streaming](docs/performance.md) | CPU/NUMA tuning, resource limits, metrics, benchmarks, Sunshine, Moonlight and PipeWire |
 | [Automation](docs/automation.md) | CLI contracts, JSON/TSV, watch streams, inventory, tags, authentication and completion |
 | [Development and validation](docs/development.md) | Architecture, tests, CI, packaging and documentation standards |

@@ -84,7 +84,7 @@ This command requires the Flexible I/O Tester (`fio`) and at least 256 MiB of da
 
 ## ZFS snapshots
 
-A snapshot includes the guest's dataset and descendant volumes. For a clean guest recovery point, shut down the guest and wait for `Stopped` in `vm list`. If a guest is suspended, resume and shut it down or explicitly discard its saved execution state before rollback or cloning from its current state.
+A snapshot includes the guest's dataset and descendant volumes. For a clean guest recovery point, shut down the guest and wait for `Stopped` in `vm list`. If a guest is suspended, resume it and shut it down cleanly first. The default snapshot command refuses guests with saved execution state.
 
 ```sh
 vm stop devbox
@@ -95,6 +95,7 @@ Create and inspect the recovery point after the guest has stopped.
 
 ```sh
 vm snapshot devbox@before-upgrade
+vm snapshot verify devbox@before-upgrade
 vm snapshot list devbox
 vm snapshot list -J
 ```
@@ -109,7 +110,27 @@ The Snapshots page displays snapshot names, creation time, used and referenced s
 
 ### Restore a guest snapshot
 
-Verify the target and current state.
+Use a new name to inspect a recovery point without changing the source guest or deleting later snapshots.
+
+```sh
+vm snapshot verify devbox@before-upgrade
+vm snapshot restore devbox@before-upgrade devtest
+vm info devtest
+```
+
+`verify` reads the captured configuration from `.zfs/snapshot`, checks the configured disk files and ZVOLs, and checks that the captured datasets still exist in a single ZFS transaction. It checks storage references only. Boot and application recovery still need testing.
+
+`restore` repeats those checks under a temporary recursive ZFS hold. It creates a stopped [linked clone](#linked-clones) on the same datastore with a new UUID and virtual MAC addresses. The source snapshot remains necessary while the clone depends on it. A volume added after the snapshot stays with the source. Review network settings, host paths, PCI assignments and guest identities before starting the recovered guest.
+
+Checked recovery requires a local snapshot created by this version of `vm snapshot` without `-f`. The `org.vm-bhyve:recovery` property records the stopped state and a checksum of the dataset names. Older snapshots, manually created ZFS snapshots, received replicas and forced snapshots lack this local stopped record. They remain available to the existing clone and rollback commands subject to their normal checks.
+
+Resolve pending stateful migrations before taking a stopped snapshot, restoring, cloning or rolling back. A snapshot that contains a pending migration cannot be used for checked recovery.
+
+Use direct disk files or ZVOLs under the guest. A missing or renamed snapshot member, a symbolic link in place of a disk, or a custom, iSCSI or 9P backing path prevents checked recovery. Protect external storage separately. The checks cover `diskN_name` and `diskN_dev` in the captured configuration. Review any additional devices supplied through custom bhyve options yourself.
+
+### Roll back the original guest
+
+Verify the target and current state before overwriting the current guest.
 
 ```sh
 vm snapshot list devbox
@@ -125,7 +146,7 @@ vm start devbox
 
 Rollback changes the dataset and associated virtual hardware configuration to the selected recovery point. The guest loses disk and configuration changes after that snapshot. Restoring an earlier snapshot requires `vm rollback -r devbox@before-upgrade`, which removes newer snapshots as required. Review the complete snapshot list before opting into that operation. Holds and linked clones can block it, and vm-bhyve preflights the affected filesystems and volumes.
 
-For safer inspection of an old restore point, create a linked test guest from that snapshot with a separate name and identity. The Plasma Restore action provides the equivalent stopped-state checks and a destructive-action confirmation.
+The Plasma Restore action performs an in-place rollback with stopped-state checks and a destructive-action confirmation. Use the CLI's `vm snapshot restore` to recover to a new guest.
 
 ### Linked clones
 
@@ -282,9 +303,14 @@ vm image provision 7a89771e-7198-4bfa-8e27-767721a17a3f devcopy
 
 Replace the example UUID with the actual UUID from the image listing. Use `-d <datastore>` with provision to choose a different ZFS datastore. These are archival guest images, while cloud bases and linked clones are ZFS-native provisioning resources. Check archived images for external dependencies, especially when the source is itself a clone. Use the backup workflow for self-contained replication of guests with external clone origins.
 
-For moving a guest between prepared FreeBSD/ZFS vm-bhyve hosts, use `vm migrate`. It transfers guest data over SSH using a full snapshot and incremental stages when needed, with a final guest shutdown before a completed migration of an active guest.
+To move a guest between prepared FreeBSD/ZFS hosts, start with the
+[migration playbook](migration.md). The default transfer uses ZFS over
+SSH and shuts down an active guest for the last incremental send.
+Matching Adamantium builds can also test experimental RAM pre-copy
+and resume with `-l`.
 
 ```sh
+vm migrate -p -d fast devbox admin@otherhost
 vm migrate -n -d fast devbox admin@otherhost
 ```
 

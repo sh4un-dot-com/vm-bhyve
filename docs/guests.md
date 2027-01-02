@@ -144,6 +144,8 @@ The provisioning process validates the requested resources and key, verifies the
 | `-c <vCPUs>` | Override the catalog CPU count | install, deploy |
 | `-m <memory>` | Override guest memory | install, deploy |
 | `-s <disk-size>` | Override the first virtual disk size | install, deploy |
+| `-E <model>` | Select `nvme`, `virtio-blk` or `ahci-hd` for the first managed disk | install, deploy |
+| `-R <tag=/directory>` | Attach one read-only VirtIO 9P host share | install, deploy |
 | `-d <datastore>` | Choose a registered guest datastore | install, deploy |
 | `-F` | Select a datastore by configured/detected tier and available capacity | install, deploy |
 | `-P latency\|throughput` | Apply creation-time ZFS preset | install, deploy |
@@ -328,6 +330,39 @@ Stopping requests an ACPI power event and may take time. Confirm `Stopped` in `v
 The serial console uses cu/nmdm by default. Leave cu with ~ followed by Ctrl+D. Tmux access is optional via `vm set console=tmux` with tmux installed. `vm install -f` or `vm start -f` runs a single guest in the foreground, and `-i` provides interactive console access.
 
 Suspend requires compatible bhyve kernel and userland snapshot support. Enable it globally with `vm set suspend=yes` on a compatible host and check the `SUSPEND` capability field in structured guest output. PCI passthrough and other device types can impose additional restrictions.
+
+### NVMe boot disks and read-only host shares
+
+Use `vm desktop features` to check for `nvme` and `virtio-9p` on the host. The following commands use the existing amd64 guest templates. Choose an unused guest name and make sure the guest image includes the driver for its boot controller. For Windows 11, [prepare the ISO and TPM first](#windows-support).
+
+```sh
+vm os install -E nvme windows11 winbox
+vm os deploy -E nvme -k /home/alex/.ssh/id_ed25519.pub freebsd bsddev
+vm os deploy -E nvme -R work=/srv/guest-files -k /home/alex/.ssh/id_ed25519.pub debian buildbox
+```
+
+`-E` changes the virtual controller for the new guest while retaining the template's file or zvol backing. It clears automatic VirtIO queue settings. If the template sets explicit disk options, queues or I/O workers, review them in a separate template before changing controllers. Keep `virtio-blk` for arm64 U-Boot guests. SteamOS recovery uses its fixed single-disk layout and rejects both options.
+
+For `-R`, create a dedicated host directory first. Every file in that tree should be suitable for the guest to read. The directory must exist at launch and cannot resolve to `/`. Use an absolute path containing only ASCII letters, digits and `_./+@:-`. The guest identifies the export by a unique tag of up to 256 ASCII letters, digits, dots, underscores or hyphens.
+
+Inside a Linux guest with [VirtIO 9P support](https://docs.kernel.org/filesystems/9p.html), mount the `work` tag and check the mount flags.
+
+```sh
+sudo mkdir -p /mnt/work
+sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro work /mnt/work
+findmnt /mnt/work
+```
+
+Both options also work with `vm create`. For additional shares in a template or a stopped guest, use the next free disk index, including any cloud-init seed disk in the count.
+
+```ini
+disk1_type="virtio-9p"
+disk1_dev="9p"
+disk1_name="work=/srv/guest-files"
+disk1_opts="ro"
+```
+
+**Keep `disk1_opts="ro"` for read-only access.** An empty or missing options field allows writes subject to host permissions. Back up the shared directory separately. A guest backup cannot recover external files. Check the host path and contents before starting a restored guest on another host.
 
 ### Adding custom disks
 

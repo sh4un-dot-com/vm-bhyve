@@ -28,42 +28,53 @@ backup::lock_guest(){
 backup::transfer() (
     local _source="$1" _base="$2" _host="$3" _destination="$4" _flags="$5" _rate="$6"
     local _mode="${7:--R}" _type="${8:-filesystem}" _migration="$9" _mountopt="-x mountpoint"
-    local _tmp _pid="" _buffer_pid="" _send_rc=0 _recv_rc=0 _buffer_rc=0 _receive
-    _tmp=$(mktemp -d) || return 1
-    trap 'for _child in ${_pid} ${_buffer_pid}; do kill "${_child}" 2>/dev/null || true; wait "${_child}" 2>/dev/null || true; done; rm -rf "${_tmp}"' EXIT
+    # EXIT runs after FreeBSD sh pops locals. Keep the FIFO and child
+    # identities in this subshell, independent of any caller variables.
+    _stream_pid="" _stream_buffer_pid=""
+    local _send_rc=0 _recv_rc=0 _buffer_rc=0 _receive
+    _stream_tmp=$(mktemp -d) || return 1
+    trap 'for _child in ${_stream_pid} ${_stream_buffer_pid}; do kill "${_child}" 2>/dev/null || true; wait "${_child}" 2>/dev/null || true; done; rm -rf "${_stream_tmp}"' EXIT
     trap 'exit 1' HUP INT TERM
-    mkfifo "${_tmp}/stream" || return 1
-    _receive="${_tmp}/stream"
+    mkfifo "${_stream_tmp}/stream" || return 1
+    _receive="${_stream_tmp}/stream"
     if [ -n "${_rate}" ]; then
-        mkfifo "${_tmp}/limited" || return 1
+        mkfifo "${_stream_tmp}/limited" || return 1
         # A small fixed buffer bounds memory pressure on the desktop host.
-        mbuffer -m 8M -r "${_rate}" < "${_tmp}/stream" > "${_tmp}/limited" &
-        _buffer_pid=$!
-        _receive="${_tmp}/limited"
+        mbuffer -m 8M -r "${_rate}" < "${_stream_tmp}/stream" > "${_stream_tmp}/limited" &
+        _stream_buffer_pid=$!
+        _receive="${_stream_tmp}/limited"
     fi
-    if [ -n "${_base}" ]; then
-        zfs send -v "${_mode}" ${_flags} -i "${_base}" "${_source}" > "${_tmp}/stream" &
+    if [ "${_migration}" = live ] && [ -n "${_base}" ]; then
+        # The guest is suspended for this increment. Avoid the extra
+        # send-size estimation pass performed by zfs send -v.
+        zfs send "${_mode}" ${_flags} -i "${_base}" "${_source}" > "${_stream_tmp}/stream" &
+    elif [ -n "${_base}" ]; then
+        zfs send -v "${_mode}" ${_flags} -i "${_base}" "${_source}" > "${_stream_tmp}/stream" &
     else
-        zfs send -v "${_mode}" ${_flags} "${_source}" > "${_tmp}/stream" &
+        zfs send -v "${_mode}" ${_flags} "${_source}" > "${_stream_tmp}/stream" &
     fi
-    _pid=$!
+    _stream_pid=$!
     [ "${_type}" != volume ] || _mountopt=""
-    if [ -n "${_migration}" ]; then
-        ssh -- "${_host}" zfs receive ${_mountopt} "${_destination}" < "${_receive}" || _recv_rc=$?
+    if [ "${_migration}" = live ]; then
+        # A pre-copy is inconsistent until the stopped delta arrives.
+        # Keep it out of guest discovery, including after a host reboot.
+        migration::ssh -- "${_host}" zfs receive -u -x mountpoint -o canmount=noauto "${_destination}" < "${_receive}" || _recv_rc=$?
+    elif [ -n "${_migration}" ]; then
+        migration::ssh -- "${_host}" zfs receive ${_mountopt} "${_destination}" < "${_receive}" || _recv_rc=$?
     else
         ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs receive -u ${_mountopt} -o readonly=on "${_destination}" < "${_receive}" || _recv_rc=$?
     fi
     if [ "${_recv_rc}" -ne 0 ]; then
-        for _child in ${_pid} ${_buffer_pid}; do kill "${_child}" 2>/dev/null || true; done
+        for _child in ${_stream_pid} ${_stream_buffer_pid}; do kill "${_child}" 2>/dev/null || true; done
     fi
     # A failed rate limiter can leave the sender blocked on its pipe.
-    if [ -n "${_buffer_pid}" ]; then
-        wait "${_buffer_pid}" || _buffer_rc=$?
-        _buffer_pid=""
-        [ "${_buffer_rc}" -eq 0 ] || kill "${_pid}" 2>/dev/null || true
+    if [ -n "${_stream_buffer_pid}" ]; then
+        wait "${_stream_buffer_pid}" || _buffer_rc=$?
+        _stream_buffer_pid=""
+        [ "${_buffer_rc}" -eq 0 ] || kill "${_stream_pid}" 2>/dev/null || true
     fi
-    wait "${_pid}" || _send_rc=$?
-    _pid=""
+    wait "${_stream_pid}" || _send_rc=$?
+    _stream_pid=""
     if [ "${_send_rc}" -ne 0 ] || [ "${_recv_rc}" -ne 0 ] || [ "${_buffer_rc}" -ne 0 ]; then
         echo "Replication failed (send=${_send_rc}, receive=${_recv_rc}, limiter=${_buffer_rc}). Local snapshot retained: ${_source}" >&2
         return 1
@@ -82,18 +93,18 @@ backup::independent(){
         _source="${_fs}@${_snap}"
         _target="${_dest}${_fs#${_root}}"
         _guid=$(zfs get -H -p -o value guid "${_source}") || return 1
-        if _remote=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_target}@${_snap}" 2>/dev/null); then
+        if _remote=$(ssh -n -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_target}@${_snap}" 2>/dev/null); then
             [ "${_guid}" = "${_remote}" ] || util::err "destination snapshot GUID differs for ${_target}"
             continue
         fi
         _from=""
         if [ -n "${_base}" ] && _base_guid=$(zfs get -H -p -o value guid "${_fs}@${_base}" 2>/dev/null); then
-            _remote=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_target}@${_base}") || return 1
+            _remote=$(ssh -n -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_target}@${_base}") || return 1
             [ "${_base_guid}" = "${_remote}" ] || util::err "incremental base does not match for ${_target}"
             _from="${_fs}@${_base}"
         fi
         backup::transfer "${_source}" "${_from}" "${_host}" "${_target}" "${_flags}" "${_rate}" -p "${_type}" || return 1
-        _remote=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_target}@${_snap}") || return 1
+        _remote=$(ssh -n -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_target}@${_snap}") || return 1
         [ "${_guid}" = "${_remote}" ] || util::err "snapshot GUID verification failed for ${_target}"
     done << EOF_DATASETS
 ${_list}
@@ -103,19 +114,20 @@ EOF_DATASETS
 
 backup::release_holds(){
     local _held _remaining=""
-    for _held in ${_holds}; do
-        if ! zfs release -r "${_tag}" "${_held}" >/dev/null 2>&1; then
-            echo "check backup hold ${_tag} on ${_held}" >&2
+    for _held in ${_backup_holds}; do
+        if ! zfs release -r "${_backup_tag}" "${_held}" >/dev/null 2>&1; then
+            echo "check backup hold ${_backup_tag} on ${_held}" >&2
             _remaining="${_remaining} ${_held}"
         fi
     done
-    _holds="${_remaining}"
-    [ -z "${_holds}" ]
+    _backup_holds="${_remaining}"
+    [ -z "${_backup_holds}" ]
 }
 
 backup::dispatch() (
     local _action="$1" _opt _base _target _host _destination _guest _snap _dataset _local_guid _remote_guid _flags="" _rate="" _compress=""
-    local _dir _dest_key _tag="" _holds="" _active _external=0 _rc=0
+    _backup_tag="" _backup_holds=""
+    local _dir _dest_key _active _external=0 _rc=0
     local OPTIND=1 VM_OPT_FORCE=""
     [ "$#" -ge 1 ] || help::show backup 1
     shift
@@ -159,14 +171,14 @@ backup::dispatch() (
     else
         zfs get -H -o value creation "${_dataset}@${_snap}" >/dev/null || return 1
     fi
-    _tag="vm-bhyve-backup-$(hostname | tr -cd 'a-zA-Z0-9_.-')-$$-$(date +%s)"
+    _backup_tag="vm-bhyve-backup-$(hostname | tr -cd 'a-zA-Z0-9_.-')-$$-$(date +%s)"
     trap 'backup::release_holds || true' EXIT
     trap 'exit 1' HUP INT TERM
-    _holds="${_dataset}@${_snap}"
-    zfs hold -r "${_tag}" "${_dataset}@${_snap}" || return 1
+    _backup_holds="${_dataset}@${_snap}"
+    zfs hold -r "${_backup_tag}" "${_dataset}@${_snap}" || return 1
     if [ -n "${_base}" ]; then
-        _holds="${_holds} ${_dataset}@${_base}"
-        zfs hold -r "${_tag}" "${_dataset}@${_base}" || return 1
+        _backup_holds="${_backup_holds} ${_dataset}@${_base}"
+        zfs hold -r "${_backup_tag}" "${_dataset}@${_base}" || return 1
     fi
     _local_guid=$(zfs get -H -p -o value guid "${_dataset}@${_snap}") || return 1
     if zfs get -H -r -o value encryption "${_dataset}" 2>/dev/null | grep -q '^aes-'; then _flags=-w
@@ -176,7 +188,7 @@ backup::dispatch() (
     # guests and profiles can proceed during this network transfer.
     exec 9>&-
     if [ -n "${_base}" ]; then
-        _remote_guid=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_destination}@${_base}") || return 1
+        _remote_guid=$(ssh -n -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_destination}@${_base}") || return 1
         [ -n "${_remote_guid}" ] && [ "$(zfs get -H -p -o value guid "${_dataset}@${_base}")" = "${_remote_guid}" ] || util::err "incremental base does not match the remote snapshot"
     fi
     if [ "${_external}" = 1 ]; then
@@ -184,7 +196,7 @@ backup::dispatch() (
     else
         backup::transfer "${_dataset}@${_snap}" "${_base:+${_dataset}@${_base}}" "${_host}" "${_destination}" "${_flags}" "${_rate}" || return 1
     fi
-    _remote_guid=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_destination}@${_snap}") || return 1
+    _remote_guid=$(ssh -n -o BatchMode=yes -o ConnectTimeout=15 -- "${_host}" zfs get -H -p -o value guid "${_destination}@${_snap}") || return 1
     [ -n "${_local_guid}" ] && [ "${_local_guid}" = "${_remote_guid}" ] || util::err "remote backup snapshot GUID verification failed"
     echo "Verified remote snapshot ${_destination}@${_snap}"
     backup::release_holds
