@@ -175,7 +175,58 @@ The source stays blocked after success. This is a local guard against a
 second managed start. It cannot fence another host, prevent a direct
 bhyve invocation, or provide quorum. Keep the destination under
 exclusive control throughout the transfer. Use only `-d`, `-p`, `-M`, `-C`,
-`-D` and `-Z` with `-l`. An ordinary restart migration remains available separately.
+`-D`, `-W` and `-Z` with `-l`. An ordinary restart migration remains available separately.
+
+### Rehearse a RAM restore before pausing
+
+Use `-W` on a matched pair to exercise the receiver's RAM readers before the
+source suspends. The preview checks the receiver protocol. It allocates
+no guest RAM and leaves both datasets alone.
+
+```sh
+vm migrate -lDMCWp devbox admin@node2
+vm migrate -lDMCW devbox admin@node2
+```
+
+The receiver checks the first snapshot GUID, the destination path and
+mount properties, and the attempt recorded in the seed. It mounts that
+snapshot read-only below a private directory in `/var/run/vm-bhyve`.
+It reads the image through bhyve's restore workers into temporary anonymous
+memory. It creates no VM, device or vCPU. The receiver releases that memory,
+unmounts the snapshot and rechecks the dataset before returning the
+snapshot name, GUID and byte count. The sender verifies this receipt and
+checks the source and destination again. With `-D`, the running refresh
+follows the rehearsal so changes made during the extra work can travel
+before suspension.
+
+Budget for guest RAM, 8 MiB of buffers and at least 128 MiB of host
+reserve on the receiver. The rehearsal can warm the ZFS cache, evict
+other data and extend the total transfer. It makes no reservation for
+cutover. The final comparison covers all guest memory and the receiver
+still loads the complete final image. Measure the longest service gap
+with and without this option on the intended hosts.
+
+If the rehearsal fails, the source stays in the seed phase. Inspect
+`vm migrate recover status devbox` and the receiver's mount list before
+cancelling the seed. After a crash, check for a leftover
+`prepare.*/seed` snapshot mount under the runtime directory. Confirm
+the dataset, snapshot name and absence of an active rehearsal before
+unmounting that exact path. Never recursively delete a mountpoint.
+
+### Packets waiting on the source TAP
+
+Set `migration_preserve_rx="yes"` on a disposable guest **before its
+original boot** to test carrying queued packets across the pause. Use
+matching bhyve builds and the same configured MAC on both hosts. The
+manager passes `-o migration.preserve_rx=true` on launch and restore.
+This is independent of early announcement. Both default to off.
+
+Capture is limited to the leading eight unicast frames addressed to a
+ready VirtIO NIC on one raw TAP backend, up to 64 KiB total. It stops
+at a frame for another address. Packets arriving after capture can
+still be lost. The receiver checks each record before releasing the
+guest. The guest can see retransmissions as well as carried packets.
+If restore fails, keep the source blocked and inspect the receiver.
 
 ### Repeated data in a live transfer
 

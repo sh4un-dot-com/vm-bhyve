@@ -412,10 +412,11 @@ Usage:
 
 Options:
     -p              Check source and destination without transferring
-    -l              Experimental amd64 RAM pre-copy and resume (-p, -d, -C, -D, -M, -Z)
+    -l              Experimental amd64 RAM pre-copy and resume (-p, -d, -C, -D, -M, -W, -Z)
     -D              With -l, refresh tracked RAM and send once more before pausing
     -M              Reuse a private OpenSSH connection for this migration
     -C              Send compressed ZFS blocks when both pools support them
+    -W              With -l, rehearse reading the RAM seed on the receiver before pausing
     -Z              With -l, match repeated data within each send using Zstandard (64 MiB window)
     -n              Leave the remote guest stopped
     -r <name>       Rename the guest on the remote host
@@ -571,20 +572,29 @@ _hs_snapshot="
 Usage:
     vm snapshot [-f] <name[@snapshot]>
     vm snapshot create [-f] <name[@snapshot]>
+    vm snapshot create -l [-p] <guest@snapshot>
     vm snapshot list [-T | -J] [guest]
     vm snapshot verify <guest@snapshot>
-    vm snapshot restore <guest@snapshot> <new-name>
+    vm snapshot restore [-d] <guest@snapshot> <new-name>
     vm snapshot delete <guest@snapshot>
     vm snapshot policy <guest> <keep>
     vm snapshot auto <guest>
     vm snapshot retain [-f] <guest> <keep>
 
 Options:
-    -f      Forcibly take a snapshot of running guest
+    -f      Capture disks and configuration while the guest runs
+    -l      Experimental local RAM and disk checkpoint with one source resume
+    -p      Check -l support without suspending the guest or writing a snapshot
+    -d      Copy disks from a live checkpoint into a stopped guest with no NIC
 
-Verify checks a local stopped snapshot's dataset membership and disks.
-Restore repeats these checks and creates a stopped linked clone under
-a new name. Forced and older unmarked snapshots cannot be verified.
+Live capture requires a managed amd64 UEFI guest with regular disk files
+on one unencrypted ZFS filesystem and vm set suspend=yes. The guest pauses
+for the final checkpoint and restarts from RAM. Protect the retained RAM.
+
+Verify checks local stopped snapshots and live checkpoint file sizes.
+Plain restore creates a stopped linked clone from a stopped snapshot.
+Restore -d needs space for independent disk copies on the same datastore.
+Retained live RAM cannot be replayed. Forced snapshots cannot be verified.
 
 Automatic snapshots require a stopped guest and use the auto- prefix.
 The policy accepts 1-1000 (default 7). Retention previews the deletion

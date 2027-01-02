@@ -9,6 +9,11 @@ cd "$(dirname "$0")"
 : "${BUILD:?set BUILD to the matching snapshot-enabled binaries}"
 : "${SRC:?set SRC to the Adamantium source checkout}"
 [ -f "$BASE/boot/cdboot" ] && [ ! -e "$BASE/lab" ] || exit 1
+case "${APP_GAP_LIMIT_MS:-}" in
+    '') ;;
+    0*|*[!0-9]*|??????????*) echo 'APP_GAP_LIMIT_MS must be a positive integer up to 9 digits' >&2; exit 1 ;;
+    *) [ -n "${APP:-}" ] || { echo 'APP_GAP_LIMIT_MS requires APP' >&2; exit 1; } ;;
+esac
 case "${APP_CPUS:-1}" in
     1) ;;
     2) [ -n "${APP:-}" ] || { echo 'APP_CPUS=2 requires APP' >&2; exit 1; } ;;
@@ -18,6 +23,20 @@ case "${APP_EARLY:-0}" in
     0) ;;
     1) [ -n "${APP:-}" ] || { echo 'APP_EARLY requires APP' >&2; exit 1; } ;;
     *) echo 'APP_EARLY must be 0 or 1' >&2; exit 1 ;;
+esac
+case "${APP_RX:-0}" in
+    0) ;;
+    1) [ -n "${APP:-}" ] || { echo 'APP_RX requires APP' >&2; exit 1; } ;;
+    *) echo 'APP_RX must be 0 or 1' >&2; exit 1 ;;
+esac
+case "${APP_WARM:-0}/${APP:-}" in
+    0/*|1/l*) ;;
+    *) echo 'APP_WARM=1 requires a migration APP workload' >&2; exit 1 ;;
+esac
+case "${APP_REUSE:-0}/${APP:-}" in
+    0/*) ;;
+    1/lDMC|1/lDMCZ) [ -x "$BUILD/reuse" ] || { echo 'Missing reuse' >&2; exit 1; } ;;
+    *) echo 'APP_REUSE=1 requires APP=lDMC or APP=lDMCZ' >&2; exit 1 ;;
 esac
 case "${APP_RECORDSIZE:-}" in
     '') ;;
@@ -41,7 +60,7 @@ install -m 555 vm "$d/usr/bin/vm"
 install -m 555 rc "$d/etc/rc"
 case "${APP:-}" in
     '') install -m 555 compare.sh "$d/lab/runpair" ;;
-    l|lM|lMC|lDMC|lMCZ|lDMCZ)
+    local|l|lM|lMC|lDMC|lMCZ|lDMCZ)
         [ "${TRACK:-0}/${PROGRESS:-0}/${DISK:-text}" = 0/0/text ] ||
             { echo 'APP runs separately from the firmware workloads' >&2; exit 1; }
         install -m 555 application.sh "$d/lab/runpair"
@@ -50,11 +69,14 @@ case "${APP:-}" in
         echo "$APP" > "$d/lab/app-mode"
         echo "${APP_CPUS:-1}" > "$d/lab/app-cpus"
         if [ "${APP_EARLY:-0}" = 1 ]; then touch "$d/lab/app-early"; fi
+        if [ "${APP_RX:-0}" = 1 ]; then touch "$d/lab/app-rx"; fi
+        if [ "${APP_WARM:-0}" = 1 ]; then touch "$d/lab/app-warm"; fi
+        if [ "${APP_REUSE:-0}" = 1 ]; then install -m 555 "$BUILD/reuse" "$d/lab/"; fi
         if [ -n "${APP_RECORDSIZE:-}" ]; then
             echo "$APP_RECORDSIZE" > "$d/lab/app-recordsize"
         fi
         ;;
-    *) echo 'APP must be l, lM, lMC, lDMC, lMCZ or lDMCZ' >&2; exit 1 ;;
+    *) echo 'APP must be local, l, lM, lMC, lDMC, lMCZ or lDMCZ' >&2; exit 1 ;;
 esac
 case "${PROGRESS:-0}" in
     0) ;;
@@ -123,8 +145,9 @@ xorriso -as mkisofs -R -uid 0 -gid 0 -V ADAMPAIR -b boot/cdboot \
     -no-emul-boot -o "$work/pair.iso" "$d" >"$work/iso.log" 2>&1 ||
     { tail -10 "$work/iso.log"; exit 1; }
 if ! python3 boot.py "$work" "${RTT_MS:-40}" "${RATE_MBIT:-0}"; then
+    grep -E '^APP (STALL|FAILURE) ' "$work/src.log" || :
     tail -n 70 "$work/src.log" "$work/dst.log"
     for log in "$work"/*.qemu.log; do [ ! -s "$log" ] || tail -n 10 "$log"; done
     exit 1
 fi
-grep -E '^PAIR|^APP (PASS|VERIFY|TCP) |^real [0-9]|RAM bytes|compressed|matching|falling back|reusing' "$work/src.log"
+grep -E '^REUSE |^PAIR|^APP (PASS|VERIFY|TCP|STALL) |^real [0-9]|RAM bytes|compressed|matching|falling back|reusing' "$work/src.log"

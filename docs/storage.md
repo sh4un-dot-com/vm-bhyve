@@ -108,6 +108,39 @@ The Snapshots page displays snapshot names, creation time, used and referenced s
 
 *Illustrative ZFS snapshot history with synthetic guest and storage data.*
 
+### Capture a running guest with memory
+
+The experimental `-l` mode captures RAM, kernel and emulated device state alongside the guest disks. Use `-lp` first to check the guest, datastore and host capabilities without suspending the guest or creating a checkpoint.
+
+```sh
+vm snapshot create -lp devbox@before-test
+vm snapshot create -l devbox@before-test
+vm snapshot verify devbox@before-test
+```
+
+This requires a running vm-bhyve-managed amd64 UEFI guest with regular disk files on one mounted, writable, unencrypted ZFS filesystem. The host needs a snapshot-enabled kernel and bhyve with the pre-copy and suspend-delta extensions, plus `vm set suspend=yes`. The manager checks the actual running devices with `bhyvectl --check-snapshot`. PCI passthrough, USB forwarding, 9P, ZVOLs, external disks and custom bhyve options are excluded. Choose an explicit label outside the `auto-` retention prefix.
+
+The guest runs during RAM pre-copy. It then pauses while bhyve captures the remaining memory and device state, the worker exits, ZFS captures the filesystem and the original guest resumes. Plan for an interruption and ensure the pool can accommodate guest memory plus changed disk blocks. **The retained snapshot contains sensitive RAM.** Restrict access to the dataset and any replicas.
+
+`verify` checks the captured disk references, dataset identity, attempt record and sizes of the RAM, kernel and metadata files. It does not check every byte or boot the image. The source worker can claim its local resume once. The retained memory cannot be replayed. Use `restore -d` to recover just the disks or a stopped snapshot for a linked clone.
+
+If pre-copy fails, use `vm migrate recover status devbox` to inspect the shared checkpoint guard. Only cancel a seed when the command confirms the original guest is still running and offers the exact cancellation command. If ZFS creation fails after a confirmed suspension, vm-bhyve attempts to resume the original guest and reports failure. If suspension or resume is uncertain, preserve `.vm-migration`, inspect `vm list` and the guest log, and keep the original disks isolated. Never remove the guard to force a cold boot.
+
+### Recover disks from a live checkpoint
+
+Use a new guest name to recover a local live checkpoint while the original guest continues to run.
+
+```sh
+vm snapshot restore -d devbox@before-test devrecovery
+vm info devrecovery
+```
+
+The manager holds and verifies the snapshot, then copies the captured disk files into an independent ZFS filesystem on the same datastore. Allow space for a full copy. The original guest, newer writes and retained checkpoint stay intact. The new guest is stopped and has a fresh UUID, a minimal UEFI configuration and no network adapters. It receives the captured CPU count, memory size and disk models. RAM contents, firmware variables, device state, host attachments and custom options stay out of the copy.
+
+This requires consecutively numbered `virtio-blk`, `ahci-hd` or `nvme` disks starting at `disk0`. Use distinct, sector-aligned regular files directly in the guest directory, without links, cloud-init media or disk options. The new files are named `disk0.img`, `disk1.img` and so on. If copying fails, inspect the reported `.vm-recovery-UUID` dataset and the target before retrying. The manager never deletes a dataset during this recovery.
+
+**Treat the copy as a crash-consistent disk image.** A cold boot may need filesystem or database recovery, a boot entry or a recovery key. Disk contents still include the source machine ID, host keys and credentials. Review these before adding any network adapter.
+
 ### Restore a guest snapshot
 
 Use a new name to inspect a recovery point without changing the source guest or deleting later snapshots.
@@ -122,7 +155,7 @@ vm info devtest
 
 `restore` repeats those checks under a temporary recursive ZFS hold. It creates a stopped [linked clone](#linked-clones) on the same datastore with a new UUID and virtual MAC addresses. The source snapshot remains necessary while the clone depends on it. A volume added after the snapshot stays with the source. Review network settings, host paths, PCI assignments and guest identities before starting the recovered guest.
 
-Checked recovery requires a local snapshot created by this version of `vm snapshot` without `-f`. The `org.vm-bhyve:recovery` property records the stopped state and a checksum of the dataset names. Older snapshots, manually created ZFS snapshots, received replicas and forced snapshots lack this local stopped record. They remain available to the existing clone and rollback commands subject to their normal checks.
+Checked clone recovery requires a local snapshot created by this version of `vm snapshot` on a stopped guest. The `org.vm-bhyve:recovery` property records the stopped state and a checksum of the dataset names. Older snapshots, manually created ZFS snapshots, received replicas and forced snapshots lack this local stopped record. They remain available to the existing clone and rollback commands subject to their normal checks.
 
 Resolve pending stateful migrations before taking a stopped snapshot, restoring, cloning or rolling back. A snapshot that contains a pending migration cannot be used for checked recovery.
 

@@ -316,6 +316,9 @@ vm::run(){
 
         # resume if saved vm state found
         set -- ${_opts} # convert _opts to a positional parameter
+        if migration::preserve_rx; then
+            set -- "$@" -o migration.preserve_rx=true
+        fi
         if [ -e "${_migration}" ] || [ -L "${_migration}" ]; then
             # An incoming migration can only resume once. Never boot a
             # new OS against disks captured while its predecessor ran.

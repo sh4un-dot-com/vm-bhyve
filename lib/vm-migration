@@ -47,7 +47,7 @@ migration::run(){
     local OPTIND=1 _opt _config="" _ds=default _start=1 _stage="" _inc="" _triple="" _destroy=""
     local _name _host _rname="" _mode=restart _plan="" _running="" _pid="" _rdataset
     local _root _dest _path _snap1="" _snap2="" _snap3="" _base="" _stamp _info _target=new _conf
-    local _compressed="" _send_flags="" _refresh="" _stream_codec="" _final_guid=""
+    local _compressed="" _send_flags="" _refresh="" _stream_codec="" _final_guid="" _warm=""
 
     if [ "$1" = recover ]; then
         shift
@@ -65,12 +65,13 @@ migration::run(){
         return $?
     fi
 
-    while getopts cCDMZpln12txr:d:i: _opt; do
+    while getopts cCDMWZpln12txr:d:i: _opt; do
         case "$_opt" in
             c) _config=1 ;;
             M) _multiplex=1 ;;
             C) _compressed=1 ;;
             D) _refresh=1 ;;
+            W) _warm=1 ;;
             Z) _stream_codec=zstd ;;
             p) _plan=1 ;;
             l) _mode=live ;;
@@ -88,6 +89,8 @@ migration::run(){
     util::check_name "${_ds}" || util::err "invalid destination datastore"
     [ -z "${_refresh}" ] || { [ "${_mode}" = live ] && [ -z "${_config}" ]; } ||
         util::err "-D requires a live migration with -l"
+    [ -z "${_warm}" ] || { [ "${_mode}" = live ] && [ -z "${_config}" ]; } ||
+        util::err "-W requires a live migration with -l"
     [ -z "${_stream_codec}" ] || { [ "${_mode}" = live ] && [ -z "${_config}" ]; } ||
         util::err "-Z requires a live migration with -l"
     if [ -n "${_config}" ]; then
@@ -106,7 +109,7 @@ migration::run(){
     [ "${_stage}" != 1 ] || [ -z "${_destroy}" ] || util::err "cannot remove the source after stage 1"
     if [ "${_mode}" = live ]; then
         [ -z "${_stage}${_inc}${_triple}${_destroy}" ] && [ "${_name}" = "${_rname}" ] && [ -n "${_start}" ] ||
-            util::err "experimental -l supports only -C, -D, -M, -Z, -p and -d"
+            util::err "experimental -l supports only -C, -D, -M, -W, -Z, -p and -d"
     fi
 
     datastore::get_guest "${_name}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "source guest requires a ZFS datastore"
@@ -164,6 +167,11 @@ migration::remote(){
     [ "${_info}" = "v1|${_stamp}|${_rdataset}" ] || util::err "incompatible peer, architecture or checkpoint platform"
     _dest="${_rdataset}/${_rname}"
     backup::valid_dataset "${_dest}" || util::err "invalid remote migration dataset"
+    if [ -n "${_warm}" ]; then
+        _info=$(migration::ssh -n -- "${_host}" vm migrate -cd "${_ds}" check-prepare "${_rname}") &&
+            [ "${_info}" = prepare-v1 ] || util::err "destination lacks RAM preparation support"
+        echo "  * rehearse RAM restore on the destination while the guest runs"
+    fi
     if [ "${_stream_codec}" = zstd ]; then
         migration::probe_zstd >/dev/null || util::err "local Zstandard long-distance matching is unavailable"
         if _info=$(migration::ssh -n -- "${_host}" vm migrate -cd "${_ds}" check-zstd "${_rname}" final-guid-v1); then
@@ -344,10 +352,22 @@ migration::peer(){
     _dataset="${VM_DS_ZFS_DATASET}/${_guest}"
     _dir="${VM_DS_PATH}/${_guest}"
     backup::valid_dataset "${_dataset}" || util::err "invalid target dataset"
-    if device::guest_has_vm "${_guest}" || vm::local_worker_active "${_guest}"; then
+    # Resume checks both the guest and its worker under the lifecycle lock,
+    # immediately before mounting. Other peer commands need the check here.
+    if [ "${_op}" != resume ] &&
+        { device::guest_has_vm "${_guest}" || vm::local_worker_active "${_guest}"; }; then
         util::err "destination guest is already in use"
     fi
     case "${_op}" in
+        check-prepare)
+            [ "$#" -eq 3 ] && bhyve -o migration.prepare=probe ;;
+        prepare)
+            [ "$#" -eq 5 ] && zfs::valid_snapshot "${_mode}" || return 1
+            case "${_arg}" in ""|*[!0-9]*) return 1 ;; esac
+            case "${_mode}" in
+                *-s1) profile::guard migration::prepare "${_guest}" "${_dataset}" "${_dir}" "${_mode}" "${_arg}" ;;
+                *) return 1 ;;
+            esac ;;
         check-zstd)
             if [ "$#" -eq 3 ]; then
                 migration::probe_zstd
@@ -549,7 +569,7 @@ migration::check_base(){
 # remote launch. Never fall back to a cold boot or force a guest off.
 migration::transfer(){
     local _tmp="${_path}/.vm-migration" _snap _guid _count=0 _id _seed_cmd=--precopy
-    local _final_receipt=""
+    local _final_receipt="" _prepared _bytes
     migration::unchanged
     _id="$(date +%Y%m%d%H%M%S)-$$"
     if [ "${_mode}" = live ]; then
@@ -570,6 +590,19 @@ migration::transfer(){
             echo "  * use -2 -i ${_snap1} to finish"
             return 0
         fi
+    fi
+    # Rehearse the verified seed before -D so writes made during the
+    # rehearsal can travel in the refresh. Recheck the base after either
+    # path, even when the peer returned a valid preparation receipt.
+    if [ -n "${_warm}" ]; then
+        migration::check_base
+        _guid=$(zfs get -H -p -o value guid "${_root}@${_base}") || return 1
+        case "${_guid}" in ""|*[!0-9]*) return 1 ;; esac
+        _bytes=$(stat -f %z "${_tmp}/ram") && [ "${_bytes}" -gt 0 ] &&
+            _prepared=$(migration::ssh -n -- "${_host}" vm migrate -cd "${_ds}" prepare "${_name}" "${_base}" "${_guid}") &&
+            [ "${_prepared}" = "prepare-v1|${_base}|${_guid}|${_bytes}" ] ||
+            util::err "RAM rehearsal failed before suspend. Inspect the receiver and source seed"
+        echo "  * rehearsed ${_bytes} bytes of guest RAM on ${_host}"
     fi
     if [ -n "${_triple}${_refresh}" ]; then
         if [ -n "${_refresh}" ]; then
@@ -716,6 +749,13 @@ migration::early_announce(){
     config::get _early migration_early_announce && [ "${_early}" = yes ]
 }
 
+# The source must start with this setting so its TAP can inspect lengths
+# before entering the sandbox. Use the same setting on the receiver.
+migration::preserve_rx(){
+    local _rx
+    config::get _rx migration_preserve_rx && [ "${_rx}" = yes ]
+}
+
 # Read the dataset properties in one call during cutover. Consume each
 # expected row once, in any order, without splitting the mountpoint.
 migration::resume_properties(){
@@ -739,16 +779,63 @@ EOF_PROPERTIES
     [ -z "${_written}${_mounted}${_canmount}${_mountpoint}" ]
 }
 
-# A received seed is unmounted, canmount=noauto, with no ready marker.
-# Arm exactly one restore after verifying the final snapshot and mount.
-migration::resume(){
+# Check under the lifecycle lock immediately before either receiver mount.
+migration::received(){
     local _guest="$1" _dataset="$2" _dir="$3" _snap="$4" _guid="$5"
-    local _tmp="${3}/.vm-migration" _count=0 _received_guid
-    local PROF_START_TIMEOUT=180
+    local _received_guid
     _received_guid=$(zfs get -H -p -o value guid "${_dataset}@${_snap}") &&
         [ "${_received_guid}" = "${_guid}" ] &&
         migration::resume_properties "${_dataset}" "${_snap}" "${_dir}" || return 1
-    if (datastore::get_guest "${_guest}") || device::guest_has_vm "${_guest}"; then return 1; fi
+    if (datastore::get_guest "${_guest}") || device::guest_has_vm "${_guest}" ||
+        vm::local_worker_active "${_guest}"; then
+        util::err "destination guest is already in use"
+    fi
+}
+
+# Mount only the immutable seed below a private parent. A snapshot root
+# may have permissive mode bits. Never mount the writable guest filesystem
+# or create a VM, an invitation to start, or a second copy of the seed.
+migration::read_seed() (
+    local _dataset="$1" _snap="$2" _base _tmp _bytes _result
+    umask 077
+    # FreeBSD sh unwinds function locals before running the EXIT trap.
+    # Keep these two paths in the subshell until cleanup completes.
+    _base=$(device::rundir) && _warm_parent=$(mktemp -d "${_base}/prepare.XXXXXXXX") || return 1
+    _warm_mount="${_warm_parent}/seed"
+    _tmp="${_warm_mount}/.vm-migration"
+    trap 'rmdir "${_warm_parent}" || exit 1' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir "${_warm_mount}" || return 1
+    trap 'umount "${_warm_mount}" || { rmdir "${_warm_mount}" "${_warm_parent}"; exit 1; }
+          rmdir "${_warm_mount}" "${_warm_parent}" || exit 1' EXIT
+    mount -t zfs -o ro,nosuid,noexec "${_dataset}@${_snap}" "${_warm_mount}" || return 1
+    [ "$(migration::phase "${_tmp}")" = seed ] &&
+        [ "$(device::file_get "${_tmp}/seed" attempt)" = "${_snap%-s1}" ] &&
+        [ "$(device::file_get "${_tmp}/seed" destination)" = "${_dataset}" ] &&
+        [ ! -e "${_tmp}/ram.meta" ] && [ ! -L "${_tmp}/ram.meta" ] &&
+        [ ! -e "${_tmp}/ram.kern" ] && [ ! -L "${_tmp}/ram.kern" ] &&
+        [ -f "${_tmp}/ram" ] && [ ! -L "${_tmp}/ram" ] &&
+        _bytes=$(stat -f %z "${_tmp}/ram") && [ "${_bytes}" -gt 0 ] &&
+        _result=$(bhyve -o "migration.prepare=${_tmp}/ram") &&
+        [ "${_result}" = "PREPARED ${_bytes}" ] || return 1
+    printf '%s\n' "${_bytes}"
+)
+
+migration::prepare(){
+    local _bytes
+    migration::received "$@" &&
+        _bytes=$(migration::read_seed "$2" "$4") &&
+        migration::received "$@" || return 1
+    printf 'prepare-v1|%s|%s|%s\n' "$4" "$5" "${_bytes}"
+}
+
+# A received seed is unmounted, canmount=noauto, with no ready marker.
+# Arm exactly one restore after verifying the final snapshot and mount.
+migration::resume(){
+    local _guest="$1" _dataset="$2" _dir="$3"
+    local _tmp="${3}/.vm-migration" _count=0
+    local PROF_START_TIMEOUT=180
+    migration::received "$@" || return 1
     zfs mount "${_dataset}" && [ "$(migration::phase "${_tmp}")" = complete ] && migration::complete "${_tmp}" &&
         [ ! -e "${_dir}/${_guest}.save" ] &&
         util::check_bhyve_suspend || return 1

@@ -361,6 +361,11 @@
 .Op Fl f
 .Ar name|name@snapshot
 .Nm
+.Cm snapshot create
+.Fl l
+.Op Fl p
+.Ar guest@snapshot
+.Nm
 .Cm snapshot list
 .Op Fl TJ
 .Op Ar guest
@@ -369,6 +374,7 @@
 .Ar guest@snapshot
 .Nm
 .Cm snapshot restore
+.Op Fl d
 .Ar guest@snapshot new-name
 .Nm
 .Cm snapshot delete
@@ -411,7 +417,7 @@
 .Ar name
 .Nm
 .Cm migrate
-.Op Fl CDMZpln12tx
+.Op Fl CDMWZpln12tx
 .Op Fl r Ar name
 .Op Fl i Ar snapshot
 .Op Fl d Ar datastore
@@ -2097,11 +2103,36 @@ By default the guest must be stopped to use this command, although you can
 force a snapshot of a running guest by using the
 .Fl f
 option.
-An active-guest snapshot is a crash-consistent disk and configuration
-checkpoint.
+The
+.Fl f
+option produces a crash-consistent disk and configuration checkpoint.
 Quiesce workloads or stop the guest for a clean application recovery point.
-An unforced snapshot requires a stopped guest without saved execution state.
+The default mode requires a stopped guest without saved execution state.
 It records the dataset membership for checked local recovery.
+.It Cm snapshot create Fl l Op Fl p Ar guest@snapshot
+Capture an experimental local memory and disk checkpoint.
+Use
+.Fl p
+to check compatibility without suspending the guest or creating a snapshot.
+Requires a managed running amd64 UEFI guest, regular disk files in one
+mounted, writable, unencrypted ZFS filesystem, a snapshot-enabled kernel,
+pre-copy and suspend-delta support in bhyve, and
+.Cm vm set suspend=yes .
+PCI passthrough, host shares and external disks are unsupported.
+Choose an explicit label outside the
+.Li auto-
+prefix.
+.Pp
+The guest runs during RAM pre-copy, then suspends for the final memory,
+kernel and device state and the ZFS snapshot.
+The manager attempts one local resume using the original guest identity.
+The snapshot retains sensitive memory.
+Keep the guest fenced if the suspend or resume result is uncertain.
+Do not remove
+.Pa .vm-migration
+or attempt to replay a checkpoint.
+If only pre-copy failed, inspect
+.Cm vm migrate recover status Ar guest .
 .It Cm snapshot list Op Fl TJ Op Ar guest
 List recursive guest restore points, including creation time (Unix seconds),
 space usage and referenced bytes, dependent clones, and holds.
@@ -2111,15 +2142,32 @@ their creation transaction, and the captured guest disk references.
 This requires access to the configuration through
 .Pa .zfs/snapshot
 and supports direct guest files and ZVOLs.
+For a local live checkpoint, check the guest disk references, dataset
+identity, checkpoint marker and sizes of the RAM, kernel and metadata files.
+Verification does not replay memory or check file contents.
 Forced snapshots, external storage and snapshots without the local
 recovery record are ineligible.
 Verification does not test guest boot or application data.
-.It Cm snapshot restore Ar guest@snapshot new-name
-Repeat the verification under a temporary recursive hold and create a
-stopped linked clone of the captured datasets on the same datastore.
+.It Cm snapshot restore Op Fl d Ar guest@snapshot new-name
+For a stopped snapshot, repeat verification under a temporary recursive
+hold and create a stopped linked clone of the captured datasets on the
+same datastore.
 The original guest and newer snapshots are preserved.
 The clone depends on the source snapshots.
 Review networking, guest identities and device assignments before booting.
+.Pp
+For a local live checkpoint, explicitly use
+.Fl d
+to recover only the disk files into a new, stopped guest on the same datastore.
+The independent copy requires space for the disks.
+The guest gets a new UUID, a minimal UEFI configuration and no network
+adapters.
+Only plain file-backed virtio-blk, ahci-hd and NVMe disks are supported.
+The command leaves the original guest and snapshot intact.
+It never restores RAM, device state, host options or firmware variables.
+Expect a cold boot and possible filesystem recovery.
+Change duplicate guest identities and credentials before enabling networking.
+Inspect the reported staging dataset after a failed or interrupted copy.
 .It Cm snapshot delete Ar guest@snapshot
 Delete the named recursive snapshot, subject to ZFS holds and clone
 dependencies.
@@ -2215,7 +2263,7 @@ This command never boots a guest, replays a checkpoint, removes snapshots
 or contacts the peer.
 .It Xo
 .Cm migrate
-.Op Fl CDMZpln12tx
+.Op Fl CDMWZpln12tx
 .Op Fl r Ar name
 .Op Fl i Ar snapshot
 .Op Fl d Ar datastore
@@ -2268,6 +2316,20 @@ Check support with
 Tracking may reduce the final transfer size but can miss device writes.
 The paused memory comparison still covers all guest RAM.
 The receiver retains a third snapshot containing sensitive RAM.
+.It Fl W
+With
+.Fl l ,
+rehearse reading the first RAM image on the receiver while the source runs.
+The receiver temporarily mounts the verified snapshot read-only, loads
+RAM into private scratch memory, releases it and unmounts the snapshot.
+This can warm the ZFS cache and expose memory pressure before cutover.
+Allow guest RAM plus 8 MiB of buffers and at least 128 MiB of host reserve.
+The preview checks protocol support only.
+When combined with
+.Fl D ,
+the rehearsal precedes the running refresh.
+An unsuccessful rehearsal stops migration before suspension.
+The final comparison and full restore still run on every successful migration.
 .It Fl Z
 With
 .Fl l ,

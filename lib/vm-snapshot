@@ -1,0 +1,288 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+# A local checkpoint uses the migration worker's one-shot resume gate. The
+# retained ZFS image has a separate "checkpoint" marker. It must never look
+# like a received migration ("complete") or an invitation to start ("ready").
+snapshot::live() (
+    local OPTIND=1 _opt _live="" _plan="" _name _snap
+    while getopts lp _opt; do
+        case "${_opt}" in
+            l) _live=1 ;;
+            p) _plan=1 ;;
+            *) help::show snapshot 1 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    _name="${1%%@*}"
+    _snap="${1##*@}"
+    [ -n "${_live}" ] && [ "$#" -eq 1 ] && [ "$1" = "${_name}@${_snap}" ] &&
+        util::check_name "${_name}" && zfs::valid_snapshot "${_snap}" || help::show snapshot 1
+    case "${_snap}" in auto-*) util::err "choose a name outside automatic snapshot retention" ;; esac
+    if [ -n "${_plan}" ]; then
+        snapshot::capture
+    else
+        backup::lock_guest "${_name}" || return 1
+        profile::guard snapshot::capture
+    fi
+)
+
+# Require one mounted, writable filesystem at the configured path. Also
+# reject unexpected child datasets and changes of dataset identity.
+snapshot::storage(){
+    local _rows
+    _rows=$(zfs list -H -p -r -t filesystem,volume -o name,mountpoint,mounted,readonly,encryption,guid "${_root}") &&
+        [ "${_rows}" = "$(printf '%s\t%s\tyes\toff\toff\t%s' "${_root}" "${_path}" "${_guid}")" ]
+}
+
+# Bind the local property to this operation and to the sizes of all three
+# files. This checks completeness. Guest memory is not hashed.
+snapshot::record(){
+    local _dir="$1" _dataset="$2" _label="$3" _guid="$4" _file="$1/checkpoint"
+    local _attempt _size _sizes="" _part _extra
+    [ -d "${_dir}" ] && [ ! -L "${_dir}" ] && [ -f "${_file}" ] && [ ! -L "${_file}" ] &&
+        migration::complete "${_dir}" || return 1
+    _extra=$(find "${_dir}" -mindepth 1 -maxdepth 1 ! \( -type f \( -name checkpoint -o -name ram -o -name ram.kern -o -name ram.meta \) \) -print) || return 1
+    [ -z "${_extra}" ] && [ "$(device::file_get "${_file}" dataset)" = "${_dataset}" ] &&
+        [ "$(device::file_get "${_file}" destination)" = "${_dataset}@${_label}" ] &&
+        [ "$(device::file_get "${_file}" guid)" = "${_guid}" ] || return 1
+    _attempt=$(device::file_get "${_file}" attempt) || return 1
+    case "${_attempt}" in ""|*[!0-9-]*) return 1 ;; esac
+    for _part in ram ram.kern ram.meta; do
+        _size=$(stat -f %z "${_dir}/${_part}") || return 1
+        case "${_size}" in ""|0|*[!0-9]*) return 1 ;; esac
+        _sizes="${_sizes}-${_size}"
+    done
+    printf 'live-v1-%s%s\n' "${_attempt}" "${_sizes}"
+}
+
+snapshot::verify_live(){
+    local _guest="$1" _snap="$2" _root="$3" _recovery="$4" _guid _actual _path
+    _path="${VM_DS_PATH}/${_guest}/.zfs/snapshot/${_snap}"
+    _guid=$(zfs get -H -p -o value guid "${_root}") || return 1
+    case "${_guid}" in ""|*[!0-9]*) return 1 ;; esac
+    _actual=$(snapshot::record "${_path}/.vm-migration" "${_root}" "${_snap}" "${_guid}") &&
+        [ "${_actual}" = "${_recovery}" ] || util::err "missing or inconsistent live checkpoint for ${_guest}@${_snap}"
+    zfs::snapshot_disks "${_guest}" "${_snap}" "${_root}" live || return 1
+    echo "Verified live snapshot ${_guest}@${_snap}, guest disks and RAM, kernel and metadata file sizes"
+}
+
+snapshot::capture(){
+    local _mode=live _running=1 _host=localhost _root _path _tmp _dest _guid _pid _id _conf _rows
+    local _record _count=0 _status=0 _disk _key _keys _written
+    datastore::get_guest "${_name}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "guest must be on ZFS"
+    _root="${VM_DS_ZFS_DATASET}/${_name}"
+    _path="${VM_DS_PATH}/${_name}"
+    _tmp="${_path}/.vm-migration"
+    _dest="${_root}@${_snap}"
+    backup::valid_dataset "${_root}" && [ "${#_dest}" -le 255 ] || util::err "invalid ZFS snapshot target"
+    zfs::check_migration "${_path}"
+    for _key in "${_name}.save" suspending.lock stop.request restart; do
+        [ ! -e "${_path}/${_key}" ] && [ ! -L "${_path}/${_key}" ] || util::err "guest has saved state or a pending lifecycle operation"
+    done
+    [ ! -L "${_path}" ] && [ -f "${_path}/${_name}.conf" ] && [ ! -L "${_path}/${_name}.conf" ] &&
+        _conf=$(config::read "${_path}/${_name}.conf") || util::err "cannot read guest configuration"
+    VM_CONFIG="${_conf}"
+    migration::compatible
+    _keys=$(printf '%s\n' "${_conf}" | awk -F= '/^disk[0-9]+_name=/ {print $1}')
+    [ -n "${_keys}" ] || util::err "a live snapshot requires a file-backed disk"
+    for _key in ${_keys}; do
+        config::get _disk "${_key}" && [ -f "${_path}/${_disk}" ] || util::err "missing guest disk in ${_key}"
+    done
+    _guid=$(zfs get -H -p -o value guid "${_root}") || return 1
+    case "${_guid}" in ""|*[!0-9]*) util::err "invalid guest dataset GUID" ;; esac
+    snapshot::storage || util::err "live snapshots require a single mounted, writable, unencrypted guest filesystem"
+    _rows=$(zfs list -H -d 1 -t snapshot -o name "${_root}") || util::err "cannot list guest snapshots"
+    if printf '%s\n' "${_rows}" | grep -Fxq "${_dest}"; then util::err "snapshot already exists"; fi
+    vm::local_worker_active "${_name}" && _pid=$(vm::bhyve_pid "${_name}") || util::err "live snapshots require a running managed guest"
+    case "${_pid}" in ""|0|*[!0-9]*) util::err "cannot identify the running guest" ;; esac
+    migration::platform live >/dev/null && bhyvectl --vm="${_name}" --check-snapshot ||
+        util::err "guest or host does not support live checkpoints"
+    echo "  * ${_dest} will retain sensitive RAM and device state. The guest will pause and resume locally."
+    [ -z "${_plan}" ] || return 0
+
+    _id="$(date +%Y%m%d%H%M%S)-$$"
+    migration::seed_record || util::err "cannot record the local checkpoint attempt"
+    echo "  * copying RAM for ${_name} (attempt ${_id})"
+    bhyvectl --vm="${_name}" --precopy="${_tmp}/ram" ||
+        util::err "RAM pre-copy failed. Inspect vm migrate recover status ${_name}"
+    migration::unchanged
+    snapshot::storage && migration::can_cancel "${_name}" "${_tmp}" &&
+        [ "$(device::file_get "${_tmp}/seed" attempt)" = "${_id}" ] &&
+        [ -s "${_tmp}/ram" ] || util::err "source changed during RAM pre-copy. Inspect vm migrate recover status ${_name}"
+    echo "  * suspending ${_name} to capture disks and final execution state"
+    mv "${_tmp}/seed" "${_tmp}/suspending" &&
+        (set -C; printf '%s\n' "${_id}" > "${_path}/suspending.lock") || return 1
+    bhyvectl --vm="${_name}" --suspend-delta="${_tmp}/ram" ||
+        util::err "suspend outcome uncertain. Preserve ${_tmp} and inspect the guest before proceeding"
+    while device::guest_is_running "${_name}" && [ "${_count}" -lt 1200 ]; do
+        sleep 0.1
+        _count=$((_count + 1))
+    done
+    vm::confirm_stopped "${_name}" && snapshot::storage &&
+        [ "$(config::read "${_path}/${_name}.conf")" = "${_conf}" ] &&
+        [ "$(migration::phase "${_tmp}")" = suspending ] &&
+        [ "$(device::file_get "${_tmp}/suspending" attempt)" = "${_id}" ] &&
+        migration::complete "${_tmp}" || util::err "cannot confirm a complete stopped checkpoint. Preserve ${_tmp}"
+    if [ -e "${_path}/suspending.lock" ]; then
+        [ ! -L "${_path}/suspending.lock" ] && [ "$(cat "${_path}/suspending.lock")" = "${_id}" ] &&
+            rm "${_path}/suspending.lock" || return 1
+    fi
+    mv "${_tmp}/suspending" "${_tmp}/checkpoint" || return 1
+    _record=$(snapshot::record "${_tmp}" "${_root}" "${_snap}" "${_guid}") ||
+        util::err "invalid local checkpoint. Preserve ${_tmp}"
+    if zfs snapshot -o "org.vm-bhyve:recovery=${_record}" "${_dest}"; then
+        # Check before reading any live files, which may update access times.
+        _written=$(zfs get -H -p -o value "written@${_snap}" "${_root}") &&
+            [ "${_written}" = 0 ] || util::err "cannot confirm unchanged guest storage. Preserve ${_tmp}"
+    else
+        echo "ZFS snapshot failed. Attempting to resume the original guest." >&2
+        _status=1
+    fi
+    vm::confirm_stopped "${_name}" && snapshot::storage &&
+        [ "$(snapshot::record "${_tmp}" "${_root}" "${_snap}" "${_guid}")" = "${_record}" ] &&
+        [ "$(config::read "${_path}/${_name}.conf")" = "${_conf}" ] &&
+        ! vm::has_saved_state "${_name}" || util::err "source changed. Preserve ${_tmp}"
+    snapshot::resume || util::err "resume unconfirmed. Inspect ${_tmp} and the guest worker. Never replay the checkpoint."
+    echo "  * resumed ${_name} locally"
+    [ "${_status}" -eq 0 ] || return 1
+    echo "Created live snapshot ${_name}@${_snap}"
+}
+
+# Only the capture invocation may arm a restore. Revoke an unclaimed
+# invitation on failure. A consumed checkpoint must never be rearmed.
+snapshot::resume() (
+    local PROF_START_TIMEOUT=180 _tries=0
+    local VM_OPT_FOREGROUND="" VM_OPT_INTERACTIVE=""
+    _resume_guard="${_tmp}"
+    trap 'if [ -f "${_resume_guard}/ready" ]; then mv "${_resume_guard}/ready" "${_resume_guard}/checkpoint"; fi' EXIT
+    trap 'exit 1' HUP INT TERM
+    mv "${_tmp}/checkpoint" "${_tmp}/ready" || return 1
+    migration::start "${_name}" 6>&- && [ "$(migration::phase "${_tmp}")" = consumed ] || return 1
+    until bhyvectl --vm="${_name}" --get-vm-pid >/dev/null 2>&1; do
+        [ "${_tries}" -lt 120 ] && profile::guest_started "${_name}" || return 1
+        sleep 1
+        _tries=$((_tries + 1))
+    done
+    profile::wait_started "${_name}" && [ "$(migration::phase "${_tmp}")" = consumed ] &&
+        [ "$(device::file_get "${_tmp}/consumed" attempt)" = "${_id}" ] &&
+        migration::complete "${_tmp}" &&
+        rm "${_tmp}/ram" "${_tmp}/ram.kern" "${_tmp}/ram.meta" &&
+        rm "${_tmp}/consumed" && rmdir "${_tmp}"
+)
+
+# Allow only plain, contiguous, directly backed disks. Never copy the source
+# configuration or pass its options to the recovery guest.
+snapshot::disk_plan(){
+    printf '%s\n' "${VM_CONFIG}" | LC_ALL=C awk -F= '
+        /^disk[0-9]+_(name|type|dev|opts)=/ {
+            if (NF != 2 || seen[$1]++) bad=1
+            value[$1]=$2
+            if ($1 ~ /_name$/) count++
+        }
+        END {
+            if (bad || !count) exit 1
+            for (i=0; i<count; i++) {
+                key="disk" i "_"
+                file=value[key "name"]
+                type=value[key "type"]
+                if (file !~ /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/ || file=="seed.iso" ||
+                    used[file]++ || value[key "dev"] !~ /^(file)?$/ ||
+                    type !~ /^(virtio-blk|ahci-hd|nvme)$/ || value[key "opts"]!="") exit 1
+                print i, file, type
+            }
+        }'
+}
+
+snapshot::recovery_free(){
+    local _name="$1" _rows
+    [ ! -e "${VM_DS_PATH}/${_name}" ] && [ ! -L "${VM_DS_PATH}/${_name}" ] &&
+        ! (datastore::get_guest "${_name}") && vm::confirm_stopped "${_name}" &&
+        _rows=$(zfs list -H -d 1 -o name "${VM_DS_ZFS_DATASET}") &&
+        printf '%s\n' "${_rows}" | grep -Fxq "${VM_DS_ZFS_DATASET}" &&
+        ! printf '%s\n' "${_rows}" | grep -Fxq "${VM_DS_ZFS_DATASET}/${_name}"
+}
+
+snapshot::mounted(){
+    local _row
+    case "$3" in ""|*[!0-9]*) return 1 ;; esac
+    [ -d "$2" ] && [ ! -L "$2" ] &&
+        _row=$(zfs list -H -p -o name,mountpoint,mounted,guid "$1") &&
+        [ "${_row}" = "$(printf '%s\t%s\tyes\t%s' "$1" "$2" "$3")" ]
+}
+
+# A retained live image includes the source identity, RAM and its checkpoint
+# fence. Recover only the disks into an independent filesystem. Publish by
+# rename, without replacing a dataset or doing destructive error cleanup.
+snapshot::restore_disks() (
+    local _guest="$1" _snap="$2" _root="$3" _recovery="$4" _new="$5"
+    local _base="${VM_DS_PATH}/$1" _point _target="${VM_DS_ZFS_DATASET}/$5"
+    local _uuid _old _cpu _memory _plan _index _file _type _size _guid
+    local _stage _path _disk _conf _copied VM_CONFIG
+    umask 077
+    set -f
+    _point="${_base}/.zfs/snapshot/${_snap}"
+    backup::valid_dataset "${_target}" && [ "${#_target}" -le 255 ] &&
+        [ "$(realpath "${VM_DS_PATH}")" = "${VM_DS_PATH}" ] &&
+        _guid=$(zfs get -H -p -o value guid "${VM_DS_ZFS_DATASET}") &&
+        snapshot::mounted "${VM_DS_ZFS_DATASET}" "${VM_DS_PATH}" "${_guid}" &&
+        _guid=$(zfs get -H -p -o value guid "${_root}") &&
+        snapshot::mounted "${_root}" "${_base}" "${_guid}" &&
+        [ ! -L "${_base}/.zfs" ] && [ ! -L "${_base}/.zfs/snapshot" ] && [ ! -L "${_point}" ] ||
+        util::err "invalid recovery target or source mount"
+    snapshot::verify_live "${_guest}" "${_snap}" "${_root}" "${_recovery}" || return 1
+    VM_CONFIG=$(config::read "${_point}/${_guest}.conf") || return 1
+    config::get _old uuid || true
+    config::get _cpu cpu 1 || true
+    util::positive_integer "${_cpu}" 65535 && config::get _memory memory &&
+        [ "$(util::size_bytes "${_memory}" 1048576)" -gt 0 ] &&
+        _plan=$(snapshot::disk_plan) || util::err "unsupported CPU, memory or disk configuration for disk recovery"
+    while read -r _index _file _type; do
+        _disk="${_point}/${_file}"
+        [ -f "${_disk}" ] && [ ! -L "${_disk}" ] && [ "$(stat -f %l "${_disk}")" = 1 ] &&
+            _size=$(stat -f %z "${_disk}") && [ "${_size}" -gt 0 ] && [ "$((_size % 512))" = 0 ] ||
+            util::err "expected a single regular, sector-aligned disk file for disk${_index}"
+    done <<EOF_PLAN
+${_plan}
+EOF_PLAN
+    _uuid=$(uuidgen) && [ "${_uuid}" != "${_old}" ] &&
+        printf '%s\n' "${_uuid}" | grep -Eq '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$' ||
+        util::err "cannot allocate a new guest UUID"
+    _stage="${VM_DS_ZFS_DATASET}/.vm-recovery-${_uuid}"
+    _path="${VM_DS_PATH}/.vm-recovery-${_uuid}"
+    _conf="${_path}/${_new}.conf"
+    snapshot::recovery_free "${_new}" && [ ! -e "${_path}" ] && [ ! -L "${_path}" ] ||
+        util::err "recovery target unavailable"
+    echo "  * Copying disks into ${_stage}. Inspect this dataset if interrupted."
+    zfs create -o sharenfs=off -o devices=off -o setuid=off -o exec=off "${_stage}" || return 1
+    _guid=$(zfs get -H -p -o value guid "${_stage}") &&
+        snapshot::mounted "${_stage}" "${_path}" "${_guid}" && chmod 700 "${_path}" || return 1
+    while read -r _index _file _type; do
+        _disk="${_path}/disk${_index}.img"
+        [ ! -e "${_disk}" ] && [ ! -L "${_disk}" ] &&
+            cp -nP "${_point}/${_file}" "${_disk}" && [ -f "${_disk}" ] && [ ! -L "${_disk}" ] &&
+            _size=$(stat -f %z "${_point}/${_file}") && _copied=$(stat -f %z "${_disk}") &&
+            [ "${_size}" = "${_copied}" ] && chmod 600 "${_disk}" ||
+            util::err "failed to recover disk${_index}"
+    done <<EOF_PLAN
+${_plan}
+EOF_PLAN
+    [ ! -e "${_conf}" ] && [ ! -L "${_conf}" ] || return 1
+    (
+        set -C
+        {
+            printf 'loader="uefi"\ncpu="%s"\nmemory="%s"\nuuid="%s"\n' "${_cpu}" "${_memory}" "${_uuid}" || exit 1
+            while read -r _index _file _type; do
+                printf 'disk%s_type="%s"\ndisk%s_name="disk%s.img"\n' "${_index}" "${_type}" "${_index}" "${_index}" || exit 1
+            done <<EOF_PLAN
+${_plan}
+EOF_PLAN
+        } > "${_conf}"
+    ) || return 1
+    zfs::check_migration "${_base}"
+    snapshot::mounted "${_stage}" "${_path}" "${_guid}" && snapshot::recovery_free "${_new}" &&
+        zfs rename "${_stage}" "${_target}" &&
+        snapshot::mounted "${_target}" "${VM_DS_PATH}/${_new}" "${_guid}" ||
+        util::err "cannot confirm publication. Inspect ${_stage} and ${_target}"
+    echo "Recovered disks into stopped guest ${_new} without networking. Review guest identities before connecting it."
+)

@@ -10,7 +10,8 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from boot import AppFrames, AppTrace, main, report_application, report_gaps
+from boot import (AppFrames, AppTrace, main, report_application, report_gaps,
+                  report_local, verify_application)
 
 
 def packet(frame):
@@ -81,6 +82,44 @@ class AppLinkTest(unittest.TestCase):
                 contextlib.redirect_stdout(out), self.assertRaises(asyncio.TimeoutError):
             asyncio.run(main(Path("."), 0))
         self.assertIn("APP FRAME rarp_ms=0.000 rarp", out.getvalue())
+
+
+class LocalSnapshotTest(unittest.TestCase):
+    log = (b"APP PASS count=19 max_gap_ms=450.900 late=0 post_restore=8 "
+           b"run=1234567890abcdef\r\n"
+           b"APP TIME pause 100000000\r\nAPP TIME suspended 200000000\r\n"
+           b"APP TIME confirmed 650000000\r\n"
+           b"APP VERIFY count=19 run=1234567890abcdef\r\n"
+           b"PAIR LOCAL SNAPSHOT\r\nPAIR PASS\r\n")
+
+    def test_local_intervals(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            report_local(self.log)
+        self.assertEqual(out.getvalue(),
+                         "APP LOCAL suspend_ms=100.000 checkpoint_resume_ms=450.000\n")
+
+    def test_strict_gap_budget(self):
+        evidence = self.log.replace(b"450.900", b"1000.000")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verify_application(evidence + b"APP GAP 1 200 1000000000\n", 1000)
+            with self.assertRaises(SystemExit):
+                verify_application(evidence + b"APP GAP 1 200 1000000001\n", 1000)
+        self.assertIn("gap_ns=999999999 limit_ms=1000 met=1", out.getvalue())
+        self.assertIn("gap_ns=1000000000 limit_ms=1000 met=0", out.getvalue())
+        with self.assertRaises(ValueError):
+            verify_application(evidence.replace(b"VERIFY count=19", b"VERIFY count=18"))
+
+    def test_reject_incomplete_checkpoint_or_wrong_disk(self):
+        for log in (self.log * 2, self.log.replace(b"confirmed 650000000", b"confirmed 1"),
+                    self.log.replace(b"post_restore=8", b"post_restore=0"),
+                    self.log.replace(b"count=19", b"count=12"),
+                    self.log.replace(b"VERIFY count=19", b"VERIFY count=18"),
+                    self.log.replace(b"1234567890abcdef", b"1234567890abcdee", 1),
+                    self.log.replace(b"PAIR LOCAL SNAPSHOT", b"PAIR TRANSFER lMC")):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                report_local(log)
 
 
 class ApplicationTest(unittest.TestCase):

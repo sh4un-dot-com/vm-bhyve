@@ -15,6 +15,14 @@ for lib in util config help cmd run datastore device profile zfs backup migratio
     done
     VM_CONFIG=migration_early_announce=yes
     migration::early_announce
+    if migration::preserve_rx; then exit 1; fi
+    for value in no typo 1; do
+        VM_CONFIG="migration_preserve_rx=$value"
+        if migration::preserve_rx; then exit 1; fi
+    done
+    VM_CONFIG=migration_preserve_rx=yes
+    migration::preserve_rx
+    if migration::early_announce; then exit 1; fi
 )
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
@@ -118,7 +126,7 @@ zfs(){
                 { [ "$fault" = child ] && [[ "$last" = */data@* ]]; } ||
                 { [ "$fault" = refresh_guid ] && [[ "$last" = *-s1b ]]; } ||
                 { [ "$fault" = final ] && [[ "$last" = *-s2 ]]; }; }; then echo 100; else echo 99; fi ;;
-        'get -H -p -o property,value written@'*'-s2,mounted,canmount,mountpoint dst/vms/demo')
+        'get -H -p -o property,value written@'*',mounted,canmount,mountpoint dst/vms/demo')
             [ "$host" = dst ] || return 1
             local written="${6%%,*}" bytes=0 mounted=no canmount=noauto path="$dst"
             case "$fault" in
@@ -128,6 +136,7 @@ zfs(){
                 resume_canmount) canmount=on ;;
                 resume_path) path="$dst/other" ;;
                 resume_column) mounted=$'no\textra' ;;
+                warm_changed) if [ -f "$fixture/changed" ]; then bytes=1; fi ;;
             esac
             # Deliberately return the properties out of order.
             printf 'mountpoint\t%s\n%s\t%s\nmounted\t%s\n' "$path" "$written" "$bytes" "$mounted"
@@ -178,7 +187,15 @@ ssh() (
     shift 2
     if [ "$fault" = ssh ]; then exit 255; fi
     if [ "$fault" = arch ]; then VM_HOST_ARCH=arm64; fi
-    if [ "$*" = 'vm migrate -cd default check-zstd demo final-guid-v1' ]; then
+    if [[ "$*" = 'vm migrate -cd default prepare demo '* && "$fault" = warm_receipt_* ]]; then
+        shift
+        reply=$(cmd::parse "$@") || exit 1
+        case "$fault" in
+            warm_receipt_lost) echo "$reply"; exit 255 ;;
+            warm_receipt_wrong) echo "${reply/|99|/|999|}"; exit 0 ;;
+            warm_receipt_extra) printf '%s\nextra\n' "$reply"; exit 0 ;;
+        esac
+    elif [ "$*" = 'vm migrate -cd default check-zstd demo final-guid-v1' ]; then
         case "$fault" in
             legacy|legacy_bad) exit 1 ;;
             codec_version) echo zstd-ldm-v2; exit 0 ;;
@@ -208,6 +225,43 @@ ssh() (
 
 # Shared two-host fixture for focused migration tests.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
+# A guest or worker can appear while waiting for the lifecycle lock. Probe
+# once under that lock, after reading the received image and before mount.
+(
+    vm_dir="$fixture/dst" VM_ZFS_DATASET=dst/vms host=dst
+    profile::guard(){
+        local locked=yes
+        [ "$1" = migration::resume ] || return 1
+        "$@"
+    }
+    device::guest_has_vm(){
+        echo "guest ${locked:-no}" >>"$log"
+        [ "${locked:-no}" = yes ] && [ "$fault" = running ]
+    }
+    vm::local_worker_active(){
+        echo "worker ${locked:-no}" >>"$log"
+        [ "${locked:-no}" = yes ] && [ "$fault" = launching ]
+    }
+    for f in running launching; do
+        setup "$f"
+        if (cmd::parse migrate -cd default resume demo id-s2 99) >"$fixture/output" 2>&1; then
+            fail "accepted a $f guest on resume"
+        fi
+        grep -q 'destination guest is already in use' "$fixture/output" || fail "missed $f guest"
+        absent 'guest no'; absent 'worker no'; absent 'dst mount '; absent 'start demo'
+        [ "$(grep -c '^guest yes$' "$log")" = 1 ] || fail "unexpected guest scan count"
+        if [ "$f" = launching ]; then
+            [ "$(grep -c '^worker yes$' "$log")" = 1 ] || fail "unexpected worker scan count"
+        fi
+    done
+    # Other peer actions still reject an existing worker before preflight.
+    vm::local_worker_active(){ return 0; }
+    if (cmd::parse migrate -cd default inspect demo live new) >"$fixture/output" 2>&1; then
+        fail "inspect accepted a busy guest"
+    fi
+    grep -q 'destination guest is already in use' "$fixture/output" || fail 'inspect missed active worker'
+)
 
 setup
 run -p -l

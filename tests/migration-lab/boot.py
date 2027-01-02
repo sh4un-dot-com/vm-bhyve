@@ -4,6 +4,7 @@
 
 import asyncio
 from collections import Counter, deque
+import os
 import re
 import socket
 import struct
@@ -50,6 +51,43 @@ def report_gaps(log, source, destination):
         if gap_ms <= 0:
             raise ValueError(f"{label}: overlapping progress samples")
         print(f"PAIR GAP {label} {gap_ms:.3f} {len(before)} {len(after)}")
+
+
+def verify_application(log, limit_ms=None):
+    """Check both readbacks before evaluating the unrounded client interval."""
+    passed = re.findall(rb"^APP PASS count=(\d+) max_gap_ms=\d+\.\d{3} late=\d+ "
+                        rb"post_restore=8 run=([0-9a-f]{16})\r?$", log, re.M)
+    verified = re.findall(rb"^APP VERIFY count=(\d+) run=([0-9a-f]{16})\r?$", log, re.M)
+    if len(passed) != 1 or int(passed[0][0]) < 13 or passed != verified:
+        raise ValueError("Incomplete application trial or mismatched disk readback")
+    if limit_ms is None:
+        return
+    gaps = re.findall(rb"^APP GAP (\d+) (\d+) (\d+)\r?$", log, re.M)
+    if len(gaps) != 1:
+        raise ValueError("Expected one application gap")
+    previous, issued, ack = map(int, gaps[0])
+    if not previous <= issued <= ack or previous == ack:
+        raise ValueError("Invalid application interval")
+    gap = ack - previous
+    met = gap < limit_ms * 1_000_000
+    print(f"APP BUDGET gap_ns={gap} limit_ms={limit_ms} met={int(met)}")
+    if not met:
+        raise SystemExit("Application recovered but missed the reply gap target")
+
+
+def report_local(log, limit_ms=None):
+    """A local checkpoint has one sender clock and no network handoff."""
+    rows = re.findall(rb"^APP TIME ([a-z-]+) (\d+)\r?$", log, re.M)
+    if [name for name, _ in rows] != [b"pause", b"suspended", b"confirmed"]:
+        raise ValueError("Missing or duplicate local checkpoint timestamps")
+    pause, stopped, confirmed = (int(value) for _, value in rows)
+    if not pause <= stopped <= confirmed:
+        raise ValueError("Out-of-order local checkpoint timestamps")
+    if log.count(b"PAIR LOCAL SNAPSHOT") != 1:
+        raise ValueError("Incomplete local checkpoint")
+    verify_application(log, limit_ms)
+    print(f"APP LOCAL suspend_ms={(stopped-pause)/1e6:.3f} "
+          f"checkpoint_resume_ms={(confirmed-stopped)/1e6:.3f}")
 
 
 def report_application(log):
@@ -302,7 +340,13 @@ async def run_pair(work, rtt_ms, rate_mbit, trace):
     if monitor:
         report_gaps(log, observers["src"].result(), observers["dst"].result())
     if trace is not None:
-        report_application(log)
+        limit = os.environ.get("APP_GAP_LIMIT_MS")
+        limit_ms = int(limit) if limit else None
+        if (work / "cd/lab/app-mode").read_text().strip() == "local":
+            report_local(log, limit_ms)
+        else:
+            report_application(log)
+            verify_application(log, limit_ms)
 
 
 if __name__ == "__main__":

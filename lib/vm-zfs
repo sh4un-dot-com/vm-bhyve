@@ -145,10 +145,9 @@ zfs::check_migration(){
 #
 zfs::snapshot(){
     local _name _snap _target _root _members _recovery=forced
-    local OPTIND=1 VM_OPT_FORCE="" VM_OPT_FOREGROUND="" VM_OPT_INTERACTIVE="" VM_OPT_TMUX="" VM_OPT_VERBOSE=""
+    local VM_OPT_FORCE=""
 
-    cmd::parse_args "$@"
-    shift $?
+    if [ "$1" = -f ]; then VM_OPT_FORCE=1; shift; fi
     [ "$#" -eq 1 ] || help::show snapshot 1
     _name="$1"
     _target="${_name}"
@@ -348,7 +347,7 @@ zfs::snapshot_disks(){
     local _guest="$1" _snap="$2" _members="$3" _path _keys _key _disk _dev _volume
     local VM_CONFIG
     _path="${VM_DS_PATH}/${_guest}/.zfs/snapshot/${_snap}"
-    zfs::check_migration "${_path}"
+    [ "$4" = live ] || zfs::check_migration "${_path}"
     [ -f "${_path}/${_guest}.conf" ] && [ ! -L "${_path}/${_guest}.conf" ] ||
         util::err "cannot read the guest configuration in ${_path}"
     [ ! -e "${_path}/run.lock" ] && [ ! -e "${_path}/${_guest}.save" ] ||
@@ -381,11 +380,17 @@ zfs::snapshot_disks(){
 # Select only the named recursive snapshot. Verify a single ZFS transaction
 # across members and the original membership before creating any clone.
 zfs::snapshot_recover() (
-    local _action="$1" _spec="$2" _new="$3" _guest="${2%%@*}" _snap="${2##*@}"
+    local _action="$1" _disk_only=""
+    shift
+    if [ "${_action}" = restore ] && [ "$1" = -d ]; then
+        _disk_only=1
+        shift
+    fi
+    local _spec="$1" _new="$2" _guest="${1%%@*}" _snap="${1##*@}"
     local _root _recovery _rows _members _manifest
     case "${_action}" in
-        verify) [ "$#" -eq 2 ] || help::show snapshot 1 ;;
-        restore) [ "$#" -eq 3 ] && util::check_name "${_new}" || help::show snapshot 1 ;;
+        verify) [ "$#" -eq 1 ] || help::show snapshot 1 ;;
+        restore) [ "$#" -eq 2 ] && util::check_name "${_new}" || help::show snapshot 1 ;;
     esac
     [ "${_spec}" = "${_guest}@${_snap}" ] && util::check_name "${_guest}" && zfs::valid_snapshot "${_snap}" ||
         util::err "expected guest@snapshot"
@@ -403,7 +408,15 @@ zfs::snapshot_recover() (
     fi
     _recovery=$(zfs get -H -s local -o value org.vm-bhyve:recovery "${_root}@${_snap}") || return 1
     case "${_recovery}" in
-        stopped-v1-*) ;;
+        live-v1-*)
+            if [ -n "${_disk_only}" ]; then
+                snapshot::restore_disks "${_guest}" "${_snap}" "${_root}" "${_recovery}" "${_new}"
+                return $?
+            fi
+            [ "${_action}" = verify ] || util::err "live checkpoints cannot be replayed. Use snapshot restore -d for an isolated disk copy"
+            snapshot::verify_live "${_guest}" "${_snap}" "${_root}" "${_recovery}"
+            return $? ;;
+        stopped-v1-*) [ -z "${_disk_only}" ] || util::err "restore -d requires a live snapshot" ;;
         *) util::err "${_spec} lacks a local stopped snapshot record; use vm snapshot create on a stopped guest" ;;
     esac
     _rows=$(zfs list -H -p -r -t snapshot -o name,createtxg "${_root}") || return 1
@@ -438,7 +451,14 @@ zfs::snapshot_dispatch(){
         retain) shift; if [ "$1" = -f ]; then profile::guard zfs::snapshot_retain "$@"; else zfs::snapshot_retain "$@"; fi ;;
         policy) shift; profile::guard zfs::snapshot_policy "$@" ;;
         auto) shift; profile::guard zfs::snapshot_auto "$@" ;;
-        create) shift; profile::guard zfs::snapshot "$@" ;;
+        create) shift; zfs::snapshot_create "$@" ;;
+        *) zfs::snapshot_create "$@" ;;
+    esac
+}
+
+zfs::snapshot_create(){
+    case "$1" in
+        -l*|-p*) snapshot::live "$@" ;;
         *) profile::guard zfs::snapshot "$@" ;;
     esac
 }
@@ -572,6 +592,7 @@ zfs::__clone() (
         [ $? -eq 0 ] || util::err "failed to create snapshot ${VM_DS_ZFS_DATASET}/${_old}@${_snap}"
         _clone_auto="${_root}@${_snap}"
     elif [ -z "${_verified}" ]; then
+        zfs::check_migration "${VM_DS_PATH}/${_old}/.zfs/snapshot/${_snap}"
         while IFS= read -r _fs; do
             zfs get creation "${_fs}@${_snap}" >/dev/null 2>&1
             [ $? -eq 0 ] || util::err "snapshot ${_fs}@${_snap} doesn't seem to exist"

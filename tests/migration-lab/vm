@@ -3,9 +3,14 @@
 # Keep the actual command, guards and migration protocol. Substitute the
 # lab guest and a small worker for an installed UEFI guest service.
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-[ "$1" = migrate ] && [ -f /lab/client.conf ] || exit 1
+[ -f /lab/client.conf ] || exit 1
+case "$1" in
+    migrate) ;;
+    snapshot) [ "$(cat /lab/app-mode)" = local ] || exit 1 ;;
+    *) exit 1 ;;
+esac
 cd /lab || exit 1
-for lib in util config cmd help datastore run native slirp device zfs profile jail backup migration core os perf metrics; do
+for lib in util config cmd help datastore run native slirp device zfs profile jail backup migration snapshot core os perf metrics; do
     . "./lib/vm-$lib"
 done
 VM_HOST_ARCH=amd64 VM_ZFS=1 VM_ZFS_DATASET=pool/guests VM_DATASTORE_LIST=default
@@ -25,6 +30,12 @@ core::__start(){
         else
             [ ! -f /lab/app-early ] || return 1
             set -- "$1"
+        fi
+        if migration::preserve_rx; then
+            [ -f /lab/app-rx ] || return 1
+            set -- "$@" -o migration.preserve_rx=true
+        else
+            [ ! -f /lab/app-rx ] || return 1
         fi
         daemon -f -o "/tmp/$1.log" /lab/app-guest "$@" -r "$dir/ram" 6>&- 9>&-
         return $?

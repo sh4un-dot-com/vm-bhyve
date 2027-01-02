@@ -144,7 +144,7 @@ for mode in lMC lDMC lDMCZ; do
 done
 ```
 
-`APP` selects one of `l`, `lM`, `lMC`, `lDMC`, `lMCZ` and `lDMCZ`.
+For migration, `APP` selects one of `l`, `lM`, `lMC`, `lDMC`, `lMCZ` and `lDMCZ`.
 Leave `TRACK`, `PROGRESS` and `DISK` unset. Use only the lab's private
 network and disks. By default the guest has one vCPU, 384 MiB of RAM, a boot image,
 a 4 MiB scratch disk and a VirtIO NIC. Both FreeBSD hosts bridge their
@@ -201,6 +201,106 @@ after the source stops and the manager confirms restore.
   record in the stopped receiver's disk file using the same count and ID.
   `PAIR PASS` also requires the boot image checksums to match.
 
+### Capture and resume a local snapshot
+
+With the same Linux image, FreeBSD tools and staging paths, run the
+local checkpoint test.
+
+```sh
+APP=local sh tests/migration-lab/run.sh
+```
+
+The guest, TCP observer and TAP stay on the sender. The second host
+participates in lab setup and shutdown only. The test runs
+`vm snapshot create -lp guestlinux@live` and checks that the original
+process is alive with no new checkpoint. It then runs
+`vm snapshot create -l guestlinux@live` and `vm snapshot verify guestlinux@live`.
+It requires the original process to exit suspended, the resumed process
+to keep the TCP session open, and the retained image to stay disarmed.
+
+After eight more writes and guest readback, the test stops the resumed
+guest and verifies every acknowledged record independently. It compares
+the boot image and the first five acknowledged records against the retained
+ZFS snapshot. It then runs `vm snapshot restore -d guestlinux@live guestrecovery`
+and compares both recovered disks byte-for-byte with the snapshot.
+The new guest must be stopped, with its own dataset, a UUID, no NIC and
+no migration state. The lab verifies the retained snapshot again.
+Look for `PAIR DISK RECOVERY`, `PAIR LOCAL SNAPSHOT`, matching `APP PASS` and
+`APP VERIFY` counts and run IDs, and `PAIR PASS`.
+
+`APP LOCAL` reports the elapsed time for suspend and the remaining time
+through local checkpoint creation and confirmed resume. The longest
+gap between application acknowledgements is reported separately by
+`APP PASS`. The remote link traffic and MAC move metrics used by
+migration runs do not measure local checkpoint availability.
+
+### Rehearse the receiver's RAM load
+
+Run paired trials on fresh hosts with identical link settings and workloads.
+
+```sh
+APP=lDMC RTT_MS=0 sh tests/migration-lab/run.sh
+APP=lDMC APP_WARM=1 RTT_MS=0 sh tests/migration-lab/run.sh
+```
+
+`APP_WARM=1` previews the migration, confirms the source still runs with
+no checkpoint directory, then adds `-W` to the migration. Look for
+`PAIR TRANSFER lDMCW` and `PAIR PREPARED`. The latter requires a successful
+migration and no leftover private mount directory. Compare
+`restore_to_mac_ms`, `max_gap_ms`, total time and cutover bytes separately.
+Early network announcement and TAP packet capture remain off by default.
+
+### Measure the application interruption
+
+Use a fresh pair for each trial. The following example keeps early
+announcement off and enables receive queue preservation. It fails if
+the longest interval between replies reaches one second.
+
+```sh
+APP=lDMC APP_RX=1 APP_GAP_LIMIT_MS=1000 RTT_MS=0 sh tests/migration-lab/run.sh
+```
+
+`PAIR RX FRAMES` reports how many frames the source saved. A nonzero
+count must match the destination's staged count. A value of zero is a
+valid run with no eligible traffic. Omit `APP_RX` for a control run.
+Keep the workload, link, CPUs and record size fixed across comparisons.
+The opt-in budget checks the exact interval in nanoseconds after both
+disk checks. `APP BUDGET` records the result. A missed budget exits
+unsuccessfully even if every write verified. An unset limit measures
+continuity without enforcing a latency target.
+
+For a five-trial check with a fresh pair per attempt, save each log and
+let every trial finish. This example uses the running refresh, receiver
+rehearsal and queued TAP frames. Early announcement stays off.
+
+```sh
+(
+    results=$(mktemp -d) || exit 1
+    echo "Trial logs in $results"
+    failures=0
+    for trial in 1 2 3 4 5; do
+        log="$results/$trial.log"
+        APP=lDMC APP_CPUS=1 APP_WARM=1 APP_EARLY=0 APP_RX=1 \
+            APP_GAP_LIMIT_MS=1000 RTT_MS=0 RATE_MBIT=0 \
+            sh tests/migration-lab/run.sh >"$log" 2>&1 || failures=$((failures + 1))
+        grep -E '^APP (BUDGET|FAILURE|VERIFY) |^PAIR RX FRAMES ' "$log" || true
+    done
+    echo "$failures of 5 trials failed"
+    test "$failures" -eq 0
+)
+```
+
+Count a run with missing evidence as a failure. `PAIR PASS` describes
+continuity and disk verification. The outer runner also checks the
+latency target, so always retain its exit status.
+
+To count exact page reuse offline, compile the FreeBSD `reuse` tool from
+`tools/regression/vmm/snapshot-precopy/reuse.c` into `$BUILD`. Set
+`APP_REUSE=1` with `APP=lDMC` or `APP=lDMCZ`. After the guest stops,
+the receiver compares the immutable `-s1b` and `-s2` RAM files. The
+`REUSE` record counts matches in the bounded index. It measures candidate
+bytes before record sizing and compression, independently of wire traffic.
+
 ### Diagnose a lost reply
 
 `APP LINK` summarizes the outer relay's observations without sending any
@@ -217,6 +317,15 @@ offsets relative to the first observed frame in each direction. No
 payloads are logged. Repeated bytes at the same sequence offset without
 return traffic indicate a different failure from a transport ACK
 followed by a missing application reply.
+
+If the observer is still running five seconds after confirmed migration,
+the lab records an `APP STALL` sample and tries again five seconds later.
+Look for a live TCP connection, changes in the TAP counters, vCPU runtime,
+VM exits, intercepted halts and virtual LAPIC timer interrupts. A repeated
+instruction pointer can be a normal idle loop. Check the counter changes
+alongside it. The extra diagnostic SSH connection can perturb a slow run.
+It is bounded to four seconds per sample. The observer keeps its normal
+60-second socket timeout.
 
 The observer prints `APP FAILURE` on a failed exchange before closing
 the socket. Check the record, operation, elapsed time, outstanding TCP
