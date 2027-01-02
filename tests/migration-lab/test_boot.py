@@ -1,12 +1,86 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Check guest progress accounting without booting either lab host."""
+"""Check guest progress and application diagnostics without booting hosts."""
 
+import asyncio
 import contextlib
 import io
+from pathlib import Path
+import struct
 import unittest
+from unittest.mock import patch
 
-from boot import report_application, report_gaps
+from boot import AppFrames, AppTrace, main, report_application, report_gaps
+
+
+def packet(frame):
+    return struct.pack("!I", len(frame)) + frame
+
+
+class AppLinkTest(unittest.TestCase):
+    mac = bytes.fromhex("58 9c fc 01 52 03")
+    bridge = bytes.fromhex("02 00 00 20 00 02")
+    rarp = packet(b"\xff" * 6 + mac + bytes.fromhex("8035 0001 0800 0604 0003") +
+                  (mac + bytes(4)) * 2 + bytes(18))
+
+    def tcp(self, incoming=True, port=45000, seq=987654, payload=b"secret-data!"):
+        src = (self.bridge, bytes([192, 0, 2, 2]), port)
+        dst = (self.mac, bytes([192, 0, 2, 3]), 50816)
+        if not incoming:
+            src, dst = dst, src
+        ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 52 + len(payload), 0, 0x4000,
+                         64, 6, 0, src[1], dst[1])
+        tcp = struct.pack("!HHIIBBHHH", src[2], dst[2], seq, 234567, 0x80, 0x18, 0, 0, 0)
+        return packet(dst[0] + src[0] + b"\x08\x00" + ip + tcp + bytes(12) + payload)
+
+    def setUp(self):
+        self.trace = AppTrace()
+        self.to_guest = AppFrames(self.trace, "to_guest")
+        self.from_guest = AppFrames(self.trace, "from_guest")
+
+    def report(self, failed=False):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.trace.report(failed)
+        return out.getvalue()
+
+    def test_fragmented_frames(self):
+        self.from_guest.feed(self.rarp, 2)
+        data = self.tcp() * 2
+        for byte in data[:-1]:
+            self.to_guest.feed(bytes([byte]), 2.1)
+        self.to_guest.feed(data[-1:], 2.2)
+        self.from_guest.feed(self.tcp(False, payload=b"") + self.tcp(False), 2.3)
+        self.assertEqual(self.report(), "APP LINK rarp=1 to_guest=2 from_guest=2 "
+                         "first_to_guest_ms=100.000 first_from_guest_ms=300.000\n")
+        report = self.report(True)
+        self.assertIn("rarp_ms=200.000 to_guest flags=0x18 bytes=12 dseq=0 dack=0", report)
+        self.assertIn("from_guest flags=0x18 bytes=0", report)
+        for private in ("secret", "987654", "234567", "50816"):
+            self.assertNotIn(private, report)
+
+    def test_bound_and_filter(self):
+        # Coalesced, unrelated, reversed and undersized frames.
+        self.to_guest.feed(packet(b"") + packet(self.mac) + self.tcp(port=22) +
+                           self.tcp(False) + self.rarp + self.tcp() * 35, 3)
+        self.to_guest.feed(self.tcp(seq=987666), 4)
+        self.to_guest.feed(struct.pack("!I", 0xffffffff) + bytes(5000), 5)
+        self.assertEqual(len(self.to_guest.head), 54)
+        report = self.report(True)
+        self.assertIn("rarp=0 to_guest=36 from_guest=0 first_to_guest_ms=na", report)
+        self.assertEqual(report.count("APP FRAME"), 32)
+        self.assertIn("dseq=12", report)
+
+    def test_timeout_still_reports(self):
+        async def timed_out(work, rtt, rate, trace):
+            AppFrames(trace, "from_guest").feed(self.rarp, 1)
+            raise asyncio.TimeoutError
+
+        out = io.StringIO()
+        with patch("boot.run_pair", timed_out), patch.object(Path, "is_file", return_value=True), \
+                contextlib.redirect_stdout(out), self.assertRaises(asyncio.TimeoutError):
+            asyncio.run(main(Path("."), 0))
+        self.assertIn("APP FRAME rarp_ms=0.000 rarp", out.getvalue())
 
 
 class ApplicationTest(unittest.TestCase):

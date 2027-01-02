@@ -9,6 +9,11 @@ cd "$(dirname "$0")"
 : "${BUILD:?set BUILD to the matching snapshot-enabled binaries}"
 : "${SRC:?set SRC to the Adamantium source checkout}"
 [ -f "$BASE/boot/cdboot" ] && [ ! -e "$BASE/lab" ] || exit 1
+case "${APP_CPUS:-1}" in
+    1) ;;
+    2) [ -n "${APP:-}" ] || { echo 'APP_CPUS=2 requires APP' >&2; exit 1; } ;;
+    *) echo 'APP_CPUS must be 1 or 2' >&2; exit 1 ;;
+esac
 case "${APP_EARLY:-0}" in
     0) ;;
     1) [ -n "${APP:-}" ] || { echo 'APP_EARLY requires APP' >&2; exit 1; } ;;
@@ -43,6 +48,7 @@ case "${APP:-}" in
         install -m 555 app-guest "$BUILD/migration" "$d/lab/"
         install -m 444 "$BUILD/linux-boot.raw" "$BUILD/BHYVE_UEFI.fd" "$d/lab/"
         echo "$APP" > "$d/lab/app-mode"
+        echo "${APP_CPUS:-1}" > "$d/lab/app-cpus"
         if [ "${APP_EARLY:-0}" = 1 ]; then touch "$d/lab/app-early"; fi
         if [ -n "${APP_RECORDSIZE:-}" ]; then
             echo "$APP_RECORDSIZE" > "$d/lab/app-recordsize"

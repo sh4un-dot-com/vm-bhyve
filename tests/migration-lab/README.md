@@ -146,11 +146,25 @@ done
 
 `APP` selects one of `l`, `lM`, `lMC`, `lDMC`, `lMCZ` and `lDMCZ`.
 Leave `TRACK`, `PROGRESS` and `DISK` unset. Use only the lab's private
-network and disks. The guest has one vCPU, 384 MiB of RAM, a boot image,
+network and disks. By default the guest has one vCPU, 384 MiB of RAM, a boot image,
 a 4 MiB scratch disk and a VirtIO NIC. Both FreeBSD hosts bridge their
 private link and TAP with MAC learning enabled. The sender stays at
 `192.0.2.2` as the observer and the guest keeps `192.0.2.3`. Requests
 are local to the sender before migration and cross the relay afterward.
+
+For a two-vCPU check, rebuild the migration EFI image and FreeBSD observer
+from the matching source. Run one of the following with the paths above.
+
+```sh
+APP=lDMC APP_CPUS=2 RTT_MS=0 sh tests/migration-lab/run.sh
+APP=lDMCZ APP_CPUS=2 RATE_MBIT=20 RTT_MS=40 sh tests/migration-lab/run.sh
+```
+
+The Linux worker alternates between CPUs 0 and 1 on consecutive writes.
+The lab requires a `PAIR SMP` console marker with the expected run ID
+and record count, in addition to the usual readbacks. An old guest image
+or a guest that booted only one CPU fails this check. The two virtual
+hosts still have two CPUs each.
 
 To compare the effect of ZFS record size on small writes, set
 `APP_RECORDSIZE` to a power of two from `4K` through `128K`. This setting
@@ -186,6 +200,31 @@ after the source stops and the manager confirms restore.
 * `APP VERIFY` confirms an independent check of every acknowledged
   record in the stopped receiver's disk file using the same count and ID.
   `PAIR PASS` also requires the boot image checksums to match.
+
+### Diagnose a lost reply
+
+`APP LINK` summarizes the outer relay's observations without sending any
+probes. It counts guest RARP announcements and TCP frames in each
+direction, including ACK-only frames. The two times are milliseconds
+relative to the first RARP at the relay, or `na` when unavailable. The
+relay uses the outer host's monotonic clock. Compare intervals separately
+from the sender timeline below. A relayed frame may still be waiting
+in a virtual NIC, bridge or TAP.
+
+On failure, `APP FRAME` shows up to 32 recent matching frames with
+direction, TCP flags, application byte count and sequence and ACK
+offsets relative to the first observed frame in each direction. No
+payloads are logged. Repeated bytes at the same sequence offset without
+return traffic indicate a different failure from a transport ACK
+followed by a missing application reply.
+
+The observer prints `APP FAILURE` on a failed exchange before closing
+the socket. Check the record, operation, elapsed time, outstanding TCP
+bytes and retransmission count. Then compare TAP counters, active and
+stopped CPUs, instruction pointers and guest console output. Preserve
+the failed trial even if the manager reported a successful resume.
+
+### Interpret the sender timeline
 
 The lab uses one monotonic clock on the sender for all application
 timings. `APP PHASES` reports consecutive intervals in milliseconds.

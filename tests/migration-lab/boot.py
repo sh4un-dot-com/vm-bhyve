@@ -3,8 +3,10 @@
 """Boot two isolated FreeBSD hosts and delay traffic on their private link."""
 
 import asyncio
+from collections import Counter, deque
 import re
 import socket
+import struct
 import sys
 from pathlib import Path
 
@@ -85,7 +87,113 @@ def report_application(log):
           f"ack_ms={(ack-pause)/1e6:.3f}")
 
 
-async def relay(source, target, delay, rate_mbit=0):
+class AppTrace:
+    """Metadata from the lab guest's RARP and one observer connection."""
+
+    mac = bytes.fromhex("58 9c fc 01 52 03")
+    observer = socket.inet_aton("192.0.2.2")
+    guest = socket.inet_aton("192.0.2.3")
+
+    def __init__(self):
+        self.events = deque(maxlen=32)
+        self.counts = Counter()
+        self.first = {}
+        self.bases = {}
+
+    def frame(self, when, direction, head, size):
+        # Only the restored guest on the receiver TAP should announce.
+        incoming = direction == "to_guest"
+        if not incoming and head[6:12] == self.mac and (
+                head[12:22] == b"\x80\x35\x00\x01\x08\x00\x06\x04\x00\x03"
+                and size >= 42):
+            direction, details = "rarp", ""
+        else:
+            # The lab uses untagged IPv4 with a fixed 20-byte IP header.
+            if (len(head) < 54 or head[12:15] != b"\x08\x00\x45" or
+                    head[23] != 6 or head[20] & 0x3f or head[21]):
+                return
+            if incoming:
+                if head[:6] != self.mac or head[26:34] != self.observer + self.guest:
+                    return
+            elif head[6:12] != self.mac or head[26:34] != self.guest + self.observer:
+                return
+            src, dst, seq, ack, offset, flags = struct.unpack_from("!HHIIBB", head, 34)
+            length = struct.unpack_from("!H", head, 16)[0]
+            header = 20 + (offset >> 4) * 4
+            if (src if incoming else dst) != 45000 or not 40 <= header <= length <= size - 14:
+                return
+            # Sequence deltas make retransmissions visible without recording
+            # the actual sequence numbers, ports or application bytes.
+            first_seq, first_ack = self.bases.setdefault(direction, (seq, ack))
+            details = (f" flags=0x{flags:02x} bytes={length-header}"
+                       f" dseq={(seq-first_seq) & 0xffffffff}"
+                       f" dack={(ack-first_ack) & 0xffffffff}")
+        self.counts[direction] += 1
+        self.first.setdefault(direction, when)
+        self.events.append((when, direction, details))
+
+    def report(self, failed):
+        def relative(when):
+            if when is None or "rarp" not in self.first:
+                return "na"
+            return f"{1000 * (when - self.first['rarp']):.3f}"
+
+        print(f"APP LINK rarp={self.counts['rarp']} to_guest={self.counts['to_guest']} "
+              f"from_guest={self.counts['from_guest']} "
+              f"first_to_guest_ms={relative(self.first.get('to_guest'))} "
+              f"first_from_guest_ms={relative(self.first.get('from_guest'))}")
+        if failed:
+            for when, direction, details in self.events:
+                print(f"APP FRAME rarp_ms={relative(when)} {direction}{details}")
+
+
+class AppFrames:
+    """Parse QEMU's big-endian packet lengths across arbitrary stream chunks."""
+
+    def __init__(self, trace, direction):
+        self.trace = trace
+        self.direction = direction
+        self.prefix = bytearray()
+        self.head = bytearray()
+        self.left = 0
+
+    def feed(self, data, when):
+        pos = 0
+        while pos < len(data):
+            if not self.left:
+                if not self.prefix and len(data) - pos >= 4:
+                    self.size = struct.unpack_from("!I", data, pos)[0]
+                    pos += 4
+                else:
+                    n = min(4 - len(self.prefix), len(data) - pos)
+                    self.prefix.extend(data[pos:pos+n])
+                    pos += n
+                    if len(self.prefix) < 4:
+                        return
+                    self.size = int.from_bytes(self.prefix, "big")
+                    self.prefix.clear()
+                if not self.size:
+                    continue
+                if self.size <= len(data) - pos:
+                    # Skip the bulk SSH stream without copying its frames.
+                    mac = pos if self.direction == "to_guest" else pos + 6
+                    if self.size >= 12 and data.startswith(self.trace.mac, mac):
+                        self.trace.frame(when, self.direction, data[pos:pos+min(54, self.size)], self.size)
+                    pos += self.size
+                    continue
+                self.left = self.size
+            # Save only the header of a split frame. Timestamp delivery of
+            # the last chunk, even if its header arrived much earlier.
+            n = min(self.left, len(data) - pos)
+            self.head.extend(data[pos:pos+min(n, 54-len(self.head))])
+            pos += n
+            self.left -= n
+            if not self.left:
+                self.trace.frame(when, self.direction, self.head, self.size)
+                self.head.clear()
+
+
+async def relay(source, target, delay, rate_mbit=0, frames=None):
     # Serialize bytes at the selected link rate, then apply the one-way
     # propagation delay. Each direction has its own queue and clock.
     loop = asyncio.get_running_loop()
@@ -109,6 +217,8 @@ async def relay(source, target, delay, rate_mbit=0):
                 return
             await asyncio.sleep(max(0, when - loop.time()))
             await loop.sock_sendall(target, data)
+            if frames is not None:
+                frames.feed(data, loop.time())
 
     tasks = [asyncio.create_task(reader()), asyncio.create_task(writer())]
     try:
@@ -126,6 +236,17 @@ async def main(work, rtt_ms, rate_mbit=0):
     if rate_mbit < 0:
         raise ValueError("Choose a nonnegative link rate in Mbit/s")
     print(f"PAIR LINK RTT_MS={rtt_ms} RATE_MBIT={rate_mbit}")
+    trace = AppTrace() if (work / "cd/lab/app-mode").is_file() else None
+    passed = False
+    try:
+        await run_pair(work, rtt_ms, rate_mbit, trace)
+        passed = True
+    finally:
+        if trace is not None:
+            trace.report(failed=not passed)
+
+
+async def run_pair(work, rtt_ms, rate_mbit, trace):
     sockets, hosts, links = [], [], []
     monitor = (work / "cd/lab/progress").is_file()
     observers = {}
@@ -159,8 +280,9 @@ async def main(work, rtt_ms, rate_mbit=0):
                 hosts.append(proc)
                 if monitor:
                     observers[name] = asyncio.create_task(observe(proc.stdout))
-        for a, b in (sockets, sockets[::-1]):
-            links.append(asyncio.create_task(relay(a, b, rtt_ms / 2000, rate_mbit)))
+        for (a, b), direction in ((sockets, "from_guest"), (sockets[::-1], "to_guest")):
+            frames = AppFrames(trace, direction) if trace is not None else None
+            links.append(asyncio.create_task(relay(a, b, rtt_ms / 2000, rate_mbit, frames)))
         await asyncio.wait_for(hosts[1].wait(), 210)
         await asyncio.wait_for(hosts[0].wait(), 15)
     finally:
@@ -179,7 +301,7 @@ async def main(work, rtt_ms, rate_mbit=0):
         sys.exit("Migration lab failed")
     if monitor:
         report_gaps(log, observers["src"].result(), observers["dst"].result())
-    if (work / "cd/lab/app-mode").is_file():
+    if trace is not None:
         report_application(log)
 
 

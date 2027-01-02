@@ -132,9 +132,17 @@ Check the running instance directly with `bhyvectl --vm=devbox --check-snapshot`
    result stops the handoff. Once the checks pass, the receiver mounts
    the dataset and authorizes one restore with `bhyve -r`. The worker
    consumes the authorization before launch.
-   The receiver waits for the worker, bhyve process and control socket.
-   It then removes the staged files from the active target filesystem.
+   The receiver waits for the worker, bhyve process and a successful
+   `bhyvectl --get-vm-pid` reply. Updated Adamantium builds withhold
+   that reply until guest time is restored and all vCPUs are released.
+   The receiver then removes the staged files from the active target filesystem.
    No cold boot is attempted on failure.
+
+Confirm service health independently. A PID reply or a new bridge entry
+cannot tell you that the guest completed any work. If a service stalls
+after the manager confirms the move, keep the source blocked, preserve
+the checkpoint and investigate the destination before taking recovery
+action.
 
 The [Linux application lab](../tests/migration-lab/README.md#keep-one-linux-tcp-session-open-through-migration)
 checks a continuous TCP session, MAC learning and synced disk writes.

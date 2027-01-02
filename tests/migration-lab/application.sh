@@ -18,6 +18,8 @@ done
 test "$(ssh peer hostname)" = receiver
 g=guestlinux
 mode=$(cat /lab/app-mode)
+cpus=$(cat /lab/app-cpus)
+echo "PAIR CPUS $cpus"
 dir=/tmp/vms/guests/$g
 if [ -f /lab/app-recordsize ]; then
     zfs create -o "recordsize=$(cat /lab/app-recordsize)" pool/guests/$g
@@ -26,7 +28,7 @@ else
 fi
 recordsize=$(zfs get -H -p -o value recordsize pool/guests/$g)
 echo "PAIR RECORDSIZE $recordsize"
-printf '%s\n' loader=uefi cpu=1 memory=384M \
+printf '%s\n' loader=uefi "cpu=$cpus" memory=384M \
     disk0_type=virtio-blk disk0_name=boot.raw \
     disk1_type=virtio-blk disk1_name=scratch.raw \
     network0_type=virtio-net network0_mac=58:9c:fc:01:52:03 > "$dir/$g.conf"
@@ -87,7 +89,10 @@ if ! wait "$observer"; then
     netstat -an -p tcp | grep 45000 || :
     ssh peer ifconfig bridge0 addr || :
     ssh peer netstat -ibn -I tap0 || :
-    ssh peer bhyvectl --vm="$g" --get-rip --vcpu=0 || :
+    ssh peer bhyvectl --vm="$g" --get-active-cpus --get-debug-cpus --get-suspended-cpus || :
+    for cpu in $(jot "$cpus" 0); do
+        ssh peer bhyvectl --vm="$g" --cpu="$cpu" --get-rip --get-rflags --get-intinfo || :
+    done
     ssh peer tail -n 12 /tmp/guest-console.log || :
     exit 1
 fi
@@ -99,6 +104,13 @@ rm /tmp/guest-observer.log
 ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* vtnet0 '
 ssh peer ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* tap0 '
 echo "PAIR MAC $mode tap0 -> vtnet0"
+if [ "$cpus" = 2 ]; then
+    # Reject an older image that never switched the worker between CPUs.
+    marker="BHYVE_MIGRATION_SMP count=$(cat /tmp/app-count) run=$(cat /tmp/app-id)"
+    ssh peer cat /tmp/guest-console.log | grep -Fq "$marker" ||
+        { echo "Missing two-CPU readback marker"; exit 1; }
+    echo "PAIR SMP $marker"
+fi
 
 # Stop the destination before independently reading its file-backed disks.
 ssh peer bhyvectl --vm="$g" --precopy=/tmp/app-final
