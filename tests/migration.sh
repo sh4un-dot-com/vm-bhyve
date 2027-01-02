@@ -16,8 +16,8 @@ dst="$fixture/dst/demo"
 fault=
 host=src
 fail(){ echo "migration: $*" >&2; cat "$fixture/output" "$log" >&2; exit 1; }
-seen(){ grep -qF "$1" "$log" || fail "expected $1"; }
-absent(){ if grep -qF "$1" "$log"; then fail "unexpected $1"; fi; }
+seen(){ grep -qF -- "$1" "$log" || fail "expected $1"; }
+absent(){ if grep -qF -- "$1" "$log"; then fail "unexpected $1"; fi; }
 setup(){
     rm -rf "$fixture"/{src,dst,running,received,staged}
     mkdir -p "$src" "$fixture/dst"
@@ -53,7 +53,15 @@ bhyvectl(){
     case "$2" in
         '') echo '--suspend-delta=<file>' ;;
         --check-snapshot) [ "$fault" != device ] ;;
+        --check-precopy-track) [ "$host" = src ] && [ "$fault" != device ] && [ "$fault" != untracked ] ;;
         --precopy=*) echo seed > "$path" ;;
+        --precopy-track=*)
+            [ "$fault" != track ] && [ -f "$fixture/running" ] || return 1
+            echo tracked > "$path" ;;
+        --precopy-refresh=*)
+            [ -f "$fixture/running" ] && [ -f "$src/.vm-migration/seed" ] &&
+                [ "$(cat "$path")" = tracked ] && [ "$fault" != refresh ] || return 1
+            echo refreshed >> "$path" ;;
         --suspend-delta=*)
             [ "$fault" != suspend ] || return 1
             echo delta >> "$path"
@@ -92,14 +100,22 @@ zfs(){
         get*' guid '*)
             if [ "$host" = dst ] && { [ "$fault" = guid ] ||
                 { [ "$fault" = child ] && [[ "$last" = */data@* ]]; } ||
+                { [ "$fault" = refresh_guid ] && [[ "$last" = *-s1b ]]; } ||
                 { [ "$fault" = final ] && [[ "$last" = *-s2 ]]; }; }; then echo 100; else echo 99; fi ;;
-        get*' written@'*) if [ "$fault" = dirty ]; then echo 1; else echo 0; fi ;;
+        get*' written@'*)
+            case "$fault:$*" in
+                dirty:*|refresh_dirty:*-s1b\ *) echo 1 ;;
+                written_error:*) echo 0; return 255 ;;
+                *) echo 0 ;;
+            esac ;;
         get*' mounted '*)
             if [ -d "$dst" ] && [ "$fault" != unmounted ]; then echo yes; else echo no; fi ;;
         get*' canmount '*) echo noauto ;;
         get*' mountpoint '*) echo "$dst" ;;
         'snapshot -r '*|'destroy -r '*|'set canmount=on '*) : ;;
-        'send -v '*|'send -p '*) printf 'zfs stream\n'; [ "$fault" != send ] ;;
+        'send -v '*|'send -p '*)
+            printf 'zfs stream\n'
+            [ "$fault" != send ] && [[ "$fault:$last" != refresh_send:*-s1b ]] ;;
         'receive '*)
             cat > "$fixture/received"
             [ "$fault" != receive ] || return 1
@@ -109,7 +125,11 @@ zfs(){
                     # The receiver sees the sent image, without subsequent
                     # local changes to the source handoff record.
                     rm -rf "$fixture/staged"
-                    cp -R "$src" "$fixture/staged" ;;
+                    cp -R "$src" "$fixture/staged" || return 1
+                    case "$fault" in
+                        changed) echo cpu=2 >> "$src/demo.conf" ;;
+                        marker) touch "$src/.vm-migration/ready" ;;
+                    esac ;;
                 *) mkdir -p "$vm_dir/${last##*/}"; cp "$src/demo.conf" "$src/disk.img" "$vm_dir/${last##*/}/" ;;
             esac ;;
         'mount dst/vms/demo') cp -R "$fixture/staged" "$dst" ;;
@@ -117,12 +137,21 @@ zfs(){
     esac
 }
 ssh() (
+    # A real peer starts a new shell and must enable its own pipeline checks.
+    set +o pipefail
     local vm_dir="$fixture/dst" host=dst VM_ZFS_DATASET=dst/vms
     [ "$1" != -n ] || { shift; exec </dev/null; }
     [ "$1" = -- ] && [ "$2" = target ] || exit 1
     shift 2
     if [ "$fault" = ssh ]; then exit 255; fi
     if [ "$fault" = arch ]; then VM_HOST_ARCH=arm64; fi
+    if [ "$*" = 'vm migrate -cd default check-zstd demo' ]; then
+        case "$fault" in
+            codec_version) echo zstd-ldm-v2; exit 0 ;;
+            codec_extra) printf 'zstd-ldm-v1\nextra\n'; exit 0 ;;
+            codec_lost) echo zstd-ldm-v1; exit 255 ;;
+        esac
+    fi
     case "$1" in
         vm) shift; cmd::parse "$@" ;;
         zfs|zpool) "$@" ;;
@@ -230,6 +259,8 @@ if migration::claim "$guard"; then fail "claimed a linked marker"; fi
 )
 setup; run -l
 seen 'src bhyvectl --vm=demo --precopy='
+absent '--precopy-track='
+absent '--precopy-refresh='
 seen 'src bhyvectl --vm=demo --suspend-delta='
 seen 'dst receive -u -x mountpoint -o canmount=noauto'
 seen 'start demo'; seen 'dst bhyvectl --vm=demo --get-vm-pid'
@@ -238,4 +269,49 @@ seen 'dst set canmount=on'; absent stop
 cmd::parse migrate recover status demo | grep -q 'acknowledged resume'
 if ( VM_DS_PATH="$vm_dir"; _name=demo; vm::lock_locked ) > "$fixture/block" 2>&1; then fail "unfenced source"; fi
 grep -q 'migration pending' "$fixture/block" || fail "missing source guard"
+
+# -D requests a running refresh, never a silent fallback to ordinary -l.
+for opt in -D -Dt -lDt -lD1 -lDn -lDx; do setup; reject "$opt"; absent 'src snapshot'; done
+for f in device untracked; do
+    setup "$f"; reject -lD
+    seen 'src bhyvectl --vm=demo --check-precopy-track'
+    absent 'src snapshot'; absent 'src bhyvectl --vm=demo --precopy'
+    [ ! -e "$src/.vm-migration" ] || fail 'unsupported tracker changed storage'
+done
+setup; run -lDp -d default
+seen 'src bhyvectl --vm=demo --check-precopy-track'
+absent 'src snapshot'; absent 'src bhyvectl --vm=demo --precopy'
+grep -q 'tracked RAM refresh' "$fixture/output" || fail 'plan omitted running refresh'
+[ ! -e "$src/.vm-migration" ] || fail 'tracked preflight changed storage'
+for f in track guid dirty written_error changed marker refresh refresh_send refresh_guid refresh_dirty; do
+    setup "$f"; reject -lD
+    absent 'src bhyvectl --vm=demo --suspend-delta='; absent 'start demo'; absent stop
+    [ -f "$src/.vm-migration/seed" ] && [ -f "$fixture/running" ] || fail "lost seed or writer on $f"
+    case "$f" in
+        track|guid|dirty|written_error|changed|marker) absent 'src bhyvectl --vm=demo --precopy-refresh=' ;;
+        refresh) absent '-s1b' ;;
+        *) seen 'src bhyvectl --vm=demo --precopy-refresh=' ;;
+    esac
+    [ "$f" != marker ] || continue
+    id=$(device::file_get "$src/.vm-migration/seed" attempt)
+    cmd::parse migrate recover cancel-seed demo "$id" > "$fixture/output" || fail "cancel after $f"
+    [ ! -e "$src/.vm-migration" ] && [ -f "$fixture/running" ] || fail "seed cleanup after $f"
+    absent 'src destroy'
+done
+setup; run -lD
+id=$(device::file_get "$src/.vm-migration/complete" attempt)
+base=src/vms/demo@"$id"
+seen 'src bhyvectl --vm=demo --precopy-track='
+seen 'src bhyvectl --vm=demo --precopy-refresh='
+seen "src send -p -i $base-s1 $base-s1b"
+seen "src send -p -i $base-s1b $base-s2"
+seen 'src bhyvectl --vm=demo --suspend-delta='
+seen 'start demo'; absent stop
+[ "$(cat "$fixture/staged/.vm-migration/ram")" = $'tracked\nrefreshed\ndelta' ] || fail 'wrong final RAM'
+[ "$(grep -c '^dst receive -u -x mountpoint -o canmount=noauto' "$log")" = 3 ] || fail 'missing fenced receive'
+for stage in s1 s1b; do
+    seen "dst get -H -p -o value written@$id-$stage dst/vms/demo"
+    seen "src destroy -r $base-$stage"
+done
+[ -f "$src/.vm-migration/confirmed" ] && [ ! -e "$dst/.vm-migration" ] || fail 'tracked migration handoff'
 echo 'migration: ok'

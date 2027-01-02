@@ -412,9 +412,11 @@ Usage:
 
 Options:
     -p              Check source and destination without transferring
-    -l              Experimental amd64 RAM pre-copy and resume (-p, -d, -C, -M)
+    -l              Experimental amd64 RAM pre-copy and resume (-p, -d, -C, -D, -M, -Z)
+    -D              With -l, refresh tracked RAM and send once more before pausing
     -M              Reuse a private OpenSSH connection for this migration
     -C              Send compressed ZFS blocks when both pools support them
+    -Z              With -l, match repeated data within each send using Zstandard (64 MiB window)
     -n              Leave the remote guest stopped
     -r <name>       Rename the guest on the remote host
     -d <datastore>  Remote guest datastore

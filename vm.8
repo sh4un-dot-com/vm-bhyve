@@ -411,7 +411,7 @@
 .Ar name
 .Nm
 .Cm migrate
-.Op Fl CMpln12tx
+.Op Fl CDMZpln12tx
 .Op Fl r Ar name
 .Op Fl i Ar snapshot
 .Op Fl d Ar datastore
@@ -2215,7 +2215,7 @@ This command never boots a guest, replays a checkpoint, removes snapshots
 or contacts the peer.
 .It Xo
 .Cm migrate
-.Op Fl CMpln12tx
+.Op Fl CDMZpln12tx
 .Op Fl r Ar name
 .Op Fl i Ar snapshot
 .Op Fl d Ar datastore
@@ -2257,6 +2257,30 @@ If LZ4 and Zstandard support cannot be confirmed, report the fallback
 and use standard sends.
 Use large blocks when supported on both sides of a single migration.
 Encrypted restart transfers still use raw sends.
+.It Fl D
+With
+.Fl l ,
+refresh tracked RAM pages once while the source runs and send an extra
+incremental ZFS snapshot before pausing.
+The source must support pre-copy tracking on the running guest.
+Check support with
+.Cm migrate Fl lDp .
+Tracking may reduce the final transfer size but can miss device writes.
+The paused memory comparison still covers all guest RAM.
+The receiver retains a third snapshot containing sensitive RAM.
+.It Fl Z
+With
+.Fl l ,
+use Zstandard long-distance matching on each ZFS stream before SSH.
+The 64 MiB history window can reduce traffic for repeated data in
+different records.
+Each send starts with an empty history.
+The option leaves pool deduplication settings unchanged.
+Both hosts must pass a codec test during preflight.
+Unique data can cost more CPU time and memory for little bandwidth saving.
+If combined with
+.Fl C ,
+the encoder receives the ZFS stream after native block compression.
 .It Fl l
 Experimentally migrate a running UEFI guest on matched amd64 hosts.
 Requires a snapshot-enabled kernel and bhyve, suspend enabled on both
@@ -2264,7 +2288,9 @@ hosts, virtual devices that can be paused, and file-backed disks in
 one unencrypted guest dataset.
 Only
 .Fl C ,
+.Fl D ,
 .Fl M ,
+.Fl Z ,
 .Fl p
 and
 .Fl d

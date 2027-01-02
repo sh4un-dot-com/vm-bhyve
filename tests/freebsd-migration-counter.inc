@@ -126,5 +126,5 @@ VM_TEST_ROOT="${fixture}/counter-peer"
 must counter_reap
 test "${first}" -gt 0
 test "${last}" -gt "${first}"
-test "${after}" -gt "${last}"
+test "${after}" -gt "$((last + 1))"
 echo "migration-counter: ok"

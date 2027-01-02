@@ -14,10 +14,27 @@ case "$(ifconfig vtnet0)" in
     *52:54:00:32:10:02*) hostname sender; ip=2 ;;
     *) echo "No private test NIC"; halt -p; exit 1 ;;
 esac
-ifconfig vtnet0 inet "192.0.2.$ip/30" up
+if [ -f /lab/app-mode ]; then
+    # Keep the guest on this private Ethernet segment across cutover.
+    # The sender must not pin the guest MAC to its now-unused TAP.
+    kldload -n bridgestp && kldload -n if_bridge && kldload -n nmdm &&
+        sysctl net.link.tap.up_on_open=1 &&
+        ifconfig tap0 create up && ifconfig vtnet0 up &&
+        ifconfig bridge0 create &&
+        ifconfig bridge0 ether "02:00:00:20:00:0$ip" &&
+        ifconfig bridge0 addm vtnet0 addm tap0 -learn tap0 &&
+        ifconfig bridge0 inet "192.0.2.$ip/24" up || { halt -p; exit 1; }
+    (stty raw -echo; cat) </dev/nmdm0B >/tmp/guest-console.log &
+else
+    ifconfig vtnet0 inet "192.0.2.$ip/30" up
+fi
 truncate -s 768M /tmp/vdev
 zpool create -o cachefile=none -O compression=lz4 -m /tmp/vms pool /tmp/vdev || exit 1
 zfs create pool/guests
+if [ -x /lab/progress ]; then
+    /lab/progress &
+    observer=$!
+fi
 if [ "$ip" = 1 ]; then
     /usr/sbin/sshd -f /lab/server.conf -E /tmp/sshd.log || cat /tmp/sshd.log
     echo "Receiver listening"
@@ -33,5 +50,9 @@ else
     echo PAIR_RC=$?
     for log in /tmp/guest*.log; do [ ! -f "$log" ] || tail -15 "$log"; done
     ssh -F /lab/client.conf peer touch /tmp/finish
+fi
+if [ -n "$observer" ]; then
+    kill "$observer"
+    wait "$observer" 2>/dev/null
 fi
 halt -p

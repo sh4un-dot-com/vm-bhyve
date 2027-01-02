@@ -307,11 +307,14 @@ To move a guest between prepared FreeBSD/ZFS hosts, start with the
 [migration playbook](migration.md). The default transfer uses ZFS over
 SSH and shuts down an active guest for the last incremental send.
 Matching Adamantium builds can also test experimental RAM pre-copy
-and resume with `-l`.
+and resume with `-l`. On a source with page tracking, `-lD` adds a
+running RAM refresh and a third ZFS transfer. If the same bytes occur
+in different disk or RAM records, try [long-distance matching](migration.md#repeated-data-in-a-live-transfer)
+with `-lZ`. This leaves storage deduplication settings unchanged.
 
 ```sh
 vm migrate -p -d fast devbox admin@otherhost
 vm migrate -n -d fast devbox admin@otherhost
 ```
 
-The example leaves the target guest stopped, allowing a review of host networking, dataset paths and virtual hardware before starting it. It assumes an existing target datastore named `fast` and administrative SSH access to the target vm-bhyve CLI. Use `-t` for a triple-snapshot transfer, or `-1` and `-2 -i <snapshot>` for explicitly staged migrations. Review `vm help migrate` for supported options. Source guests with PCI passthrough or disks external to the dataset need a separately planned transfer. Retain the original guest until recovery or migration verification is complete.
+The example leaves the target guest stopped, allowing a review of host networking, dataset paths and virtual hardware before starting it. It assumes an existing target datastore named `fast` and administrative SSH access to the target vm-bhyve CLI. For restart migration, use `-t` for a triple-snapshot transfer, or `-1` and `-2 -i <snapshot>` for explicitly staged migrations. Review `vm help migrate` for supported options. Source guests with PCI passthrough or disks external to the dataset need a separately planned transfer. Retain the original guest until recovery or migration verification is complete.

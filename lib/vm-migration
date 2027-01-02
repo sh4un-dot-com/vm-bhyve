@@ -47,7 +47,7 @@ migration::run(){
     local OPTIND=1 _opt _config="" _ds=default _start=1 _stage="" _inc="" _triple="" _destroy=""
     local _name _host _rname="" _mode=restart _plan="" _running="" _pid="" _rdataset
     local _root _dest _path _snap1="" _snap2="" _snap3="" _base="" _stamp _info _target=new _conf
-    local _compressed="" _send_flags=""
+    local _compressed="" _send_flags="" _refresh="" _stream_codec=""
 
     if [ "$1" = recover ]; then
         shift
@@ -65,11 +65,13 @@ migration::run(){
         return $?
     fi
 
-    while getopts cCMpln12txr:d:i: _opt; do
+    while getopts cCDMZpln12txr:d:i: _opt; do
         case "$_opt" in
             c) _config=1 ;;
             M) _multiplex=1 ;;
             C) _compressed=1 ;;
+            D) _refresh=1 ;;
+            Z) _stream_codec=zstd ;;
             p) _plan=1 ;;
             l) _mode=live ;;
             r) _rname="${OPTARG}" ;;
@@ -84,6 +86,10 @@ migration::run(){
     done
     shift $((OPTIND - 1))
     util::check_name "${_ds}" || util::err "invalid destination datastore"
+    [ -z "${_refresh}" ] || { [ "${_mode}" = live ] && [ -z "${_config}" ]; } ||
+        util::err "-D requires a live migration with -l"
+    [ -z "${_stream_codec}" ] || { [ "${_mode}" = live ] && [ -z "${_config}" ]; } ||
+        util::err "-Z requires a live migration with -l"
     if [ -n "${_config}" ]; then
         migration::peer "${_ds}" "$@"
         return $?
@@ -100,7 +106,7 @@ migration::run(){
     [ "${_stage}" != 1 ] || [ -z "${_destroy}" ] || util::err "cannot remove the source after stage 1"
     if [ "${_mode}" = live ]; then
         [ -z "${_stage}${_inc}${_triple}${_destroy}" ] && [ "${_name}" = "${_rname}" ] && [ -n "${_start}" ] ||
-            util::err "experimental -l supports only -C, -M, -p and -d"
+            util::err "experimental -l supports only -C, -D, -M, -Z, -p and -d"
     fi
 
     datastore::get_guest "${_name}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "source guest requires a ZFS datastore"
@@ -137,7 +143,12 @@ migration::run(){
         [ "$(zfs list -H -r -t filesystem,volume -o name "${_root}")" = "${_root}" ] &&
             [ "$(zfs get -H -o value encryption "${_root}")" = off ] ||
             util::err "-l requires a single unencrypted ZFS filesystem"
-        bhyvectl --vm="${_name}" --check-snapshot || util::err "running guest cannot be checkpointed"
+        if [ -n "${_refresh}" ]; then
+            bhyvectl --vm="${_name}" --check-precopy-track ||
+                util::err "-D requires pre-copy tracking support on the running source guest"
+        else
+            bhyvectl --vm="${_name}" --check-snapshot || util::err "running guest cannot be checkpointed"
+        fi
     fi
     if [ -n "${_multiplex}" ]; then
         migration::multiplex
@@ -153,11 +164,18 @@ migration::remote(){
     [ "${_info}" = "v1|${_stamp}|${_rdataset}" ] || util::err "incompatible peer, architecture or checkpoint platform"
     _dest="${_rdataset}/${_rname}"
     backup::valid_dataset "${_dest}" || util::err "invalid remote migration dataset"
+    if [ "${_stream_codec}" = zstd ]; then
+        migration::probe_zstd >/dev/null || util::err "local Zstandard long-distance matching is unavailable"
+        _info=$(migration::ssh -n -- "${_host}" vm migrate -cd "${_ds}" check-zstd "${_rname}") &&
+            [ "${_info}" = zstd-ldm-v1 ] || util::err "destination lacks compatible Zstandard migration support"
+        echo "  * Zstandard long-distance matching within each send (64 MiB window)"
+    fi
     if [ -n "${_compressed}" ]; then migration::compression || return 1; fi
     [ -z "${_inc}" ] || migration::verify "${_inc}"
     echo "  * ${_root} -> ${_host}:${_dest}"
     if [ "${_mode}" = live ]; then
         echo "  * experimental RAM pre-copy, paused final scan and destination resume"
+        [ -z "${_refresh}" ] || echo "  * one tracked RAM refresh and an extra incremental send before suspension"
     elif [ -n "${_running}" ] && [ "${_stage}" != 1 ]; then
         echo "  * disk transfer with guest shutdown${_start:+ and remote restart}"
     else
@@ -167,6 +185,37 @@ migration::remote(){
     backup::lock_guest "${_name}" || return 1
     profile::guard migration::transfer
 }
+
+# Limit match history to this stream and one 64 MiB window. No per-pool
+# dedup table, shared dictionary or persistent copy of guest data.
+migration::encode(){
+    zstd -q -1 --single-thread --long=26 --check -c
+}
+
+migration::decode(){
+    zstd -q -d -c -M64M --no-pass-through
+}
+
+# Verify the actual tools and shell pipeline behavior before creating a seed.
+migration::probe_zstd() (
+    set -o pipefail || return 1
+    local _reply
+    _reply=$(printf '%s' zstd-ldm-v1 | migration::encode | migration::decode) &&
+        [ "${_reply}" = zstd-ldm-v1 ] || return 1
+    echo "${_reply}"
+)
+
+migration::send_zstd() (
+    set -o pipefail || return 1
+    migration::encode | migration::ssh -- "$1" vm migrate -cd "${_ds}" receive-zstd "${_rname}" "$2"
+)
+
+# A decoder can emit the complete ZFS stream before detecting a bad footer.
+# Require both stages to succeed even if receive already created the snapshot.
+migration::receive_zstd() (
+    set -o pipefail || return 1
+    migration::decode | zfs receive -u -x mountpoint -o canmount=noauto "$1"
+)
 
 # A raw send already preserves compressed blocks. Never downgrade an
 # encrypted tree based on an unavailable feature or encryption probe.
@@ -271,7 +320,7 @@ migration::platform(){
 }
 
 # The peer resolves its own datastore path. Paths never pass through the
-# remote shell. Only validated names, snapshot suffixes and GUIDs do.
+# remote shell. Only validated names, datasets, snapshot suffixes and GUIDs do.
 migration::peer(){
     local _ds="$1" _op="$2" _guest="$3" _mode="$4" _arg="$5" _stamp _dir _dataset _list
     datastore::get "${_ds}" && [ "${VM_DS_ZFS}" = 1 ] || util::err "ZFS datastore unavailable"
@@ -284,6 +333,11 @@ migration::peer(){
         util::err "destination guest is already in use"
     fi
     case "${_op}" in
+        check-zstd)
+            [ "$#" -eq 3 ] && migration::probe_zstd ;;
+        receive-zstd)
+            [ "$#" -eq 4 ] && [ "${_mode}" = "${_dataset}" ] || return 1
+            migration::receive_zstd "${_dataset}" ;;
         inspect)
             _stamp=$(migration::platform "${_mode}") || util::err "destination lacks migration support"
             _list=$(zfs list -H -d 1 -o name "${VM_DS_ZFS_DATASET}") || return 1
@@ -450,17 +504,33 @@ migration::recover(){
     esac
 }
 
+# Recheck the current base before each running refresh and before cutover.
+# A failed SSH command may still have printed a value.
+migration::check_base(){
+    local _written
+    migration::unchanged
+    [ -n "${_running}" ] || return 0
+    migration::verify "${_base}"
+    if [ "${_mode}" = live ]; then
+        _written=$(migration::ssh -n -- "${_host}" zfs get -H -p -o value "written@${_base}" "${_dest}") &&
+            [ "${_written}" = 0 ] || util::err "destination changed or could not be verified after pre-copy"
+        [ "$(migration::phase "${_tmp}")" = seed ] && [ "$(device::file_get "${_tmp}/seed" attempt)" = "${_id}" ] ||
+            util::err "source migration guard changed during pre-copy"
+    fi
+}
+
 # Serialize lifecycle operations through the last transfer and confirmed
 # remote launch. Never fall back to a cold boot or force a guest off.
 migration::transfer(){
-    local _tmp="${_path}/.vm-migration" _snap _guid _count=0 _id
+    local _tmp="${_path}/.vm-migration" _snap _guid _count=0 _id _seed_cmd=--precopy
     migration::unchanged
     _id="$(date +%Y%m%d%H%M%S)-$$"
     if [ "${_mode}" = live ]; then
         migration::seed_record || util::err "cannot record the source migration attempt"
         echo "  * attempt ${_id}. If interrupted, run vm migrate recover status ${_name}"
         echo "  * copying RAM while ${_name} runs"
-        if ! bhyvectl --vm="${_name}" --precopy="${_tmp}/ram"; then
+        [ -z "${_refresh}" ] || _seed_cmd=--precopy-track
+        if ! bhyvectl --vm="${_name}" "${_seed_cmd}=${_tmp}/ram"; then
             util::err "RAM pre-copy failed, inspect ${_tmp}"
         fi
     fi
@@ -474,17 +544,20 @@ migration::transfer(){
             return 0
         fi
     fi
-    if [ -n "${_triple}" ]; then
+    if [ -n "${_triple}${_refresh}" ]; then
+        if [ -n "${_refresh}" ]; then
+            migration::check_base
+            echo "  * refreshing tracked RAM pages while ${_name} runs"
+            bhyvectl --vm="${_name}" --precopy-refresh="${_tmp}/ram" ||
+                util::err "RAM refresh failed, inspect ${_tmp}"
+        fi
         _snap2="${_id}-s1b"
         migration::send "${_snap2}" "${_base}"
         _base="${_snap2}"
     fi
-    migration::unchanged
+    migration::check_base
     if [ -n "${_running}" ]; then
-        migration::verify "${_base}"
         if [ "${_mode}" = live ]; then
-            [ "$(migration::ssh -n -- "${_host}" zfs get -H -p -o value "written@${_base}" "${_dest}")" = 0 ] ||
-                util::err "destination changed after pre-copy"
             echo "  * suspending and updating changed RAM pages"
             mv "${_tmp}/seed" "${_tmp}/suspending" || return 1
             hostname > "${_path}/suspending.lock" || return 1
@@ -559,7 +632,7 @@ migration::send(){
     zfs snapshot -r "${_root}@${_snap}" || util::err "failed to snapshot guest"
     if [ "${_mode}" = live ]; then
         # Independent stream, no unrelated snapshots or external origins.
-        backup::transfer "${_root}@${_snap}" "${_inc:+${_root}@${_inc}}" "${_host}" "${_dest}" "${_flags}" "" -p filesystem live ||
+        backup::transfer "${_root}@${_snap}" "${_inc:+${_root}@${_inc}}" "${_host}" "${_dest}" "${_flags}" "" -p filesystem live "${_stream_codec}" ||
             util::err "checkpoint transfer failed, source retained"
     elif zfs::external_origins "${_root}"; then
         _list=$(zfs::send_datasets "${_root}") || util::err "cannot list guest datasets"

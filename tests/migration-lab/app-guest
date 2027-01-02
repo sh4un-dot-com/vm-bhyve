@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Use the same firmware, PCI slots and MAC before and after migration.
+set -eu
+[ -f /lab/app-mode ] && [ "$1" = guestlinux ] || exit 1
+g=$1
+shift
+dir=/tmp/vms/guests/$g
+exec /usr/sbin/bhyve -c 1 -m 384M -AHP -s 0,hostbridge -s 1,lpc \
+    -s "2,virtio-blk,$dir/boot.raw" -s "3,virtio-blk,$dir/scratch.raw" \
+    -s 4,virtio-net,tap0,mac=58:9c:fc:01:52:03 -l com1,/dev/nmdm0A \
+    -l bootrom,/lab/BHYVE_UEFI.fd "$@" "$g"

@@ -23,10 +23,43 @@ install -m 555 "$BUILD/vmm.ko" "$d/boot/kernel/vmm.ko"
 install -m 555 "$BUILD/vm-lockfd" "$d/lab/"
 install -m 555 vm "$d/usr/bin/vm"
 install -m 555 rc "$d/etc/rc"
-install -m 555 compare.sh "$d/lab/runpair"
-cc -c "$SRC/tools/regression/vmm/snapshot-precopy/pit.S" -o "$work/pit.o"
-objcopy -O binary -j .text "$work/pit.o" "$d/lab/pit.bin"
-[ "$(wc -c < "$d/lab/pit.bin")" -eq 65536 ]
+case "${APP:-}" in
+    '') install -m 555 compare.sh "$d/lab/runpair" ;;
+    l|lM|lMC|lDMC|lMCZ|lDMCZ)
+        [ "${TRACK:-0}/${PROGRESS:-0}/${DISK:-text}" = 0/0/text ] ||
+            { echo 'APP runs separately from the firmware workloads' >&2; exit 1; }
+        install -m 555 application.sh "$d/lab/runpair"
+        install -m 555 app-guest "$BUILD/migration" "$d/lab/"
+        install -m 444 "$BUILD/linux-boot.raw" "$BUILD/BHYVE_UEFI.fd" "$d/lab/"
+        echo "$APP" > "$d/lab/app-mode"
+        ;;
+    *) echo 'APP must be l, lM, lMC, lDMC, lMCZ or lDMCZ' >&2; exit 1 ;;
+esac
+case "${PROGRESS:-0}" in
+    0) ;;
+    1) install -m 555 "$BUILD/progress" "$d/lab/" ;;
+    *) echo 'PROGRESS must be 0 or 1' >&2; exit 1 ;;
+esac
+case "${DISK:-text}" in
+    text) ;;
+    repeat|unique) echo "$DISK" > "$d/lab/disk-pattern" ;;
+    *) echo 'DISK must be text, repeat or unique' >&2; exit 1 ;;
+esac
+rom=pit
+case "${TRACK:-0}" in
+    0) ;;
+    1) touch "$d/lab/track" ;;
+    burst)
+        rom=burst
+        install -m 555 "$BUILD/burst" "$d/lab/"
+        ;;
+    *) echo 'TRACK must be 0, 1 or burst' >&2; exit 1 ;;
+esac
+if [ ! -f "$d/lab/app-mode" ]; then
+    cc -c "$SRC/tools/regression/vmm/snapshot-precopy/$rom.S" -o "$work/rom.o"
+    objcopy -O binary -j .text "$work/rom.o" "$d/lab/rom.bin"
+    [ "$(wc -c < "$d/lab/rom.bin")" -eq 65536 ]
+fi
 cat > "$d/boot/loader.conf" <<'EOF'
 console="comconsole"
 comconsole_speed="115200"
@@ -68,8 +101,9 @@ EOF
 xorriso -as mkisofs -R -uid 0 -gid 0 -V ADAMPAIR -b boot/cdboot \
     -no-emul-boot -o "$work/pair.iso" "$d" >"$work/iso.log" 2>&1 ||
     { tail -10 "$work/iso.log"; exit 1; }
-if ! python3 boot.py "$work" "${RTT_MS:-40}"; then
-    tail -35 "$work/src.log" "$work/dst.log"
+if ! python3 boot.py "$work" "${RTT_MS:-40}" "${RATE_MBIT:-0}"; then
+    tail -n 35 "$work/src.log" "$work/dst.log"
+    for log in "$work"/*.qemu.log; do [ ! -s "$log" ] || tail -n 10 "$log"; done
     exit 1
 fi
-grep -E '^PAIR|^real [0-9]|RAM bytes|compressed|falling back|reusing' "$work/src.log"
+grep -E '^PAIR|^APP |^real [0-9]|RAM bytes|compressed|matching|falling back|reusing' "$work/src.log"

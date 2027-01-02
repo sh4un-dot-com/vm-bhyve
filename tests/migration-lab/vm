@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause
 # Keep the actual command, guards and migration protocol. Substitute the
-# counter ROM and a small worker for an installed UEFI guest service.
+# lab guest and a small worker for an installed UEFI guest service.
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 [ "$1" = migrate ] && [ -f /lab/client.conf ] || exit 1
 cd /lab || exit 1
@@ -17,9 +17,25 @@ vm::bhyve_pid(){ bhyvectl --vm="$1" --get-vm-pid 2>/dev/null | awk '/vm pid:/ {p
 core::__start(){
     dir="${vm_dir}/$1/.vm-migration"
     migration::claim "$dir" && ! migration::claim "$dir" || return 1
+    if [ -f /lab/app-mode ]; then
+        daemon -f -o "/tmp/$1.log" /lab/app-guest "$1" -r "$dir/ram" 6>&- 9>&-
+        return $?
+    fi
     daemon -f -o "/tmp/$1.log" /usr/sbin/bhyve -HP -c 1 -m 64M -s 0,hostbridge \
-        -s "2,virtio-blk,${vm_dir}/$1/disk.img" -s 31,lpc -l bootrom,/lab/pit.bin \
+        -s "2,virtio-blk,${vm_dir}/$1/disk.img" -s 31,lpc -l bootrom,/lab/rom.bin \
         -r "$dir/ram" "$1" 6>&- 9>&-
 }
 ssh(){ /usr/bin/ssh -F /lab/client.conf "$@"; }
+if [ -x /lab/burst ] && [ "$(hostname)" = sender ]; then
+    # The fixture alone supplies the workload and records NIC statistics.
+    bhyvectl(){
+        case "$2" in
+            --suspend-delta=*) netstat -ibn -I vtnet0 > /tmp/before-pause || return 1 ;;
+        esac
+        command bhyvectl "$@" || return 1
+        case "$2" in
+            --precopy=*|--precopy-track=*) /lab/burst trigger "/dev/vmm/${1#--vm=}" ;;
+        esac
+    }
+fi
 cmd::parse "$@"

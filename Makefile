@@ -112,6 +112,7 @@ clean:
 	rm -f vm-lockfd vm-waitchange
 
 test: test-shell test-ui test-docs
+	$(PYTHON_TEST) -B tests/migration-lab/test_boot.py
 
 test-shell: vm-lockfd vm-waitchange
 	@set -e; case $$(uname -s) in FreeBSD|MidnightBSD) shell=sh ;; *) shell=bash ;; esac; \

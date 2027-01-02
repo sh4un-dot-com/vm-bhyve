@@ -73,6 +73,9 @@ cleaned(){
     absent 'direct '
 }
 
+zpool(){ printf 'feature@lz4_compress\tactive\nfeature@zstd_compress\tenabled\nfeature@large_blocks\tenabled\n'; }
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 # A backup must keep its own SSH options even with a stale caller variable.
 setup
 _migration_socket="$fixture/absent" backup::transfer src/vms/demo@seed "" target dst/backup "" "" > "$fixture/output" ||
@@ -80,7 +83,6 @@ _migration_socket="$fixture/absent" backup::transfer src/vms/demo@seed "" target
 seen 'direct -o BatchMode=yes -o ConnectTimeout=15 -- target zfs receive'
 grep -qx 'zfs stream' "$fixture/received" || fail 'backup lost stdin'
 
-zpool(){ printf 'feature@lz4_compress\tactive\nfeature@zstd_compress\tenabled\nfeature@large_blocks\tenabled\n'; }
 setup probe_lost; reject -lMC; cleaned
 seen 'zpool get'; absent 'src snapshot'; absent 'src bhyvectl --vm=demo --precopy='
 grep -qF 'SSH connection lost' "$fixture/output" || fail 'lost transport allowed a compression fallback'
@@ -105,6 +107,14 @@ seen 'mux -- target vm migrate -cd default resume demo '
 [ "$(grep -c '^mux -- target zfs receive -u' "$log")" = 2 ] || fail 'missing live stream'
 grep -qx 'zfs stream' "$fixture/received" || fail 'receive lost stdin'
 seen 'start demo'
+
+setup; run -lDMC -d default; cleaned
+seen 'mux -- target vm migrate -cd default inspect demo live new'
+seen 'mux -- target vm migrate -cd default resume demo '
+[ "$(grep -c '^mux -- target zfs receive -u' "$log")" = 3 ] || fail 'missing tracked stream'
+[ "$(grep -c '^src send -p -c -L -i ' "$log")" = 2 ] || fail 'missing compressed incremental'
+setup refresh; reject -lDMC; cleaned
+absent 'src bhyvectl --vm=demo --suspend-delta='; absent 'start demo'
 
 setup; run -Mt; cleaned
 [ "$(grep -c '^mux -- target zfs receive -x' "$log")" = 3 ] || fail 'missing restart stream'

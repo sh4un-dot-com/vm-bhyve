@@ -15,6 +15,8 @@ noninteractive access before scheduling downtime.
 | Reduce the last disk delta | `vm migrate -t -d fast devbox admin@node2` | Runs through two sends, then shuts down and boots on node2 |
 | Check stateful transfer | `vm migrate -lp -d fast devbox admin@node2` | Checks the running device set and both builds |
 | Test stateful transfer | `vm migrate -l -d fast devbox admin@node2` | Runs during RAM and disk pre-copy, pauses for the final comparison and resumes from the checkpoint |
+| Refresh RAM before pausing | `vm migrate -lD -d fast devbox admin@node2` | Runs through an additional incremental transfer before the same final comparison |
+| Reduce repeated data in a live transfer | `vm migrate -lZ -d fast devbox admin@node2` | Uses a 64 MiB Zstandard match window for each send |
 
 ## Before the first transfer
 
@@ -115,7 +117,7 @@ Check the running instance directly with `bhyvectl --vm=devbox --check-snapshot`
    guest RAM. Long zero runs can remain sparse. The first ZFS stream
    arrives unmounted with
    `canmount=noauto`. Never boot this image.
-2. After verifying the first transfer, `--suspend-delta` stops vCPUs and
+2. After verifying the last running transfer, `--suspend-delta` stops vCPUs and
    devices, compares every byte and writes only changed 4 KiB pages.
    It saves the kernel, CPU and device state alongside RAM. The pause
    includes the full comparison, final ZFS send and restore. The final
@@ -131,8 +133,71 @@ Check the running instance directly with `bhyvectl --vm=devbox --check-snapshot`
 The source stays blocked after success. This is a local guard against a
 second managed start. It cannot fence another host, prevent a direct
 bhyve invocation, or provide quorum. Keep the destination under
-exclusive control throughout the transfer. Use only `-d`, `-p`, `-M` and `-C` with
-`-l`. An ordinary restart migration remains available separately.
+exclusive control throughout the transfer. Use only `-d`, `-p`, `-M`, `-C`,
+`-D` and `-Z` with `-l`. An ordinary restart migration remains available separately.
+
+### Repeated data in a live transfer
+
+Try `-Z` when a disk or RAM image contains repeated blocks several MiB
+apart and network bandwidth limits the transfer. Both hosts need a
+matching manager and a compatible `zstd` command. Preview the operation
+with `-p`. The preview runs a small codec test on each host. It does
+not read the guest's disk to estimate savings.
+
+```sh
+vm migrate -lMZp -d fast devbox admin@node2
+vm migrate -lMZ -d fast devbox admin@node2
+```
+
+Zstandard replaces repeated byte sequences with references to earlier
+bytes in the same stream. The sender uses level one, a single compression
+thread and a 64 MiB history window. Budget extra memory for the codec
+on both hosts in addition to the window. The decoder runs before
+`zfs receive`. Each incremental send starts fresh. No history is shared
+across guests, no dictionary is saved and pool deduplication stays
+unchanged. ZFS incrementals already omit unchanged records.
+
+Use `-C` with `-Z` to match bytes in the native compressed ZFS stream.
+Compare both settings on representative data. Already compressed or
+unique records can cost CPU and extra time for little benefit. On a
+fast link, try `-lMC` first. For a write burst during the initial send,
+`-lDMCZ` also adds the running refresh described below.
+
+The sender checks the ZFS send, encoder and SSH exit statuses. The
+receiver checks the decoder and ZFS receive statuses. A truncated frame
+can fail its final check after a snapshot reaches the destination.
+Keep the receiver unmounted and follow the interrupted transfer procedure
+if any stage fails.
+
+### Refresh RAM while the guest runs
+
+Try `-lD` when the guest writes a lot of RAM during a long initial send.
+The extra transfer can reduce the amount left to send during the pause.
+It also costs time, bandwidth and space for a third snapshot. Measure
+both total time and service interruption with a representative workload.
+
+```sh
+vm migrate -lDp -d fast devbox admin@node2
+vm migrate -lD -d fast devbox admin@node2
+```
+
+The source runs `bhyvectl --vm=devbox --check-precopy-track` during
+preflight. This checks the running guest's devices and tracking support.
+An unsupported source fails before creating a seed. The destination uses
+the same restore protocol as `-l`.
+
+1. The source uses `--precopy-track` for the first RAM image and sends
+   the initial snapshot (`-s1`).
+2. After checking the source, matching snapshot GUIDs and zero writes on
+   the receiver, `--precopy-refresh` updates the seed using tracked pages.
+   The source sends the resulting RAM and disk changes (`-s1b`). Both
+   running images remain inconsistent and must stay unmounted on the peer.
+3. The sender repeats the checks against `-s1b` before `--suspend-delta`.
+   Tracking can miss writes from emulated devices. The paused comparison
+   still checks all RAM before sending the final increment (`-s2`).
+
+If the refresh or either running transfer fails, the manager stops
+before suspension. Follow the incomplete pre-copy procedure below.
 
 ## Interrupted transfers and retirement
 
@@ -155,7 +220,7 @@ zfs list -t all
 | Checkpoint files present | Record the attempt ID, source, destination and final snapshot GUIDs. A complete RAM image alone cannot establish which disks match it. Follow the checkpoint procedure below |
 | Remote resume requested, outcome uncertain | Assume the destination may already be running. Keep the source blocked even if SSH failed |
 | The destination is armed or has claimed the checkpoint | Inspect the destination log, disk writes and service state. Never rearm a consumed checkpoint or replay it over newer disk contents |
-| Destination services and writes are verified | Retire the fenced source under the site's retention policy. Inventory both received migration snapshots with `zfs list -t snapshot`. They retain RAM even after active files have been removed |
+| Destination services and writes are verified | Retire the fenced source under the site's retention policy. Inventory all received migration snapshots with `zfs list -t snapshot`. Two snapshots (`-l`) or three (`-lD`) retain RAM after active files have been removed |
 
 ### Cancel a failed pre-copy
 

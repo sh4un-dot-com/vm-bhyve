@@ -28,6 +28,10 @@ backup::lock_guest(){
 backup::transfer() (
     local _source="$1" _base="$2" _host="$3" _destination="$4" _flags="$5" _rate="$6"
     local _mode="${7:--R}" _type="${8:-filesystem}" _migration="$9" _mountopt="-x mountpoint"
+    local _codec="${10:-}"
+    if [ -n "${_codec}" ]; then
+        [ "${_migration}" = live ] && [ "${_codec}" = zstd ] || return 1
+    fi
     # EXIT runs after FreeBSD sh pops locals. Keep the FIFO and child
     # identities in this subshell, independent of any caller variables.
     _stream_pid="" _stream_buffer_pid=""
@@ -45,8 +49,8 @@ backup::transfer() (
         _receive="${_stream_tmp}/limited"
     fi
     if [ "${_migration}" = live ] && [ -n "${_base}" ]; then
-        # The guest is suspended for this increment. Avoid the extra
-        # send-size estimation pass performed by zfs send -v.
+        # Skip the zfs send -v size estimate for live increments, including
+        # the final transfer while the guest is suspended.
         zfs send "${_mode}" ${_flags} -i "${_base}" "${_source}" > "${_stream_tmp}/stream" &
     elif [ -n "${_base}" ]; then
         zfs send -v "${_mode}" ${_flags} -i "${_base}" "${_source}" > "${_stream_tmp}/stream" &
@@ -55,7 +59,9 @@ backup::transfer() (
     fi
     _stream_pid=$!
     [ "${_type}" != volume ] || _mountopt=""
-    if [ "${_migration}" = live ]; then
+    if [ "${_codec}" = zstd ]; then
+        migration::send_zstd "${_host}" "${_destination}" < "${_receive}" || _recv_rc=$?
+    elif [ "${_migration}" = live ]; then
         # A pre-copy is inconsistent until the stopped delta arrives.
         # Keep it out of guest discovery, including after a host reboot.
         migration::ssh -- "${_host}" zfs receive -u -x mountpoint -o canmount=noauto "${_destination}" < "${_receive}" || _recv_rc=$?
@@ -76,6 +82,7 @@ backup::transfer() (
     wait "${_stream_pid}" || _send_rc=$?
     _stream_pid=""
     if [ "${_send_rc}" -ne 0 ] || [ "${_recv_rc}" -ne 0 ] || [ "${_buffer_rc}" -ne 0 ]; then
+        [ -z "${_codec}" ] || echo "Zstandard transfer failed. Check the unmounted destination for a received snapshot." >&2
         echo "Replication failed (send=${_send_rc}, receive=${_recv_rc}, limiter=${_buffer_rc}). Local snapshot retained: ${_source}" >&2
         return 1
     fi
