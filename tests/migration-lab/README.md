@@ -120,3 +120,54 @@ samples on each side. Loading the checkpoint alone cannot count as
 progress. The test rejects overlapping, stalled or incomplete readings.
 Sampling, scheduling and serial delivery add uncertainty. Measure
 application availability separately with an external workload.
+
+## Keep one Linux TCP session open through migration
+
+The application test boots one disposable Linux guest per invocation.
+Use a FreeBSD staging root with TAP support, `if_bridge`, `bridgestp`
+and `nmdm`. Copy the matching `BHYVE_UEFI.fd` into `BUILD`. Compile
+the observer and disk verifier on FreeBSD amd64 and put the resulting
+`migration` binary in the same directory.
+
+```sh
+cc -O2 -Wall -Wextra -o migration /usr/src/tools/regression/vmm/linux-smoke/migration.c
+```
+
+On Linux, follow the [image prerequisites](https://github.com/AkitaLabsInc/Adamantium/tree/main/tools/regression/vmm/linux-smoke)
+and use a new output directory. Export `BASE`, `BUILD` and `SRC` as above.
+
+```sh
+BHYVE_MIGRATION=1 sh "$SRC/tools/regression/vmm/linux-smoke/make-image.sh" /tmp/lab-linux
+cp /tmp/lab-linux/linux-boot.raw "$BUILD/"
+for mode in lMC lDMC lDMCZ; do
+    APP="$mode" RATE_MBIT=20 RTT_MS=40 sh tests/migration-lab/run.sh || break
+done
+```
+
+`APP` selects one of `l`, `lM`, `lMC`, `lDMC`, `lMCZ` and `lDMCZ`.
+Leave `TRACK`, `PROGRESS` and `DISK` unset. Use only the lab's private
+network and disks. The guest has one vCPU, 384 MiB of RAM, a boot image,
+a 4 MiB scratch disk and a VirtIO NIC. Both FreeBSD hosts bridge their
+private link and TAP with MAC learning enabled. The sender stays at
+`192.0.2.2` as the observer and the guest keeps `192.0.2.3`. Requests
+are local to the sender before migration and cross the relay afterward.
+
+The observer issues about ten requests per second, one at a time. Each
+reply follows a synced 4 KiB write. Migration starts after at least five
+replies. A timeout, disconnect, wrong reply or failed readback fails the
+run. The guest reads back every record after eight more requests issued
+after the source stops and the manager confirms restore.
+
+* `APP PASS` reports the count, longest gap between acknowledgements,
+  requests taking over one second, post-restore count and a fresh run ID.
+  TCP retransmission, scheduling and the request interval affect this gap.
+* `PAIR MAC` confirms the guest MAC moved from the sender's TAP to its
+  uplink and that the receiver learned it on its own TAP.
+* `APP VERIFY` confirms an independent check of every acknowledged
+  record in the stopped receiver's disk file using the same count and ID.
+  `PAIR PASS` also requires the boot image checksums to match.
+
+The scratch image holds 1,024 records. Allow for that limit and the
+60-second per-I/O timeout when choosing the link rate. The memory-backed
+pools test transfer consistency. They cannot establish durability after
+power loss.

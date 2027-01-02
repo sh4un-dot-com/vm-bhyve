@@ -35,6 +35,7 @@ for i in $(jot 60); do
     sleep 1
 done
 [ -f /tmp/app-ready ] || { echo "Guest never acknowledged five writes"; exit 1; }
+ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* tap0 '
 bhyvectl --vm="$g" --check-snapshot
 echo "PAIR TRANSFER $mode"
 begin=$(sent)
@@ -48,13 +49,25 @@ test "$rc" = 5
 touch /tmp/app-restored
 test "$end" -gt "$begin"
 echo "PAIR BYTES $mode $((end-begin))"
-wait "$observer"
+if ! wait "$observer"; then
+    ifconfig bridge0 addr
+    ssh peer ifconfig bridge0 addr
+    exit 1
+fi
 cat /tmp/guest-observer.log
+rm /tmp/guest-observer.log
+ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* vtnet0 '
+ssh peer ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* tap0 '
+echo "PAIR MAC $mode tap0 -> vtnet0"
 
 # Stop the destination before independently reading its file-backed disks.
 ssh peer bhyvectl --vm="$g" --precopy=/tmp/app-final
 ssh peer bhyvectl --vm="$g" --suspend-delta=/tmp/app-final
-ssh peer test ! -e "/dev/vmm/$g"
+ssh peer 'for i in $(jot 10); do
+    [ -e /dev/vmm/guestlinux ] || exit 0
+    sleep 1
+done
+exit 1'
 ssh peer /lab/migration verify "$dir/scratch.raw" "$(cat /tmp/app-count)" "$(cat /tmp/app-id)"
 original=$(sha256 -q "$dir/boot.raw")
 received=$(ssh peer sha256 -q "$dir/boot.raw")

@@ -101,6 +101,9 @@ kernel, `WITH_BHYVE_SNAPSHOT` for userland and `vm set suspend=yes` on
 both hosts. The preflight compares the kernel version, CPU model and
 bhyve executable digest. Match CPU features and microcode independently.
 Use the same firmware and guest device layout on both hosts.
+Install matching snapshot-enabled `vmm.ko` builds as well. Older
+checkpoints omit the guest floating-point and vector registers, which
+cannot be reconstructed during restore.
 
 Start with a running vm-bhyve guest using UEFI, a serial console,
 VirtIO block and a bridged VirtIO NIC. Use regular disk files directly
@@ -129,6 +132,14 @@ Check the running instance directly with `bhyvectl --vm=devbox --check-snapshot`
    The receiver waits for the worker, bhyve process and control socket.
    It then removes the staged files from the active target filesystem.
    No cold boot is attempted on failure.
+
+The [Linux application lab](../tests/migration-lab/README.md#keep-one-linux-tcp-session-open-through-migration)
+checks a continuous TCP session, MAC learning and synced disk writes.
+The matching bhyve build announces a restored VirtIO NIC with a broadcast
+RARP request. Check `ifconfig bridge0 addr` on both hosts, substituting
+the actual bridge name. The guest MAC should move to the uplink on the
+source and the new TAP on the receiver. If traffic stalls, check the VLAN,
+forwarding tables and any switch restrictions on moving a MAC address.
 
 The source stays blocked after success. This is a local guard against a
 second managed start. It cannot fence another host, prevent a direct

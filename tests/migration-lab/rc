@@ -15,14 +15,14 @@ case "$(ifconfig vtnet0)" in
     *) echo "No private test NIC"; halt -p; exit 1 ;;
 esac
 if [ -f /lab/app-mode ]; then
-    # Keep the guest on this private Ethernet segment across cutover.
-    # The sender must not pin the guest MAC to its now-unused TAP.
+    # Keep normal MAC learning on both ports. The guest must move to
+    # the other TAP without flushing either bridge's forwarding table.
     kldload -n bridgestp && kldload -n if_bridge && kldload -n nmdm &&
         sysctl net.link.tap.up_on_open=1 &&
         ifconfig tap0 create up && ifconfig vtnet0 up &&
         ifconfig bridge0 create &&
         ifconfig bridge0 ether "02:00:00:20:00:0$ip" &&
-        ifconfig bridge0 addm vtnet0 addm tap0 -learn tap0 &&
+        ifconfig bridge0 addm vtnet0 addm tap0 &&
         ifconfig bridge0 inet "192.0.2.$ip/24" up || { halt -p; exit 1; }
     (stty raw -echo; cat) </dev/nmdm0B >/tmp/guest-console.log &
 else
