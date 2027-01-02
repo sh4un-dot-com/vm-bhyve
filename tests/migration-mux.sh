@@ -87,10 +87,54 @@ setup probe_lost; reject -lMC; cleaned
 seen 'zpool get'; absent 'src snapshot'; absent 'src bhyvectl --vm=demo --precopy='
 grep -qF 'SSH connection lost' "$fixture/output" || fail 'lost transport allowed a compression fallback'
 
+plain='zfs receive -u -x mountpoint -o canmount=noauto dst/vms/demo && zfs get -H -p -o name,value guid dst/vms/demo@'
 setup; run -l
+id=$(device::file_get "$src/.vm-migration/complete" attempt)
 seen 'direct -- target vm migrate -cd default inspect demo live new'
-seen 'direct -- target zfs receive'
+absent final-guid-v1
+seen "direct -- target $plain$id-s1"
+seen "direct -- target $plain$id-s2"
+seen "direct -n -- target zfs get -H -p -o value guid dst/vms/demo@$id-s1"
+absent "direct -n -- target zfs get -H -p -o value guid dst/vms/demo@$id-s2"
+seen "dst get -H -p -o name,value guid dst/vms/demo@$id-s2"
+seen "dst get -H -p -o value guid dst/vms/demo@$id-s2"
+[ "$(grep -cxF "src get -H -p -o value guid src/vms/demo@$id-s2" "$log")" = 1 ] || fail 'repeated source GUID query'
 absent 'master '; absent 'mux '
+
+# Validate every name interpolated into the compound remote command
+# before starting either the sender or the remote receive.
+refuse_transfer(){
+    setup
+    if backup::transfer "$1" src/vms/demo@seed target "$2" "" "" -p filesystem live live-guid >"$fixture/output" 2>&1; then
+        fail "accepted final transfer $*"
+    fi
+    absent 'src send'; absent 'direct '; absent 'mux '
+}
+refuse_transfer src/vms/demo@name-s2 'dst/vms/demo;extra'
+refuse_transfer src/vms/demo@name-s2 dst/vms/../demo
+refuse_transfer 'src/vms/demo@name&extra-s2' dst/vms/demo
+refuse_transfer src/vms/demo@bad@name-s2 dst/vms/demo
+refuse_transfer src/vms/demo@name-s1 dst/vms/demo
+for f in compound_denied seed_extra; do
+    setup "$f"; reject -lDM; cleaned
+    seen "mux -- target $plain"
+    absent 'src bhyvectl --vm=demo --suspend-delta='
+    absent 'src bhyvectl --vm=demo --precopy-refresh='
+    absent ' resume demo '
+    [ -f "$src/.vm-migration/seed" ] && [ -f "$fixture/running" ] || fail "lost source on $f"
+done
+for f in final final_child final_send final_receive final_guid_error receipt_lost receipt_empty \
+        receipt_snap receipt_dataset receipt_space receipt_extra; do
+    setup "$f"; reject -l
+    seen "direct -- target $plain"
+    absent 'dst mount '; absent 'start demo'; absent ' resume demo '
+    [ -f "$src/.vm-migration/complete" ] && [ ! -e "$src/.vm-migration/handoff" ] ||
+        fail "bad source fence on $f"
+    if [ "$f" = final_receive ]; then
+        id=$(device::file_get "$src/.vm-migration/complete" attempt)
+        absent "dst get -H -p -o name,value guid dst/vms/demo@$id-s2"
+    fi
+done
 
 setup; run -CMlp; cleaned
 seen 'master check'
@@ -105,6 +149,7 @@ seen 'mux -n -- target zfs get -H -p -o value guid '
 seen 'mux -n -- target zfs get -H -p -o value written@'
 seen 'mux -- target vm migrate -cd default resume demo '
 [ "$(grep -c '^mux -- target zfs receive -u' "$log")" = 2 ] || fail 'missing live stream'
+seen "mux -- target $plain"
 grep -qx 'zfs stream' "$fixture/received" || fail 'receive lost stdin'
 seen 'start demo'
 
@@ -112,11 +157,16 @@ setup; run -lDMC -d default; cleaned
 seen 'mux -- target vm migrate -cd default inspect demo live new'
 seen 'mux -- target vm migrate -cd default resume demo '
 [ "$(grep -c '^mux -- target zfs receive -u' "$log")" = 3 ] || fail 'missing tracked stream'
+id=$(device::file_get "$src/.vm-migration/complete" attempt)
+seen "mux -- target $plain$id-s1b"
+seen "mux -- target $plain$id-s2"
+absent "mux -n -- target zfs get -H -p -o value guid dst/vms/demo@$id-s2"
 [ "$(grep -c '^src send -p -c -L -i ' "$log")" = 2 ] || fail 'missing compressed incremental'
 setup refresh; reject -lDMC; cleaned
 absent 'src bhyvectl --vm=demo --suspend-delta='; absent 'start demo'
 
 setup; run -Mt; cleaned
+absent final-guid-v1; absent "&& zfs get"
 [ "$(grep -c '^mux -- target zfs receive -x' "$log")" = 3 ] || fail 'missing restart stream'
 seen 'mux -- target vm migrate -cd default start demo'
 setup; rm "$fixture/running"; run -Mx; cleaned

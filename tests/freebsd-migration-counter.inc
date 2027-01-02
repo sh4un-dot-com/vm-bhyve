@@ -97,7 +97,8 @@ ssh(){
     [ "$1" = -- ] && [ "$2" = localhost ] || return 1
     shift 2
     case "$1" in
-        zfs|zpool) "$@" ;;
+        zfs) migration_zfs_ssh "${pool}/replicas/${counter_guest}" "$@" ;;
+        zpool) "$@" ;;
         vm) shift; cmd::parse "$@" ;;
         *) return 1 ;;
     esac

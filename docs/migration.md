@@ -138,6 +138,20 @@ Check the running instance directly with `bhyvectl --vm=devbox --check-snapshot`
    The receiver then removes the staged files from the active target filesystem.
    No cold boot is attempted on failure.
 
+For a live migration without `-Z`, the sender runs `zfs receive` and,
+on success, `zfs get` over one SSH channel for each stream. This saves
+one SSH round trip during the pause. A restricted SSH account must allow
+both commands joined by `&&`. The initial copy exercises the same command
+while the guest is running. The sender independently rechecks the base
+before refreshing RAM or pausing the guest.
+
+The sender checks both transfer exit statuses, the source dataset tree
+and the exact snapshot name and GUID before authorizing resume over a
+separate command. If the initial receipt is missing or inconsistent, the
+guest keeps running. A failed final check leaves the suspended source
+fenced. The receiver independently rechecks the GUID
+under the lifecycle lock before mounting.
+
 Confirm service health independently. A PID reply or a new bridge entry
 cannot tell you that the guest completed any work. If a service stalls
 after the manager confirms the move, keep the source blocked, preserve

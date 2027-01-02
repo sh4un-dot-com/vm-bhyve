@@ -47,7 +47,7 @@ migration::run(){
     local OPTIND=1 _opt _config="" _ds=default _start=1 _stage="" _inc="" _triple="" _destroy=""
     local _name _host _rname="" _mode=restart _plan="" _running="" _pid="" _rdataset
     local _root _dest _path _snap1="" _snap2="" _snap3="" _base="" _stamp _info _target=new _conf
-    local _compressed="" _send_flags="" _refresh="" _stream_codec="" _final_guid="" _warm=""
+    local _compressed="" _send_flags="" _refresh="" _stream_codec="" _receipt_mode="" _warm=""
 
     if [ "$1" = recover ]; then
         shift
@@ -176,7 +176,7 @@ migration::remote(){
         migration::probe_zstd >/dev/null || util::err "local Zstandard long-distance matching is unavailable"
         if _info=$(migration::ssh -n -- "${_host}" vm migrate -cd "${_ds}" check-zstd "${_rname}" final-guid-v1); then
             [ "${_info}" = zstd-ldm-v1+final-guid-v1 ] || util::err "unexpected Zstandard migration protocol"
-            _final_guid=1
+            _receipt_mode=zstd-final
         else
             # The original peer rejects an extra argument with status 1
             # and no reply. Never retry a lost SSH session or a failed probe.
@@ -185,6 +185,8 @@ migration::remote(){
                 [ "${_info}" = zstd-ldm-v1 ] || util::err "destination lacks compatible Zstandard migration support"
         fi
         echo "  * Zstandard long-distance matching within each send (64 MiB window)"
+    elif [ "${_mode}" = live ]; then
+        _receipt_mode=live-guid
     fi
     if [ -n "${_compressed}" ]; then migration::compression || return 1; fi
     [ -z "${_inc}" ] || migration::verify "${_inc}"
@@ -654,10 +656,8 @@ migration::transfer(){
     if [ "${_mode}" = live ]; then
         _guid=$(zfs get -H -p -o value guid "${_root}@${_snap3}") || return 1
         case "${_guid}" in ""|*[!0-9]*) return 1 ;; esac
-        if [ -n "${_final_guid}" ]; then
-            [ "${_final_receipt}" = "final-guid-v1|${_snap3}|${_guid}" ] ||
-                util::err "snapshot GUID mismatch for ${_dest}@${_snap3}"
-            echo "  * verified ${_dest}@${_snap3}"
+        if [ -n "${_receipt_mode}" ]; then
+            migration::check_receipt "${_snap3}" "${_guid}" "${_final_receipt}"
         fi
         # These local markers are created after the final send. An SSH
         # failure after dispatch gives no evidence that the peer stayed down.
@@ -690,7 +690,20 @@ migration::transfer(){
     echo "  * done"
 }
 
+migration::check_receipt(){
+    local _snap="$1" _guid="$2" _receipt="$3" _expected
+    case "${_guid}" in ""|*[!0-9]*) util::err "invalid snapshot GUID" ;; esac
+    case "${_receipt_mode}" in
+        live-guid) _expected=$(printf '%s@%s\t%s' "${_dest}" "${_snap}" "${_guid}") || util::err "cannot format snapshot receipt" ;;
+        zstd-final) _expected="final-guid-v1|${_snap}|${_guid}" ;;
+        *) util::err "unknown migration receipt protocol" ;;
+    esac
+    [ "${_receipt}" = "${_expected}" ] || util::err "snapshot GUID mismatch for ${_dest}@${_snap}"
+    echo "  * verified ${_dest}@${_snap}"
+}
+
 migration::send(){
+    local _receipt _source_guid
     local _snap="$1" _inc="$2" _flags="${_send_flags}" _list _fs _type _from _rc _target
     if [ "${_mode}" != live ] && migration::raw_required; then _flags=-w; fi
     echo "  * sending ${_root}@${_snap}${_inc:+ from ${_inc}}"
@@ -698,14 +711,24 @@ migration::send(){
     if [ "${_mode}" = live ]; then
         # Independent stream, no unrelated snapshots or external origins.
         set -- "${_root}@${_snap}" "${_inc:+${_root}@${_inc}}" "${_host}" "${_dest}" "${_flags}" "" -p filesystem live
-        if [ -n "${_final_guid}" ] && [ "${_snap}" = "${_snap3}" ]; then
+        # Exercise the same remote command on the seed before suspending.
+        # Zstandard peers negotiate a receipt only for the final increment.
+        if [ "${_receipt_mode}" = live-guid ] ||
+            { [ "${_receipt_mode}" = zstd-final ] && [ "${_snap}" = "${_snap3}" ]; }; then
             # Adamantium migration work led by Shaun Ollivierre, Akita Labs Inc.
             # Return the GUID with the receive result. Only the sender can
             # confirm that its own pipeline finished before authorizing resume.
-            _final_receipt=$(backup::transfer "$@" zstd-final) ||
+            _receipt=$(backup::transfer "$@" "${_receipt_mode}") ||
                 util::err "checkpoint transfer failed, source retained"
             _list=$(zfs::send_datasets "${_root}") && [ "${_list}" = "$(printf '%s\tfilesystem' "${_root}")" ] ||
                 util::err "source dataset tree changed during migration"
+            if [ "${_snap}" = "${_snap3}" ]; then
+                _final_receipt=${_receipt}
+            else
+                _source_guid=$(zfs get -H -p -o value guid "${_root}@${_snap}") ||
+                    util::err "missing local snapshot ${_root}@${_snap}"
+                migration::check_receipt "${_snap}" "${_source_guid}" "${_receipt}"
+            fi
             return 0
         fi
         backup::transfer "$@" "${_stream_codec}" ||

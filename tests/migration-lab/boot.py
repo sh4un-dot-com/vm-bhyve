@@ -90,6 +90,32 @@ def report_local(log, limit_ms=None):
           f"checkpoint_resume_ms={(confirmed-stopped)/1e6:.3f}")
 
 
+def report_receiver(log, local=False):
+    """Use the receiver's monotonic clock only, independent of sender time."""
+    def stamp(label):
+        values = re.findall(rb"^PAIR " + label + rb" (\d+)\r?$", log, re.M)
+        if len(values) != 1 or int(values[0]) == 0:
+            raise ValueError("Missing or duplicate receiver timestamp")
+        return int(values[0])
+
+    launch = stamp(b"LAUNCH")
+    entry = launch if local else stamp(b"ENTRY")
+    lines = re.findall(rb"^PAIR RESTORE ([^\r\n]+)\r?$", log, re.M)
+    names = "setup init tables ram devices kernel resume release".split()
+    pattern = "start_ns=(\\d+) " + " ".join(f"{name}_us=(\\d+)" for name in names + ["total"])
+    match = re.fullmatch(pattern.encode(), lines[0]) if len(lines) == 1 else None
+    if not match:
+        raise ValueError("Expected one complete bhyve restore report")
+    start, *parts, total = map(int, match.groups())
+    # Each stage and the total are independently truncated to microseconds.
+    if not entry <= launch <= start or not 0 <= total - sum(parts) < len(parts):
+        raise ValueError("Inconsistent receiver timing")
+    manager = "na" if local else f"{(launch-entry)/1e6:.3f}"
+    stages = " ".join(f"{name}_ms={value/1000:.3f}" for name, value in zip(names, parts))
+    print(f"APP RECEIVER manager_ms={manager} exec_ms={(start-launch)/1e6:.3f} "
+          f"{stages} bhyve_ms={total/1000:.3f}")
+
+
 def report_application(log):
     """All timestamps come from the sender's monotonic clock."""
     phases = (b"pause", b"suspended", b"transfer", b"transfer-done",
@@ -342,7 +368,10 @@ async def run_pair(work, rtt_ms, rate_mbit, trace):
     if trace is not None:
         limit = os.environ.get("APP_GAP_LIMIT_MS")
         limit_ms = int(limit) if limit else None
-        if (work / "cd/lab/app-mode").read_text().strip() == "local":
+        local = (work / "cd/lab/app-mode").read_text().strip() == "local"
+        if (work / "cd/lab/app-timing").is_file():
+            report_receiver(log, local)
+        if local:
             report_local(log, limit_ms)
         else:
             report_application(log)

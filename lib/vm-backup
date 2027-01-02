@@ -33,6 +33,17 @@ backup::transfer() (
         [ "${_migration}" = live ] || return 1
         case "${_codec}" in
             zstd) ;;
+            live-guid)
+                # OpenSSH joins command arguments for the remote shell.
+                # Only the fixed && below may contain shell syntax.
+                backup::valid_dataset "${_destination}" &&
+                    [ "${_source}" = "${_source%%@*}@${_source##*@}" ] &&
+                    zfs::valid_snapshot "${_source##*@}" || return 1
+                case "${_source}" in
+                    *-s1) [ -z "${_base}" ] || return 1 ;;
+                    *-s1b|*-s2) [ -n "${_base}" ] || return 1 ;;
+                    *) return 1 ;;
+                esac ;;
             zstd-final) [ -n "${_base}" ] || return 1 ;;
             *) return 1 ;;
         esac
@@ -64,7 +75,10 @@ backup::transfer() (
     fi
     _stream_pid=$!
     [ "${_type}" != volume ] || _mountopt=""
-    if [ "${_codec}" = zstd-final ]; then
+    if [ "${_codec}" = live-guid ]; then
+        migration::ssh -- "${_host}" zfs receive -u -x mountpoint -o canmount=noauto "${_destination}" \
+            '&&' zfs get -H -p -o name,value guid "${_destination}@${_source##*@}" < "${_receive}" || _recv_rc=$?
+    elif [ "${_codec}" = zstd-final ]; then
         migration::send_zstd "${_host}" "${_destination}" final-guid-v1 "${_source##*@}" < "${_receive}" || _recv_rc=$?
     elif [ "${_codec}" = zstd ]; then
         migration::send_zstd "${_host}" "${_destination}" < "${_receive}" || _recv_rc=$?
@@ -89,12 +103,17 @@ backup::transfer() (
     wait "${_stream_pid}" || _send_rc=$?
     _stream_pid=""
     if [ "${_send_rc}" -ne 0 ] || [ "${_recv_rc}" -ne 0 ] || [ "${_buffer_rc}" -ne 0 ]; then
-        [ -z "${_codec}" ] || echo "Zstandard transfer failed. Check the unmounted destination for a received snapshot." >&2
+        case "${_codec}" in
+            zstd|zstd-final) echo "Zstandard transfer failed. Check the unmounted destination for a received snapshot." >&2 ;;
+        esac
         echo "Replication failed (send=${_send_rc}, receive=${_recv_rc}, limiter=${_buffer_rc}). Local snapshot retained: ${_source}" >&2
         return 1
     fi
-    # On the negotiated final send stdout carries only the peer receipt.
-    [ "${_codec}" = zstd-final ] || echo "Replicated ${_source} to ${_host}:${_destination}"
+    # For transfers with a receipt, keep stdout reserved for the peer.
+    case "${_codec}" in
+        live-guid|zstd-final) ;;
+        *) echo "Replicated ${_source} to ${_host}:${_destination}" ;;
+    esac
 )
 
 # Send external clones as independent filesystems and volumes. A successful

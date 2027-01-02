@@ -354,6 +354,46 @@ The watcher polls the bridge about every 50 ms. It can see the MAC move
 before the guest runs or after a reply arrives. Use `max_gap_ms` to
 measure the interruption observed by the client.
 
+### Measure the receiver
+
+Use a snapshot-enabled bhyve build with `migration.restore_timing` in
+`bhyve -o help`. The following runs exercise a remote handoff and a local
+checkpoint respectively.
+
+```sh
+APP=lDMC APP_WARM=1 APP_RX=1 APP_TIMING=1 RTT_MS=0 sh tests/migration-lab/run.sh
+APP=local APP_TIMING=1 sh tests/migration-lab/run.sh
+```
+
+The lab requests timings only on the restore command. It reports one
+`APP RECEIVER` line after validating the stage durations and clock order.
+All times below are local to the receiver. Never subtract the sender's
+monotonic timestamps from receiver timestamps.
+
+| Field | Interval in milliseconds |
+| --- | --- |
+| `manager_ms` | Entry to the receiver's resume command through dispatch of the claimed worker. Local snapshots report `na` |
+| `exec_ms` | Worker dispatch through bhyve option parsing |
+| `setup_ms` | Open and read metadata, create the VM and map memory |
+| `init_ms` | Initialize emulated devices, hold vCPUs and pause devices |
+| `tables_ms` | Late platform setup, including ACPI compilation |
+| `ram_ms` | Restore guest RAM, including any optional early announcement |
+| `devices_ms`, `kernel_ms` | Read back saved device state and kernel state |
+| `resume_ms`, `release_ms` | Resume devices, then finish IPC, restore time and release the vCPUs |
+| `bhyve_ms` | Total elapsed time inside bhyve from checkpoint open through IPC activation |
+
+`PAIR RAM USAGE`, when available, reports user and system CPU microseconds,
+minor and major faults, and voluntary and involuntary context switches
+for the whole bhyve process during RAM restore. CPU time can exceed
+wall time with parallel workers. Context switches alone cannot quantify
+time spent waiting for the outer host to schedule a virtual CPU.
+
+The lab launches a minimal worker. Measurements include the two extra
+clock samples and omit the installed service's full setup. Keep
+`max_gap_ms` as the client-facing measurement.
+
+### Early announcement
+
 Early TAP announcement defaults to off. Set `APP_EARLY=1` to add
 `migration_early_announce=yes` to the disposable guest. The destination
 checks this setting after claiming the restore. `PAIR EARLY` records

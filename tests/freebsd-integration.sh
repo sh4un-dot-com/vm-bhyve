@@ -191,6 +191,21 @@ test "$(zfs get -H -p -o value guid "${pool}/replicas/testguest@next")" = "$(zfs
     cmp "${ram}" "${fixture}/store/replicas/precopy/.vm-migration/ram"
 )
 
+# Model the one compound SSH command explicitly, without evaluating
+# command text. Restrict both the receive and query to this fixture.
+migration_zfs_ssh(){
+    local target="$1"
+    shift
+    if [ "${9:-}" != '&&' ]; then
+        "$@"
+        return $?
+    fi
+    [ "$#" -eq 17 ] && [ "${17%@*}" = "${target}" ] && zfs::valid_snapshot "${17##*@}" &&
+        [ "$*" = "zfs receive -u -x mountpoint -o canmount=noauto ${target} && zfs get -H -p -o name,value guid ${17}" ] || return 1
+    zfs receive -u -x mountpoint -o canmount=noauto "${target}" &&
+        zfs get -H -p -o name,value guid "${17}"
+}
+
 # Run both halves of the command on separate real ZFS trees. Stand in
 # for the SSH transport and bhyve process, including its one-shot claim.
 if [ "${VM_HOST_ARCH}" = amd64 ] && [ -x /usr/sbin/bhyve ]; then
@@ -234,7 +249,7 @@ if [ "${VM_HOST_ARCH}" = amd64 ] && [ -x /usr/sbin/bhyve ]; then
         VM_ZFS_DATASET="${pool}/replicas"
         vm_dir="${fixture}/store/replicas"
         case "$1" in
-            zfs) "$@" ;;
+            zfs) migration_zfs_ssh "${pool}/replicas/mobile" "$@" ;;
             vm) shift; cmd::parse "$@" ;;
             *) exit 1 ;;
         esac

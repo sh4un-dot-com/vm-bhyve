@@ -4,6 +4,9 @@
 # lab guest and a small worker for an installed UEFI guest service.
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 [ -f /lab/client.conf ] || exit 1
+if [ -f /lab/app-timing ] && [ "${4:-}" = resume ]; then
+    /lab/migration clock > /tmp/receiver-entry || exit 1
+fi
 case "$1" in
     migrate) ;;
     snapshot) [ "$(cat /lab/app-mode)" = local ] || exit 1 ;;
@@ -36,6 +39,10 @@ core::__start(){
             set -- "$@" -o migration.preserve_rx=true
         else
             [ ! -f /lab/app-rx ] || return 1
+        fi
+        if [ -f /lab/app-timing ]; then
+            set -- "$@" -o migration.restore_timing=true
+            /lab/migration clock > /tmp/receiver-launch || return 1
         fi
         daemon -f -o "/tmp/$1.log" /lab/app-guest "$@" -r "$dir/ram" 6>&- 9>&-
         return $?

@@ -27,7 +27,9 @@ device::runtime_path(){
 device::rundir(){
     local _d
     _d=$(device::runtime_path) || return 1
-    ( umask 077; mkdir -p "${_d}/owners" "${_d}/handoff" ) || return 1
+    if [ ! -d "${_d}/owners" ] || [ ! -d "${_d}/handoff" ]; then
+        ( umask 077; mkdir -p "${_d}/owners" "${_d}/handoff" ) || return 1
+    fi
     echo "${_d}"
 }
 
@@ -41,24 +43,36 @@ device::common_root(){
     fi
 }
 
-device::trusted_runtime_dir(){
-    local _info _mode
-    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+device::trusted_runtime_dirs(){
+    local _info _dir _row _mode _count=0
+    [ "$#" -gt 0 ] || return 1
+    for _dir in "$@"; do
+        [ -d "${_dir}" ] && [ ! -L "${_dir}" ] || return 1
+    done
     [ -z "${VM_TEST_ROOT}" ] || return 0
-    _info=$(stat -f '%u %Lp' "$1") || return 1
-    [ "${_info%% *}" = 0 ] || return 1
-    _mode=${_info#* }
-    case "${_mode}" in ""|*[!0-7]*) return 1 ;; esac
-    [ "$((0${_mode} & 022))" -eq 0 ]
+    # Check every path on each acquisition, with one stat invocation.
+    _info=$(stat -f '%u %Lp' "$@") || return 1
+    while IFS= read -r _row; do
+        case "${_row}" in "0 "*) _mode=${_row#* } ;; *) return 1 ;; esac
+        case "${_mode}" in ""|*[!0-7]*|?????*) return 1 ;; esac
+        [ "$((0${_mode} & 022))" -eq 0 ] || return 1
+        _count=$((_count + 1))
+    done << EOF_RUNTIME
+${_info}
+EOF_RUNTIME
+    [ "${_count}" -eq "$#" ]
 }
 
 device::locked(){
     local _lock_dir _common
     _lock_dir=$(device::rundir) || return 1
     _common=$(device::common_root) || return 1
-    [ ! -L "${_common}" ] && (umask 077; mkdir -p "${_common}/vm-bhyve" "${_common}/vm-bhyve-resources") || return 1
-    device::trusted_runtime_dir "${_common}" && device::trusted_runtime_dir "${_common}/vm-bhyve" &&
-        device::trusted_runtime_dir "${_common}/vm-bhyve-resources" && [ ! -L "${_common}/lock" ] || return 1
+    [ ! -L "${_common}" ] || return 1
+    if [ ! -d "${_common}/vm-bhyve" ] || [ ! -d "${_common}/vm-bhyve-resources" ]; then
+        (umask 077; mkdir -p "${_common}/vm-bhyve" "${_common}/vm-bhyve-resources") || return 1
+    fi
+    device::trusted_runtime_dirs "${_common}" "${_common}/vm-bhyve" "${_common}/vm-bhyve-resources" &&
+        [ ! -L "${_common}/lock" ] || return 1
     (
         util::lock_fd 7 30 || {
             echo "  ! unable to acquire the host VM registry lock" >&2

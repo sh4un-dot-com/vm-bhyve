@@ -117,6 +117,11 @@ if [ "$mode" = local ]; then
     cmp "$snap/boot.raw" "$recovery/disk0.img"
     cmp "$snap/scratch.raw" "$recovery/disk1.img"
     vm snapshot verify "$g@live"
+    if [ -f /lab/app-timing ]; then
+        echo "PAIR LAUNCH $(cat /tmp/receiver-launch)"
+        sed -n -e 's/^bhyve restore: /PAIR RESTORE /p' \
+            -e 's/^bhyve ram usage: /PAIR RAM USAGE /p' "/tmp/$g.log"
+    fi
     echo 'PAIR DISK RECOVERY'
     echo 'PAIR LOCAL SNAPSHOT'
     echo 'PAIR PASS'
@@ -209,6 +214,13 @@ rm /tmp/guest-observer.log
 ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* vtnet0 '
 ssh peer ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* tap0 '
 echo "PAIR MAC $mode tap0 -> vtnet0"
+if [ -f /lab/app-timing ]; then
+    # Collect the receiver's own monotonic timestamps after client readback.
+    ssh peer 'echo "PAIR ENTRY $(cat /tmp/receiver-entry)"
+        echo "PAIR LAUNCH $(cat /tmp/receiver-launch)"
+        sed -n -e "s/^bhyve restore: /PAIR RESTORE /p" \
+            -e "s/^bhyve ram usage: /PAIR RAM USAGE /p" /tmp/guestlinux.log'
+fi
 if [ -f /lab/app-rx ]; then
     saved=$(sed -n 's/^vtnet: saved pending TAP frames=\([0-9]*\).*/\1/p' "/tmp/$g.log")
     case "$saved" in

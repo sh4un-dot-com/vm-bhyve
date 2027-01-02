@@ -11,7 +11,34 @@ import unittest
 from unittest.mock import patch
 
 from boot import (AppFrames, AppTrace, main, report_application, report_gaps,
-                  report_local, verify_application)
+                  report_local, report_receiver, verify_application)
+
+
+class ReceiverTiming(unittest.TestCase):
+    entry = b"PAIR ENTRY 50000000\r\n"
+    launch = b"PAIR LAUNCH 60500000\r\n"
+    restore = (b"PAIR RESTORE start_ns=61000000 setup_us=1000 init_us=2000 "
+               b"tables_us=3000 ram_us=4500 devices_us=101 kernel_us=1 "
+               b"resume_us=20 release_us=10 total_us=10635\r\n")
+
+    def test_independent_receiver_clock(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            report_receiver(self.entry + self.launch + self.restore)
+            report_receiver(self.launch + self.restore, local=True)
+        remote, local = out.getvalue().splitlines()
+        self.assertIn("manager_ms=10.500 exec_ms=0.500", remote)
+        self.assertIn("ram_ms=4.500", remote)
+        self.assertIn("bhyve_ms=10.635", remote)
+        self.assertIn("manager_ms=na exec_ms=0.500", local)
+
+    def test_incomplete_or_mixed_reports(self):
+        log = self.entry + self.launch + self.restore
+        for bad in (self.launch + self.restore, log + self.launch, log + self.restore,
+                    log.replace(b"61000000", b"60000000"), log.replace(b"ram_us", b"cpu_us"),
+                    log.replace(b"10635", b"10631"), log.replace(b"10635", b"10640")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                report_receiver(bad)
 
 
 def packet(frame):

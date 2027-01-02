@@ -118,6 +118,7 @@ zfs(){
         get*' origin '*) if [ "$fault" = clone ]; then printf 'src/vms/demo\tsrc/images/base@original\n'; else echo -; fi ;;
         get*' encryption '*) [ "$fault" != encryption ] || return 1; printf '%s\n' "${fixture_encryption-off}" ;;
         get*' guid '*)
+            if [ "$5" = name,value ]; then printf '%s\t' "$last"; fi
             if [[ "$fault:$last" = final_guid_error:dst/vms/demo@*-s2 ]]; then echo 99; return 1; fi
             if [[ "$fault:$last" = resume_guid_error:dst/vms/demo@*-s2 ]] && [ -f "$src/.vm-migration/handoff" ]; then
                 echo 99; return 1
@@ -161,6 +162,7 @@ zfs(){
         'receive '*)
             cat > "$fixture/received"
             [ "$fault" != receive ] || return 1
+            if [ "$fault" = final_receive ] && [ -f "$src/.vm-migration/complete" ]; then return 1; fi
             case "$*" in
                 *-u*)
                     [[ "$*" = *canmount=noauto* ]] || return 1
@@ -187,7 +189,29 @@ ssh() (
     shift 2
     if [ "$fault" = ssh ]; then exit 255; fi
     if [ "$fault" = arch ]; then VM_HOST_ARCH=arm64; fi
-    if [[ "$*" = 'vm migrate -cd default prepare demo '* && "$fault" = warm_receipt_* ]]; then
+    if [ "${9:-}" = '&&' ]; then
+        [ "$#" -eq 17 ] && [[ "${17}" =~ ^dst/vms/demo@.+-(s1|s1b|s2)$ ]] &&
+            [ "$*" = "zfs receive -u -x mountpoint -o canmount=noauto dst/vms/demo && zfs get -H -p -o name,value guid ${17}" ] || exit 1
+        [ "$fault" != compound_denied ] || exit 1
+        zfs receive -u -x mountpoint -o canmount=noauto dst/vms/demo || exit 1
+        local rc=0 reply
+        reply=$(zfs get -H -p -o name,value guid "${17}") || rc=$?
+        if [[ "${17}" != *-s2 ]]; then
+            [ "$fault" = seed_extra ] || { echo "$reply"; exit "$rc"; }
+            printf '%s\nextra\n' "$reply"
+            exit 0
+        fi
+        case "$fault" in
+            receipt_lost) echo "$reply"; exit 255 ;;
+            receipt_empty) exit 0 ;;
+            receipt_snap) printf 'dst/vms/demo@other-s2\t99\n' ;;
+            receipt_dataset) printf 'dst/vms/other@%s\t99\n' "${17##*@}" ;;
+            receipt_space) printf '%s 99\n' "${17}" ;;
+            receipt_extra) printf '%s\nextra\n' "$reply" ;;
+            *) echo "$reply" ;;
+        esac
+        exit "$rc"
+    elif [[ "$*" = 'vm migrate -cd default prepare demo '* && "$fault" = warm_receipt_* ]]; then
         shift
         reply=$(cmd::parse "$@") || exit 1
         case "$fault" in

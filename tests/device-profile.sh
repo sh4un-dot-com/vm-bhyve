@@ -36,6 +36,34 @@ eq() {
     [ "${_got}" = "${_want}" ] || fail "${_msg}: got '${_got}', want '${_want}'"
 }
 
+# Check one batched FreeBSD stat call including incomplete and failed reads.
+(
+    VM_TEST_ROOT=""
+    a="$ROOT/private"
+    b="$ROOT/with space"
+    c="$ROOT/staging"
+    mkdir "$a" "$b" "$c"
+    ln -s "$a" "$ROOT/link"
+    stat(){
+        [ "$#" = 5 ] && [ "$1" = -f ] && [ "$2" = '%u %Lp' ] &&
+            [ "$3" = "$a" ] && [ "$4" = "$b" ] && [ "$5" = "$c" ] || return 1
+        printf '%s\n' "$rows"
+        return "${stat_rc:-0}"
+    }
+    good=$'0 700\n0 0755\n0 750'
+    rows=$good
+    device::trusted_runtime_dirs "$a" "$b" "$c" || fail 'valid runtime permissions'
+    for rows in $'1 700\n0 700\n0 700' $'0 700\n0 720\n0 700' $'0 700\n0 700\n0 702' \
+        $'0 700\n0 700' "$good"$'\n0 700' $'0 700\n0 bad\n0 700'; do
+        if device::trusted_runtime_dirs "$a" "$b" "$c"; then fail 'accepted invalid runtime permissions'; fi
+    done
+    rows=$good
+    stat_rc=1
+    if device::trusted_runtime_dirs "$a" "$b" "$c"; then fail 'accepted failed stat'; fi
+    VM_TEST_ROOT="$ROOT"
+    if device::trusted_runtime_dirs "$a" "$b" "$ROOT/link"; then fail 'accepted linked runtime directory'; fi
+)
+
 vm_dir="${ROOT}/vm"
 VM_DS_PATH="${vm_dir}"
 VM_DATASTORE_LIST=default
