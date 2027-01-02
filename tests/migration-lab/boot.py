@@ -90,7 +90,7 @@ def report_local(log, limit_ms=None):
           f"checkpoint_resume_ms={(confirmed-stopped)/1e6:.3f}")
 
 
-def report_receiver(log, local=False):
+def report_receiver(log, local=False, bulk=False):
     """Use the receiver's monotonic clock only, independent of sender time."""
     def stamp(label):
         values = re.findall(rb"^PAIR " + label + rb" (\d+)\r?$", log, re.M)
@@ -110,6 +110,12 @@ def report_receiver(log, local=False):
     # Each stage and the total are independently truncated to microseconds.
     if not entry <= launch <= start or not 0 <= total - sum(parts) < len(parts):
         raise ValueError("Inconsistent receiver timing")
+    if bulk:
+        # Reject duplicate reports even if only one of them is well formed.
+        reports = re.findall(rb"^PAIR RAM BULK[^\n]*", log, re.M)
+        pattern = rb"PAIR RAM BULK copied_bytes=[1-9]\d* fallback_bytes=0\r?"
+        if len(reports) != 1 or not re.fullmatch(pattern, reports[0]):
+            raise ValueError("Expected one bulk RAM report with copied bytes and no fallback")
     manager = "na" if local else f"{(launch-entry)/1e6:.3f}"
     stages = " ".join(f"{name}_ms={value/1000:.3f}" for name, value in zip(names, parts))
     print(f"APP RECEIVER manager_ms={manager} exec_ms={(start-launch)/1e6:.3f} "
@@ -160,6 +166,11 @@ class AppTrace:
 
     def __init__(self):
         self.events = deque(maxlen=32)
+        self.last_data = None
+        self.interval_head = []
+        self.interval_tail = deque(maxlen=4)
+        self.interval_count = 0
+        self.longest = None
         self.counts = Counter()
         self.first = {}
         self.bases = {}
@@ -171,6 +182,7 @@ class AppTrace:
                 head[12:22] == b"\x80\x35\x00\x01\x08\x00\x06\x04\x00\x03"
                 and size >= 42):
             direction, details = "rarp", ""
+            payload = 0
         else:
             # The lab uses untagged IPv4 with a fixed 20-byte IP header.
             if (len(head) < 54 or head[12:15] != b"\x08\x00\x45" or
@@ -189,12 +201,34 @@ class AppTrace:
             # Sequence deltas make retransmissions visible without recording
             # the actual sequence numbers, ports or application bytes.
             first_seq, first_ack = self.bases.setdefault(direction, (seq, ack))
-            details = (f" flags=0x{flags:02x} bytes={length-header}"
+            payload = length - header
+            details = (f" flags=0x{flags:02x} bytes={payload}"
                        f" dseq={(seq-first_seq) & 0xffffffff}"
                        f" dack={(ack-first_ack) & 0xffffffff}")
         self.counts[direction] += 1
         self.first.setdefault(direction, when)
-        self.events.append((when, direction, details))
+        event = (when, direction, details)
+        self.events.append(event)
+
+        # The last 32 frames can roll past a stall before the disk check.
+        # Keep the boundaries of the longest completed interval between
+        # data-bearing guest frames. TCP ACKs do not end this interval.
+        if self.last_data is not None:
+            self.interval_count += 1
+            if len(self.interval_head) < 4:
+                self.interval_head.append(event)
+            else:
+                self.interval_tail.append(event)
+        if direction == "from_guest" and payload:
+            if self.last_data is not None:
+                duration = when - self.last_data
+                if duration >= 0.5 and (self.longest is None or duration > self.longest[0]):
+                    frames = self.interval_head + list(self.interval_tail)
+                    self.longest = duration, self.interval_count, frames
+            self.last_data = when
+            self.interval_count = 1
+            self.interval_head = [event]
+            self.interval_tail.clear()
 
     def report(self, failed):
         def relative(when):
@@ -206,6 +240,12 @@ class AppTrace:
               f"from_guest={self.counts['from_guest']} "
               f"first_to_guest_ms={relative(self.first.get('to_guest'))} "
               f"first_from_guest_ms={relative(self.first.get('from_guest'))}")
+        if self.longest is not None:
+            duration, count, frames = self.longest
+            print(f"APP LINK GAP duration_ms={duration * 1000:.3f} frames={count} "
+                  f"omitted={count - len(frames)}")
+            for when, direction, details in frames:
+                print(f"APP LINK EDGE rarp_ms={relative(when)} {direction}{details}")
         if failed:
             for when, direction, details in self.events:
                 print(f"APP FRAME rarp_ms={relative(when)} {direction}{details}")
@@ -369,8 +409,9 @@ async def run_pair(work, rtt_ms, rate_mbit, trace):
         limit = os.environ.get("APP_GAP_LIMIT_MS")
         limit_ms = int(limit) if limit else None
         local = (work / "cd/lab/app-mode").read_text().strip() == "local"
-        if (work / "cd/lab/app-timing").is_file():
-            report_receiver(log, local)
+        bulk = (work / "cd/lab/app-bulk").is_file()
+        if (work / "cd/lab/app-timing").is_file() or bulk:
+            report_receiver(log, local, bulk)
         if local:
             report_local(log, limit_ms)
         else:

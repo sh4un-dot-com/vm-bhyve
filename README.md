@@ -15,7 +15,7 @@ vm-bhyve manages bhyve guests through a shell-based command line and an optional
 
 The workstation installer has a separate test cycle. If your image already
 includes vm-bhyve, [check the installed manager and datastore](docs/getting-started.md#freebsd-workstation-installer)
-before installing from source. See the [host validation record](https://github.com/sh4un-dot-com/freebsd-src/blob/main/tools/regression/bsdinstall/VALIDATION.md)
+before installing from source. See the [host validation record](https://github.com/AkitaLabsInc/Adamantium/blob/main/tools/regression/bsdinstall/VALIDATION.md)
 for installer revisions, known issues and hardware coverage.
 
 [Download Beta 1](https://github.com/sh4un-dot-com/vm-bhyve/releases/tag/v1.8.0-beta.1) · [Quick start](#quick-start) · [Documentation](#documentation) · [Beta feedback](https://github.com/sh4un-dot-com/vm-bhyve/issues/new/choose)
@@ -37,6 +37,7 @@ for installer revisions, known issues and hardware coverage.
 | **GPU workspaces** | Discover GPU and USB controller groups, generate a passthrough profile, preview device ownership and resource changes, and apply a serialized transition with recovery on failure. |
 | **Performance management** | Plan CPU affinity, NUMA preferences and host resource reserves, inspect live metrics, compare workload samples, tune virtio networking and test storage or connections. |
 | **ZFS recovery and replication** | Browse snapshots, configure retention, create linked clones, reuse verified cloud-image bases and send full or incremental backups to another ZFS host. |
+| **[Live migration and snapshots](#live-migration-and-snapshots)** | Move a running guest between compatible Adamantium hosts or capture its memory and disks locally. Experimental in the development branch. |
 | **Service jails** | Start, stop, restart, inspect and open consoles for configured native FreeBSD and Bastille jails. Include service jails and RCTL limits in workspace management. |
 | **Automation** | Consume JSON or escaped TSV, subscribe to state changes, export Ansible inventory and manage tagged machines through the CLI. |
 
@@ -175,7 +176,7 @@ Use the GPU wizard to build a profile for a stopped guest, and edit the shipped 
 
 For example, a host can keep its own GPU and USB controller while a gaming guest receives a second GPU and dedicated USB controller. Return to the desktop profile after the workload. Use the guest's physical GPU outputs or Sunshine/Moonlight for the display path.
 
-On the companion [FreeBSD workstation fork](https://github.com/sh4un-dot-com/freebsd-src), use `vm desktop features -T` to inspect the running kernel and bhyve capabilities. The Plasma manager exposes native display and memory settings, launches the native viewer for local sockets, and coordinates guest-agent shutdown before host sleep. Use the live memory balloon action to inspect reclamation counters and adjust an unwired running guest. The workstation installer can bundle this source checkout. See [workspace profiles, PCI passthrough and jails](docs/workspaces.md) for native settings, device assignments and recovery.
+On [Adamantium](https://github.com/AkitaLabsInc/Adamantium), use `vm desktop features -T` to inspect the running kernel and bhyve capabilities. The Plasma manager exposes native display and memory settings, launches the native viewer for local sockets, and coordinates guest-agent shutdown before host sleep. Use the live memory balloon action to inspect reclamation counters and adjust an unwired running guest. The workstation installer can bundle this source checkout. See [workspace profiles, PCI passthrough and jails](docs/workspaces.md) for native settings, device assignments and recovery.
 
 <a id="host-diagnostics-and-profile-previews"></a>
 <a id="gpu-passthrough-wizard"></a>
@@ -208,6 +209,24 @@ Create stopped-guest restore points, linked clones and automatic snapshot polici
 
 <a id="snapshot-history-retention-and-nas-backups"></a>
 
+### Live migration and snapshots
+
+In [five timed migrations](https://github.com/AkitaLabsInc/Adamantium/blob/main/docs/VIRTUALIZATION.md#timing-the-receiver) between nested FreeBSD hosts, a Linux service kept its TCP connection open in every trial. Independent disk checks verified **all 278 writes**. The longest gap between replies ranged from 1.023 to 1.720 seconds across the trials. Consistent subsecond recovery and physical host validation remain open.
+
+- **[Live migration](docs/migration.md#experimental-ram-pre-copy)** copies RAM and disks while the guest runs. The guest pauses for the final changes, then resumes on the destination after both hosts verify the snapshot identity.
+- **[Live snapshots](docs/storage.md#capture-a-running-guest-with-memory)** capture RAM, CPU and device state alongside the disks. The original guest resumes once. Later, you can [recover the disks](docs/storage.md#recover-disks-from-a-live-checkpoint) into a separate, stopped guest without replaying saved memory.
+
+Both features are experimental in the development branch. Use matching snapshot-enabled amd64 Adamantium builds with `vm set suspend=yes` and a disposable UEFI guest with file-backed disks on one unencrypted ZFS filesystem. Leave out PCI passthrough. Protect the checkpoints because they contain guest memory.
+
+These preflight checks leave the guest running and create no checkpoint.
+
+```sh
+vm migrate -lp -d fast devbox admin@node2
+vm snapshot create -lp devbox@before-test
+```
+
+[Reproduce the TCP and disk checks](tests/migration-lab/README.md#keep-one-linux-tcp-session-open-through-migration) · [Test local snapshot recovery](tests/migration-lab/README.md#capture-and-resume-a-local-snapshot)
+
 ### Guest networking, remote access and Ansible
 
 ```sh
@@ -234,8 +253,8 @@ The manager uses guest IP discovery and SLIRP forwarding endpoints for remote co
 | [Guests and catalog](docs/guests.md) | ISO installation, cloud deployment, templates, larger guests, cloud-init, Windows 11 and arm64 |
 | [Networking](docs/networking.md) | Bridges, VLANs, VALE, SLIRP, MTU, discovery and remote connections |
 | [Workspaces and jails](docs/workspaces.md) | PCI groups, GPU wizard, profile previews, transitions, recovery, jails and GPU compatibility |
-| [Storage and recovery](docs/storage.md) | Datastores, tiers, snapshots, retention, linked clones, NAS replication and migration |
-| [Migration](docs/migration.md) | Preflight, staged restart, experimental RAM pre-copy and interrupted transfers |
+| [Storage and recovery](docs/storage.md) | Datastores, live snapshots, disk recovery, retention, linked clones and NAS replication |
+| [Migration](docs/migration.md) | Preflight, staged restart, experimental live migration and interrupted transfers |
 | [Performance and streaming](docs/performance.md) | CPU/NUMA tuning, resource limits, metrics, benchmarks, Sunshine, Moonlight and PipeWire |
 | [Automation](docs/automation.md) | CLI contracts, JSON/TSV, watch streams, inventory, tags, authentication and completion |
 | [Development and validation](docs/development.md) | Architecture, tests, CI, packaging and documentation standards |

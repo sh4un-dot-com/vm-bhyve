@@ -311,6 +311,15 @@ relay uses the outer host's monotonic clock. Compare intervals separately
 from the sender timeline below. A relayed frame may still be waiting
 in a virtual NIC, bridge or TAP.
 
+When two guest TCP frames with payload arrive at least 500 ms apart,
+`APP LINK GAP` reports the longest such interval between successive
+payload frames. `APP LINK EDGE` preserves the first and last four
+matching frame headers in that interval, including both endpoints.
+The relay skips any middle frames and reports how many it omitted.
+This history survives subsequent traffic. An ACK without data cannot
+end the interval. Retransmitted data can, so compare with the client's
+`APP GAP` and keep the client measurement for the acceptance limit.
+
 On failure, `APP FRAME` shows up to 32 recent matching frames with
 direction, TCP flags, application byte count and sequence and ACK
 offsets relative to the first observed frame in each direction. No
@@ -391,6 +400,24 @@ time spent waiting for the outer host to schedule a virtual CPU.
 The lab launches a minimal worker. Measurements include the two extra
 clock samples and omit the installed service's full setup. Keep
 `max_gap_ms` as the client-facing measurement.
+
+### Compare bulk RAM restore
+
+Use a bhyve build with `migration.restore_bulk`. Run a timed control
+with the default `APP_BULK=0`, then repeat the same workload with
+`APP_BULK=1`. The lab enables bulk copying only for the restore worker.
+The initial guest boot and any RAM rehearsal use the usual path.
+
+```sh
+APP=lDMC APP_TIMING=1 APP_BULK=1 RTT_MS=0 sh tests/migration-lab/run.sh
+APP=local APP_TIMING=1 APP_BULK=1 sh tests/migration-lab/run.sh
+```
+
+`APP_BULK=1` requires `APP_TIMING=1`. The runner requires exactly one
+`PAIR RAM BULK` report with positive `copied_bytes` and zero
+`fallback_bytes`. A missing, malformed or duplicate report, or any
+fallback, fails the trial even if the guest resumes. Compare `ram_ms`
+and `max_gap_ms` across runs with the same VM and link settings.
 
 ### Early announcement
 

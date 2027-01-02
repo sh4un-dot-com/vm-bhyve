@@ -40,6 +40,26 @@ class ReceiverTiming(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 report_receiver(bad)
 
+    def test_bulk_remote_and_local(self):
+        bulk = b"PAIR RAM BULK copied_bytes=1048576 fallback_bytes=0"
+        log = self.launch + self.restore
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            report_receiver(self.entry + log + bulk + b"\r\n", bulk=True)
+            report_receiver(log + bulk + b"\n", local=True, bulk=True)
+        self.assertEqual(out.getvalue().count("APP RECEIVER "), 2)
+
+    def test_bulk_requires_one_complete_report_without_fallback(self):
+        log = self.entry + self.launch + self.restore
+        good = b"PAIR RAM BULK copied_bytes=4096 fallback_bytes=0\r\n"
+        for evidence in (b"", good * 2, good + b"PAIR RAM BULK\n",
+                         good.replace(b"4096", b"0"), good.replace(b"4096", b"-1"),
+                         good.replace(b"fallback_bytes=0", b"fallback_bytes=4096"),
+                         good.replace(b" fallback_bytes=0", b""),
+                         good.replace(b"\r", b" extra=1")):
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(ValueError, "bulk RAM"):
+                report_receiver(log + evidence, bulk=True)
+
 
 def packet(frame):
     return struct.pack("!I", len(frame)) + frame
@@ -86,6 +106,32 @@ class AppLinkTest(unittest.TestCase):
         self.assertIn("from_guest flags=0x18 bytes=0", report)
         for private in ("secret", "987654", "234567", "50816"):
             self.assertNotIn(private, report)
+
+    def test_longest_guest_data_gap_survives_rollover(self):
+        self.from_guest.feed(self.rarp, 1)
+        self.from_guest.feed(self.tcp(False), 2)
+        self.to_guest.feed(self.tcp(), 2.1)
+        self.from_guest.feed(self.tcp(False, payload=b"") * 10, 2.4)
+        self.from_guest.feed(self.tcp(False, seq=987666), 2.75)
+        self.from_guest.feed(self.tcp(False) * 40, 2.8)
+        report = self.report(True)
+        self.assertIn("APP LINK GAP duration_ms=750.000 frames=13 omitted=5", report)
+        self.assertEqual(report.count("APP LINK EDGE "), 8)
+        self.assertIn("rarp_ms=1100.000 to_guest", report)
+        self.assertIn("rarp_ms=1750.000 from_guest flags=0x18 bytes=12 dseq=12", report)
+        self.assertEqual(report.count("APP FRAME "), 32)
+        self.assertNotIn("secret", report)
+        self.assertNotIn("987666", report)
+
+    def test_link_gap_threshold_and_replacement(self):
+        self.from_guest.feed(self.tcp(False), 0)
+        self.from_guest.feed(self.tcp(False), .25)
+        self.assertNotIn("APP LINK GAP", self.report())
+        self.from_guest.feed(self.tcp(False), .75)
+        self.assertIn("duration_ms=500.000 frames=2 omitted=0", self.report())
+        self.from_guest.feed(self.tcp(False), 2)
+        self.assertIn("duration_ms=1250.000 frames=2 omitted=0", self.report())
+        self.assertEqual(self.report().count("APP LINK EDGE rarp_ms=na"), 2)
 
     def test_bound_and_filter(self):
         # Coalesced, unrelated, reversed and undersized frames.

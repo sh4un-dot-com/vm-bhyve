@@ -37,6 +37,11 @@ case "${APP_TIMING:-0}/${APP:-}" in
     0/*|1/l*) ;;
     *) echo 'APP_TIMING=1 requires an APP workload' >&2; exit 1 ;;
 esac
+case "${APP_BULK:-0}/${APP_TIMING:-0}" in
+    0/*|1/1) ;;
+    1/*) echo 'APP_BULK=1 requires APP_TIMING=1' >&2; exit 1 ;;
+    *) echo 'APP_BULK must be 0 or 1' >&2; exit 1 ;;
+esac
 case "${APP_REUSE:-0}/${APP:-}" in
     0/*) ;;
     1/lDMC|1/lDMCZ) [ -x "$BUILD/reuse" ] || { echo 'Missing reuse' >&2; exit 1; } ;;
@@ -76,6 +81,7 @@ case "${APP:-}" in
         if [ "${APP_RX:-0}" = 1 ]; then touch "$d/lab/app-rx"; fi
         if [ "${APP_WARM:-0}" = 1 ]; then touch "$d/lab/app-warm"; fi
         if [ "${APP_TIMING:-0}" = 1 ]; then touch "$d/lab/app-timing"; fi
+        if [ "${APP_BULK:-0}" = 1 ]; then touch "$d/lab/app-bulk"; fi
         if [ "${APP_REUSE:-0}" = 1 ]; then install -m 555 "$BUILD/reuse" "$d/lab/"; fi
         if [ -n "${APP_RECORDSIZE:-}" ]; then
             echo "$APP_RECORDSIZE" > "$d/lab/app-recordsize"

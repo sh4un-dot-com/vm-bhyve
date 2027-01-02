@@ -42,6 +42,9 @@ core::__start(){
         fi
         if [ -f /lab/app-timing ]; then
             set -- "$@" -o migration.restore_timing=true
+            if [ -f /lab/app-bulk ]; then
+                set -- "$@" -o migration.restore_bulk=true
+            fi
             /lab/migration clock > /tmp/receiver-launch || return 1
         fi
         daemon -f -o "/tmp/$1.log" /lab/app-guest "$@" -r "$dir/ram" 6>&- 9>&-

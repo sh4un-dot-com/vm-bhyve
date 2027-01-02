@@ -120,6 +120,7 @@ if [ "$mode" = local ]; then
     if [ -f /lab/app-timing ]; then
         echo "PAIR LAUNCH $(cat /tmp/receiver-launch)"
         sed -n -e 's/^bhyve restore: /PAIR RESTORE /p' \
+            -e 's/^bhyve ram bulk: /PAIR RAM BULK /p' \
             -e 's/^bhyve ram usage: /PAIR RAM USAGE /p' "/tmp/$g.log"
     fi
     echo 'PAIR DISK RECOVERY'
@@ -219,6 +220,7 @@ if [ -f /lab/app-timing ]; then
     ssh peer 'echo "PAIR ENTRY $(cat /tmp/receiver-entry)"
         echo "PAIR LAUNCH $(cat /tmp/receiver-launch)"
         sed -n -e "s/^bhyve restore: /PAIR RESTORE /p" \
+            -e "s/^bhyve ram bulk: /PAIR RAM BULK /p" \
             -e "s/^bhyve ram usage: /PAIR RAM USAGE /p" /tmp/guestlinux.log'
 fi
 if [ -f /lab/app-rx ]; then
