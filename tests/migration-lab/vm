@@ -26,6 +26,32 @@ core::__start(){
         -r "$dir/ram" "$1" 6>&- 9>&-
 }
 ssh(){ /usr/bin/ssh -F /lab/client.conf "$@"; }
+if [ -f /lab/app-mode ] && [ "$(hostname)" = sender ]; then
+    mark(){ echo "$1 $(/lab/migration clock)" >> /tmp/app-phases; }
+    bhyvectl(){
+        case "$2" in
+            --suspend-delta=*)
+                netstat -ibn -I vtnet0 > /tmp/before-pause || return 1
+                mark pause
+                command bhyvectl "$@" || return 1
+                mark suspended ;;
+            *) command bhyvectl "$@" ;;
+        esac
+    }
+    ssh(){
+        local phase="" rc=0
+        if [ -f /tmp/before-pause ]; then
+            case " $* " in
+                *" receive-zstd "*|*" zfs receive "*) phase=transfer ;;
+                *" resume "*) phase=restore ;;
+            esac
+        fi
+        [ -z "$phase" ] || mark "$phase"
+        /usr/bin/ssh -F /lab/client.conf "$@" || rc=$?
+        [ -z "$phase" ] || mark "$phase-done"
+        return "$rc"
+    }
+fi
 if [ -x /lab/burst ] && [ "$(hostname)" = sender ]; then
     # The fixture alone supplies the workload and records NIC statistics.
     bhyvectl(){

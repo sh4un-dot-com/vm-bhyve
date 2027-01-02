@@ -185,7 +185,9 @@ test "$(zfs get -H -p -o value guid "${pool}/replicas/testguest@next")" = "$(zfs
     test "$(zfs get -H -o value mounted "${target_ds}")" = no
     test "$(zfs get -H -p -o value written@final "${target_ds}")" = 0
     test "$(zfs get -H -p -o value guid "${target_ds}@final")" = "$(zfs get -H -p -o value guid "${source_ds}@final")"
+    must migration::resume_properties "${target_ds}" final "${fixture}/store/replicas/precopy"
     must zfs mount "${target_ds}"
+    if migration::resume_properties "${target_ds}" final "${fixture}/store/replicas/precopy"; then exit 1; fi
     cmp "${ram}" "${fixture}/store/replicas/precopy/.vm-migration/ram"
 )
 

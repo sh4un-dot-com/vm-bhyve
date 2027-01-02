@@ -5,11 +5,12 @@ set -eu
 [ "$(uname -s)" = FreeBSD ] && [ "$(hostname)" = sender ] &&
     [ -f /lab/app-mode ] && [ "$(sysctl -n kern.vm_guest)" = kvm ] || exit 1
 ssh(){ /usr/bin/ssh -F /lab/client.conf "$@"; }
-sent(){
-    netstat -ibn -I vtnet0 | awk '
+obytes(){
+    awk '
         NR==1 {for (i=1;i<=NF;i++) if ($i=="Obytes") col=i}
         $3 ~ /^<Link/ && col {print $col;exit}'
 }
+sent(){ netstat -ibn -I vtnet0 | obytes; }
 for i in $(jot 12); do
     ssh peer true && break
     sleep 1
@@ -38,6 +39,21 @@ done
 ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* tap0 '
 bhyvectl --vm="$g" --check-snapshot
 echo "PAIR TRANSFER $mode"
+(
+    # Use the same monotonic clock as the observer, without adding a
+    # network probe that might itself change the forwarding tables.
+    until [ -f /tmp/before-pause ]; do sleep 0.1; done
+    for i in $(jot 1200); do
+        if ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* vtnet0 '; then
+            echo "moved $(/lab/migration clock)" >> /tmp/app-phases
+            exit 0
+        fi
+        sleep 0.05
+    done
+    exit 1
+) &
+watcher=$!
+trap 'kill "$watcher" 2>/dev/null || :' EXIT
 begin=$(sent)
 /usr/bin/time -p vm migrate "-$mode" "$g" peer
 end=$(sent)
@@ -49,12 +65,18 @@ test "$rc" = 5
 touch /tmp/app-restored
 test "$end" -gt "$begin"
 echo "PAIR BYTES $mode $((end-begin))"
+pause=$(obytes < /tmp/before-pause)
+test "$pause" -gt "$begin" && test "$end" -gt "$pause" || exit 1
+echo "PAIR CUTOVER BYTES $mode $((end-pause))"
 if ! wait "$observer"; then
     ifconfig bridge0 addr
     ssh peer ifconfig bridge0 addr
     exit 1
 fi
 cat /tmp/guest-observer.log
+wait "$watcher" || { echo "Guest MAC move not observed"; exit 1; }
+trap - EXIT
+sed 's/^/APP TIME /' /tmp/app-phases
 rm /tmp/guest-observer.log
 ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* vtnet0 '
 ssh peer ifconfig bridge0 addr | grep -q '^58:9c:fc:01:52:03 .* tap0 '

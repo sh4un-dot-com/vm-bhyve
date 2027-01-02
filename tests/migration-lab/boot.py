@@ -50,6 +50,41 @@ def report_gaps(log, source, destination):
         print(f"PAIR GAP {label} {gap_ms:.3f} {len(before)} {len(after)}")
 
 
+def report_application(log):
+    """All timestamps come from the sender's monotonic clock."""
+    phases = (b"pause", b"suspended", b"transfer", b"transfer-done",
+              b"restore", b"restore-done")
+    rows = re.findall(rb"^APP TIME ([a-z-]+) (\d+)\r?$", log, re.M)
+    stamps = {name: int(value) for name, value in rows}
+    if len(rows) != len(stamps) or set(stamps) != {*phases, b"moved"}:
+        raise ValueError("Missing or duplicate migration timestamps")
+    times = [stamps[key] for key in phases]
+    if any(a > b for a, b in zip(times, times[1:])):
+        raise ValueError("Out-of-order migration timestamps")
+    pause, stopped, sending, sent, resume, confirmed = times
+    moved = stamps[b"moved"]
+    if moved < resume:
+        raise ValueError("Guest MAC moved before restore")
+    gaps = re.findall(rb"^APP GAP (\d+) (\d+) (\d+)\r?$", log, re.M)
+    if len(gaps) != 1:
+        raise ValueError("Expected one application gap")
+    previous, issued, ack = map(int, gaps[0])
+    if not previous <= issued <= ack:
+        raise ValueError("Out-of-order application timestamps")
+    # The MAC may be visible before the vCPU runs or sampled after
+    # the next acknowledgement. Report both independently of confirmation.
+    print(f"APP PHASES suspend_ms={(stopped-pause)/1e6:.3f} "
+          f"prepare_ms={(sending-stopped)/1e6:.3f} "
+          f"send_ms={(sent-sending)/1e6:.3f} "
+          f"handoff_ms={(resume-sent)/1e6:.3f} "
+          f"restore_to_mac_ms={(moved-resume)/1e6:.3f}")
+    print(f"APP FROM_PAUSE mac_ms={(moved-pause)/1e6:.3f} "
+          f"confirmed_ms={(confirmed-pause)/1e6:.3f} "
+          f"gap_start_ms={(previous-pause)/1e6:.3f} "
+          f"request_ms={(issued-pause)/1e6:.3f} "
+          f"ack_ms={(ack-pause)/1e6:.3f}")
+
+
 async def relay(source, target, delay, rate_mbit=0):
     # Serialize bytes at the selected link rate, then apply the one-way
     # propagation delay. Each direction has its own queue and clock.
@@ -144,6 +179,8 @@ async def main(work, rtt_ms, rate_mbit=0):
         sys.exit("Migration lab failed")
     if monitor:
         report_gaps(log, observers["src"].result(), observers["dst"].result())
+    if (work / "cd/lab/app-mode").is_file():
+        report_application(log)
 
 
 if __name__ == "__main__":

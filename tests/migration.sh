@@ -98,10 +98,32 @@ zfs(){
         get*' origin '*) if [ "$fault" = clone ]; then printf 'src/vms/demo\tsrc/images/base@original\n'; else echo -; fi ;;
         get*' encryption '*) [ "$fault" != encryption ] || return 1; printf '%s\n' "${fixture_encryption-off}" ;;
         get*' guid '*)
+            if [[ "$fault:$last" = resume_guid_error:dst/vms/demo@*-s2 ]] && [ -f "$src/.vm-migration/handoff" ]; then
+                echo 99; return 1
+            fi
             if [ "$host" = dst ] && { [ "$fault" = guid ] ||
                 { [ "$fault" = child ] && [[ "$last" = */data@* ]]; } ||
                 { [ "$fault" = refresh_guid ] && [[ "$last" = *-s1b ]]; } ||
                 { [ "$fault" = final ] && [[ "$last" = *-s2 ]]; }; }; then echo 100; else echo 99; fi ;;
+        'get -H -p -o property,value written@'*'-s2,mounted,canmount,mountpoint dst/vms/demo')
+            [ "$host" = dst ] || return 1
+            local written="${6%%,*}" bytes=0 mounted=no canmount=noauto path="$dst"
+            case "$fault" in
+                resume_snap) written=written@other ;;
+                resume_dirty) bytes=1 ;;
+                resume_mounted) mounted=yes ;;
+                resume_canmount) canmount=on ;;
+                resume_path) path="$dst/other" ;;
+                resume_column) mounted=$'no\textra' ;;
+            esac
+            # Deliberately return the properties out of order.
+            printf 'mountpoint\t%s\n%s\t%s\nmounted\t%s\n' "$path" "$written" "$bytes" "$mounted"
+            [ "$fault" = resume_missing ] || printf 'canmount\t%s\n' "$canmount"
+            case "$fault" in
+                resume_duplicate) printf 'mounted\tno\n' ;;
+                resume_unknown) printf 'readonly\toff\n' ;;
+                resume_error) return 1 ;;
+            esac ;;
         get*' written@'*)
             case "$fault:$*" in
                 dirty:*|refresh_dirty:*-s1b\ *) echo 1 ;;
@@ -110,8 +132,6 @@ zfs(){
             esac ;;
         get*' mounted '*)
             if [ -d "$dst" ] && [ "$fault" != unmounted ]; then echo yes; else echo no; fi ;;
-        get*' canmount '*) echo noauto ;;
-        get*' mountpoint '*) echo "$dst" ;;
         'snapshot -r '*|'destroy -r '*|'set canmount=on '*) : ;;
         'send -v '*|'send -p '*)
             printf 'zfs stream\n'
@@ -257,7 +277,19 @@ if migration::claim "$guard"; then fail "claimed a linked marker"; fi
     rm "$guard/ready"
     cmd::parse migrate recover status demo | grep -q 'already claimed'
 )
+# A failed final metadata check must leave the source fenced and the
+# destination unmounted, even when the query printed valid values.
+for f in resume_guid_error resume_snap resume_dirty resume_mounted resume_canmount resume_path \
+    resume_column resume_missing resume_duplicate resume_unknown resume_error; do
+    setup "$f"; reject -l
+    [ "$f" = resume_guid_error ] || seen 'dst get -H -p -o property,value written@'
+    absent 'dst mount '; absent 'start demo'
+    [ -f "$src/.vm-migration/handoff" ] && [ ! -e "$dst" ] || fail "lost fence after $f"
+done
 setup; run -l
+id=$(device::file_get "$src/.vm-migration/complete" attempt)
+seen "dst get -H -p -o property,value written@$id-s2,mounted,canmount,mountpoint dst/vms/demo"
+[ "$(grep -c '^dst get -H -p -o property,value ' "$log")" = 1 ] || fail 'repeated resume metadata check'
 seen 'src bhyvectl --vm=demo --precopy='
 absent '--precopy-track='
 absent '--precopy-refresh='

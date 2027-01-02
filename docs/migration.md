@@ -126,15 +126,23 @@ Check the running instance directly with `bhyvectl --vm=devbox --check-snapshot`
    includes the full comparison, final ZFS send and restore. The final
    send skips the verbose size estimate while the guest is paused. ZFS can
    transfer larger records than the number of bytes rewritten.
-3. The receiver checks the final GUID and that the filesystem has no
-   subsequent writes. It mounts the dataset and authorizes one restore
-   with `bhyve -r`. The worker consumes the authorization before launch.
+3. The receiver checks the final snapshot GUID. A second ZFS query
+   checks for zero subsequent writes, an unmounted dataset,
+   `canmount=noauto` and the expected mountpoint. A missing or duplicate
+   result stops the handoff. Once the checks pass, the receiver mounts
+   the dataset and authorizes one restore with `bhyve -r`. The worker
+   consumes the authorization before launch.
    The receiver waits for the worker, bhyve process and control socket.
    It then removes the staged files from the active target filesystem.
    No cold boot is attempted on failure.
 
 The [Linux application lab](../tests/migration-lab/README.md#keep-one-linux-tcp-session-open-through-migration)
 checks a continuous TCP session, MAC learning and synced disk writes.
+Compare `send_ms` and `restore_to_mac_ms` to locate delays in the final
+transfer or receiver startup. Use the longest acknowledgement gap to
+measure the delay observed by the client. The sender can learn the
+guest's new location before the application responds.
+
 The matching bhyve build announces a restored VirtIO NIC with a broadcast
 RARP request. Check `ifconfig bridge0 addr` on both hosts, substituting
 the actual bridge name. The guest MAC should move to the uplink on the

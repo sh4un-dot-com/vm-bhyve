@@ -161,11 +161,35 @@ after the source stops and the manager confirms restore.
 * `APP PASS` reports the count, longest gap between acknowledgements,
   requests taking over one second, post-restore count and a fresh run ID.
   TCP retransmission, scheduling and the request interval affect this gap.
+* `APP TCP` reports packets retransmitted by the sender over the whole
+  connection up to the final write, when FreeBSD exposes this counter.
+* `PAIR CUTOVER BYTES` counts source NIC bytes from just before the
+  suspend request until the migration command returns. This includes
+  SSH traffic and any application traffic after the guest resumes.
 * `PAIR MAC` confirms the guest MAC moved from the sender's TAP to its
   uplink and that the receiver learned it on its own TAP.
 * `APP VERIFY` confirms an independent check of every acknowledged
   record in the stopped receiver's disk file using the same count and ID.
   `PAIR PASS` also requires the boot image checksums to match.
+
+The lab uses one monotonic clock on the sender for all application
+timings. `APP PHASES` reports consecutive intervals in milliseconds.
+
+| Field | Interval |
+| --- | --- |
+| `suspend_ms` | Suspend request through final RAM comparison and save |
+| `prepare_ms` | End of suspend to launch of the final receive command |
+| `send_ms` | Final receive over SSH, including the stream and receiver work |
+| `handoff_ms` | End of receive through source checks to the resume request |
+| `restore_to_mac_ms` | Resume request to the first observation of the guest MAC on the uplink |
+
+`APP FROM_PAUSE` uses the suspend request as time zero. It reports the
+MAC move and the return of the remote resume command separately. The
+last three fields locate the previous acknowledgement, request and
+reply for the longest gap. A negative value precedes the suspend request.
+The watcher polls the bridge about every 50 ms. It can see the MAC move
+before the guest runs or after a reply arrives. Use `max_gap_ms` to
+measure the interruption observed by the client.
 
 The scratch image holds 1,024 records. Allow for that limit and the
 60-second per-I/O timeout when choosing the link rate. The memory-backed

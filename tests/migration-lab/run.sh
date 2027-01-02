@@ -106,4 +106,4 @@ if ! python3 boot.py "$work" "${RTT_MS:-40}" "${RATE_MBIT:-0}"; then
     for log in "$work"/*.qemu.log; do [ ! -s "$log" ] || tail -n 10 "$log"; done
     exit 1
 fi
-grep -E '^PAIR|^APP |^real [0-9]|RAM bytes|compressed|matching|falling back|reusing' "$work/src.log"
+grep -E '^PAIR|^APP (PASS|VERIFY|TCP) |^real [0-9]|RAM bytes|compressed|matching|falling back|reusing' "$work/src.log"

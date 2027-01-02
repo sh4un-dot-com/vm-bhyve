@@ -667,17 +667,38 @@ migration::claim(){
         mv "$1/ready" "$1/consumed"
 }
 
+# Read the dataset properties in one call during cutover. Consume each
+# expected row once, in any order, without splitting the mountpoint.
+migration::resume_properties(){
+    local _dataset="$1" _snap="$2" _dir="$3" _rows _row _tab
+    _rows=$(zfs get -H -p -o property,value "written@${_snap},mounted,canmount,mountpoint" "${_dataset}") || return 1
+    _tab=$(printf '\t')
+    local _written="written@${_snap}${_tab}0" _mounted="mounted${_tab}no"
+    local _canmount="canmount${_tab}noauto" _mountpoint="mountpoint${_tab}${_dir}"
+    while IFS= read -r _row; do
+        case "${_row}" in
+            "") return 1 ;;
+            "${_written}") _written="" ;;
+            "${_mounted}") _mounted="" ;;
+            "${_canmount}") _canmount="" ;;
+            "${_mountpoint}") _mountpoint="" ;;
+            *) return 1 ;;
+        esac
+    done << EOF_PROPERTIES
+${_rows}
+EOF_PROPERTIES
+    [ -z "${_written}${_mounted}${_canmount}${_mountpoint}" ]
+}
+
 # A received seed is unmounted, canmount=noauto, with no ready marker.
 # Arm exactly one restore after verifying the final snapshot and mount.
 migration::resume(){
     local _guest="$1" _dataset="$2" _dir="$3" _snap="$4" _guid="$5"
-    local _tmp="${3}/.vm-migration" _count=0
+    local _tmp="${3}/.vm-migration" _count=0 _received_guid
     local PROF_START_TIMEOUT=180
-    [ "$(zfs get -H -p -o value guid "${_dataset}@${_snap}")" = "${_guid}" ] &&
-        [ "$(zfs get -H -p -o value "written@${_snap}" "${_dataset}")" = 0 ] &&
-        [ "$(zfs get -H -o value mounted "${_dataset}")" = no ] &&
-        [ "$(zfs get -H -o value canmount "${_dataset}")" = noauto ] &&
-        [ "$(zfs get -H -o value mountpoint "${_dataset}")" = "${_dir}" ] || return 1
+    _received_guid=$(zfs get -H -p -o value guid "${_dataset}@${_snap}") &&
+        [ "${_received_guid}" = "${_guid}" ] &&
+        migration::resume_properties "${_dataset}" "${_snap}" "${_dir}" || return 1
     if (datastore::get_guest "${_guest}") || device::guest_has_vm "${_guest}"; then return 1; fi
     zfs mount "${_dataset}" && [ "$(migration::phase "${_tmp}")" = complete ] && migration::complete "${_tmp}" &&
         [ ! -e "${_dir}/${_guest}.save" ] &&
